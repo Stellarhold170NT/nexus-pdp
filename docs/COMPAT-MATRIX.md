@@ -18,7 +18,7 @@ Template owned by the migration tooling; rows are filled in subsequent phases.
 - Cell values: `yes <ref>` (presence verified against the cited source), `no <ref>` (absence verified by grep or cited doc), `pending` (not yet measured against a live service).
 - Status is the rebuild-vs-reference verdict: `PASS` (differential run matched), `DIFF` (measured difference; put the fingerprint id in evidence), `NOT-IMPL` (not built or intentionally absent).
 - Every status change must carry run evidence in the evidence cell. A fact-pack citation alone never lifts a row to `PASS`.
-- All rows are `NOT-IMPL` at template time because `crates/` is empty (verified `ls crates`, 2026-12-19); evidence cells read `-` until a row leaves `NOT-IMPL`.
+- A row reads `NOT-IMPL` while the rebuild does not implement its endpoint; its evidence cell reads `-` until the row leaves `NOT-IMPL`.
 - `fact-pack` marks a pre-provisioned input; replace it with a live command before the row can reach `PASS`.
 
 ## Matrix

@@ -14,8 +14,8 @@ Verification-first porting plan: behavior is mapped and copied from the old PDP 
 ## Terms
 
 - **old PDP** — `permitio/pdp-v2`, source at `/root/lab/src/PDP`: Rust axum API on :7000, Horizon (Python FastAPI) on :7001, OPA on :8181. Verified against `pdp-server/Cargo.toml:15` (axum), `pyproject.toml:23` (fastapi), `Dockerfile:470-478` (ports 7000, 7001, 8181).
-- **reference** — the real `permitio/nexus-pdp:0.8.4` image in dind (present, 250MB; verified `docker images`, 2026-12-19).
-- **rebuild** — the Rust workspace in this repository under `crates/` (empty at plan time; verified `ls crates`, 2026-12-19).
+- **reference** — the real `permitio/nexus-pdp:0.8.4` image in dind (250MB).
+- **rebuild** — the Rust workspace in this repository under `crates/`.
 - **corpus** — one recorded HTTP request per file under `copybara/corpus/`.
 - **dind** — the Docker-in-Docker daemon on this machine; `docker` commands run against it.
 - **phase N** — implementation stage in this plan: 2 = architecture docs plus the `.vanguard` lock, 3 = implementation, 5 = differential verification.
@@ -56,7 +56,7 @@ Verification-first porting plan: behavior is mapped and copied from the old PDP 
 Prerequisites (owner: the implementer running the step):
 
 1. Install the harness CLI: `npm install -g /root/lab/src/copybara/npm/copybara`. Confirm with `copybara --help` exiting 0.
-2. Confirm the spec CLI: `vanguard --version` prints `0.5.1` (verified on this machine, 2026-12-19).
+2. Confirm the spec CLI: `vanguard --version` prints `0.5.1`.
 3. Boot the reference with the recipe from `docs/IMAGE-FOOTPRINT.md` (owner: reverse-engineering of the reference image). Do not invent boot flags.
 
 Steps (owner: the differential testing implementer; corpus and adapters owned by the migration tooling):
