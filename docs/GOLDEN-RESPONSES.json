@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "captured_at": "2026-12-19T16:54:00Z",
-  "captured_by": "recon-image",
+  "captured_by": "reverse-engineering of the reference image",
   "scope": "permitio/nexus-pdp:0.8.4 baseline footprint + boot attempts",
   "image": {
     "name": "permitio/nexus-pdp",
@@ -295,7 +295,7 @@
       "interpretation": "Bundle schema requires `account_pub`."
     },
     {
-      "variant_id": "v6-recon-image-offline-base64-wrap",
+      "variant_id": "v6-offline-base64-wrap",
       "command": "docker run --name nx-real --privileged -p 17000:7000 -p 17001:7001 --env-file /tmp/pdp-key.env -e PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true -e PDP_SIGNUP_RECORD_MAX_AGE_SECS=604800 permitio/nexus-pdp:0.8.4",
       "env_file_contents": "PDP_API_KEY=$(python3 -c 'import base64,json; print(base64.b64encode(json.dumps({\"environment_api_key\": open(\"/root/lab/.permit-key\").read().strip()}).encode()).decode())')",
       "exit_code": 1,

@@ -10,7 +10,7 @@ watches:
 
 # Compat Matrix
 
-Template owned by the copybara seat (R-NX3); rows are filled during waves 2-5.
+Template owned by the migration tooling; rows are filled in subsequent phases.
 
 ## Rules
 
@@ -19,7 +19,7 @@ Template owned by the copybara seat (R-NX3); rows are filled during waves 2-5.
 - Status is the rebuild-vs-reference verdict: `PASS` (differential run matched), `DIFF` (measured difference; put the fingerprint id in evidence), `NOT-IMPL` (not built or intentionally absent).
 - Every status change must carry run evidence in the evidence cell. A fact-pack citation alone never lifts a row to `PASS`.
 - All rows are `NOT-IMPL` at template time because `crates/` is empty (verified `ls crates`, 2026-12-19); evidence cells read `-` until a row leaves `NOT-IMPL`.
-- `fact-pack` marks a planner-seeded input; replace it with a live command before the row can reach `PASS`.
+- `fact-pack` marks a pre-provisioned input; replace it with a live command before the row can reach `PASS`.
 
 ## Matrix
 

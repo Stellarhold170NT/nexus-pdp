@@ -19,7 +19,7 @@ This repository enforces fail-closed quality gates on every push. A change that 
 | G1 Secrets | gitleaks + `.gitleaks.toml` | full history + worktree | block |
 | G2 Hygiene | hook + CI | no logs, dumps, scratch files | block |
 | G3 Doc staleness | vanguard check | contracts vs implementation drift | warn, then block after CONTRACT.md lands |
-| G4 Traceability | commit trailer `Ledger-Item: R-NXxx` | every commit maps to a tracked task | block (initial scaffold: R-NX0) |
+| G4 Traceability | commit trailer `Ledger-Item: R-NXxx` | every commit maps to a tracked task | block (from the initial scaffold) |
 | G5 Process isolation | hook + CI | internal task-state paths never enter the repo | block |
 
 ## Rules
@@ -32,4 +32,4 @@ This repository enforces fail-closed quality gates on every push. A change that 
 
 ## Red-team loop
 
-Findings are triaged by severity (S0–S4). S0/S1 block any release. Each fix is re-hunted; the loop runs at least three rounds before a wave closes.
+Findings are triaged by severity (S0–S4). S0/S1 block any release. Each fix is re-hunted; the loop runs at least three rounds before a phase closes.

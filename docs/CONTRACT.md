@@ -20,7 +20,7 @@ Terms used throughout:
 - **Stale episode**: the period in which the PDP serves data that may be behind the control plane.
 - **Nexus PDP API key**: the environment-scoped key the container accepts as its bearer token. It is not the ordinary environment API key.
 
-Every claim cites a source from the list below. A question the sources do not settle is marked `docs-silent` and must be settled by differential testing against 0.8.4 (items R-NX2 and R-NX11) before the rebuild hard-codes a behavior.
+Every claim cites a source from the list below. A question the sources do not settle is marked `docs-silent` and must be settled by differential testing against 0.8.4 before the rebuild hard-codes a behavior.
 
 ## Sources
 
@@ -318,7 +318,7 @@ Set Kubernetes `terminationGracePeriodSeconds` to at least `EDGE_DRAIN_TIMEOUT_S
 
 ### 5.6 Image-baked environment (not in the docs pages)
 
-The 0.8.4 image sets `EDGE_DATA_DIR`, `EDGE_DB_PATH`, `EDGE_NATS_BIN`, `EDGE_OPA_BIN`, `EDGE_HEALTH_PORT`, `EDGE_PUBLIC_PORT`, `EDGE_LOG_FORMAT=json`. Evidence owner: recon-image seat, item R-NX2, `docs/IMAGE-FOOTPRINT.md`. The three variables `EDGE_NATS_BIN`, `EDGE_OPA_BIN`, `EDGE_LOG_FORMAT` appear in no page cited here.
+The 0.8.4 image sets `EDGE_DATA_DIR`, `EDGE_DB_PATH`, `EDGE_NATS_BIN`, `EDGE_OPA_BIN`, `EDGE_HEALTH_PORT`, `EDGE_PUBLIC_PORT`, `EDGE_LOG_FORMAT=json`. Evidence owner: reverse-engineering of the reference image, `docs/IMAGE-FOOTPRINT.md`. The three variables `EDGE_NATS_BIN`, `EDGE_OPA_BIN`, `EDGE_LOG_FORMAT` appear in no page cited here.
 
 ### 5.7 Storage engine sizing (no environment control) [A4]
 

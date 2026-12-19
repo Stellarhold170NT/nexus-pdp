@@ -18,7 +18,7 @@ Verification-first porting plan: behavior is mapped and copied from the old PDP 
 - **rebuild** — the Rust workspace in this repository under `crates/` (empty at plan time; verified `ls crates`, 2026-12-19).
 - **corpus** — one recorded HTTP request per file under `copybara/corpus/`.
 - **dind** — the Docker-in-Docker daemon on this machine; `docker` commands run against it.
-- **wave N** — the value of the ledger column `wave` (`ledger room read`): w2 = architecture docs plus the `.vanguard` lock, w3 = implementation, w5 = differential verification.
+- **phase N** — implementation stage in this plan: 2 = architecture docs plus the `.vanguard` lock, 3 = implementation, 5 = differential verification.
 - **fingerprint** — the copybara triage group id assigned to identical shape-only diffs.
 
 ## Goals
@@ -37,29 +37,29 @@ Verification-first porting plan: behavior is mapped and copied from the old PDP 
 
 | Old PDP component | Evidence | Rebuild destination | Owner |
 | --- | --- | --- | --- |
-| Authz routes (4) | `pdp-server/src/api/authz/mod.rs:13-20` | authz crate | writer-authz (R-NX6) |
-| AuthZen routes (6) | `pdp-server/src/api/authzen/mod.rs:18-40` | authz crate | writer-authz (R-NX6) |
-| Horizon local/facts/cloud routes | `horizon/pdp.py:677-697`, `horizon/proxy/api.py:85` | sync crate, only rows the reference serves | writer-sync (R-NX7) |
-| Trino routes (3) | `pdp-server/src/api/trino/mod.rs:14-17` | none | none (judge approves the divergence) |
-| OPAL websocket policy sync | `opal_client` in `horizon/facts/update_subscriber.py:9`; no NATS (grep: 0 matches) | NATS leaf + LOCAL_WAL + ingest + gap detector + rebuild | writer-sync (R-NX7) |
-| Health handlers | `pdp-server/src/api/health/handlers.rs:134-174` | supervisor core + health model | writer-core (R-NX5) |
+| Authz routes (4) | `pdp-server/src/api/authz/mod.rs:13-20` | authz crate | the authz crate implementer |
+| AuthZen routes (6) | `pdp-server/src/api/authzen/mod.rs:18-40` | authz crate | the authz crate implementer |
+| Horizon local/facts/cloud routes | `horizon/pdp.py:677-697`, `horizon/proxy/api.py:85` | sync crate, only rows the reference serves | the sync crate implementer |
+| Trino routes (3) | `pdp-server/src/api/trino/mod.rs:14-17` | none | none (maintainer review approves the divergence) |
+| OPAL websocket policy sync | `opal_client` in `horizon/facts/update_subscriber.py:9`; no NATS (grep: 0 matches) | NATS leaf + LOCAL_WAL + ingest + gap detector + rebuild | the sync crate implementer |
+| Health handlers | `pdp-server/src/api/health/handlers.rs:134-174` | supervisor core + health model | the supervisor core implementer |
 
 ## Divergence control
 
 - Diff records are shape-only: stage, piece, kind, first differing byte offset, length delta, 16-hex fingerprint. Raw payloads never enter records, logs, or prompts.
 - `copybara triage ingest .copybara/records.jsonl` groups diffs; exit 2 means new or reopened bug kinds.
-- Only a human may mark a fingerprint `intentional` or `wontfix`. The seat running the wave escalates with `ledger msg send --to judge --kind question` and waits for the reply.
+- Only a human may mark a fingerprint `intentional` or `wontfix`. The implementer running the phase escalates to the maintainer and waits for the reply.
 - `copybara gate --min-rate 1.0` exits 0 only when `vanguard check` is clean, no fingerprint is `open`, `in_progress`, `reopened`, or `needs_human`, and the latest build match rate reaches the threshold.
 
 ## Verify workflow
 
-Prerequisites (owner: the seat running the step):
+Prerequisites (owner: the implementer running the step):
 
 1. Install the harness CLI: `npm install -g /root/lab/src/copybara/npm/copybara`. Confirm with `copybara --help` exiting 0.
 2. Confirm the spec CLI: `vanguard --version` prints `0.5.1` (verified on this machine, 2026-12-19).
-3. Boot the reference with the recipe from `docs/IMAGE-FOOTPRINT.md` (owner: recon-image, R-NX2). Do not invent boot flags.
+3. Boot the reference with the recipe from `docs/IMAGE-FOOTPRINT.md` (owner: reverse-engineering of the reference image). Do not invent boot flags.
 
-Steps (owner: writer-test, R-NX11; corpus and adapters owned by the copybara seat):
+Steps (owner: the differential testing implementer; corpus and adapters owned by the migration tooling):
 
 1. **Corpus** — fill `copybara/corpus/` per its README. Done when the file count covers every matrix row whose reference column is `yes`, plus the four error-path requests.
 2. **Adapters** — implement `copybara/adapters/golden.sh` and `copybara/adapters/rebuild.sh` per the contract in `copybara/adapters/README.md`. Done when both adapters print valid checkpoint JSON for every corpus file.
@@ -84,9 +84,9 @@ Done signal for the workflow: both gate commands exit 0 and `docs/COMPAT-MATRIX.
 
 | File | Purpose | Activation owner |
 | --- | --- | --- |
-| `docs/COMPAT-MATRIX.md` | Matrix template with prefilled rows | writer-test fills rows from wave 2 |
-| `copybara/vanguard.yaml` | Draft store config | writer-arch (R-NX4) wires it into `.vanguard/` |
-| `copybara/migration-plan.md` | Copybara-format plan (six schema sections) | writer-arch (R-NX4) |
+| `docs/COMPAT-MATRIX.md` | Matrix template with prefilled rows | the differential testing implementer fills rows from phase 2 |
+| `copybara/vanguard.yaml` | Draft store config | the architecture implementer wires it into `.vanguard/` |
+| `copybara/migration-plan.md` | Copybara-format plan (six schema sections) | the architecture implementer |
 | `copybara/autopilot-policy.yaml` | Draft policy | human approval required |
-| `copybara/adapters/README.md` | Adapter contract | writer-test (R-NX11) implements |
-| `copybara/corpus/README.md` | Corpus format and minimum coverage | copybara seat fills |
+| `copybara/adapters/README.md` | Adapter contract | the differential testing implementer |
+| `copybara/corpus/README.md` | Corpus format and minimum coverage | the migration tooling fills |

@@ -10,7 +10,7 @@ watches:
 
 # IMAGE-FOOTPRINT — permitio/nexus-pdp:0.8.4
 
-Attested by: recon-image (R-NX2)
+Attested by: reverse-engineering of the reference image
 Captured: 2026-12-19
 Source artifact: `permitio/nexus-pdp:0.8.4` (sha256 `097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45`, 250 MB)
 Verified binaries: `/root/lab/recon/usr/local/bin/{edge-pdp,opa,nats-server}` (extracted from the same image)
@@ -141,7 +141,7 @@ We pulled `permitio/nexus-pdp:0.8.4` into the dind sandbox and tried four boot v
 
 Variant 3 is the most informative: the Permit API was reached (HTTP 400 reply), proving the network path is open and the key-exchange protocol works end-to-end. The key just isn't a project key. Variant 6 is the only one with offline mode AND a base64 JSON wrapper: it still fails the `account_pub` schema check, confirming that `PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME` is **not** a config-validation escape hatch — it only relaxes the policy-store pre-condition after config validation passes.
 
-Recon-image (R-NX2) additionally called `GET https://api.permit.io/v2/api-key/scope` directly with the raw env key and got HTTP 200:
+Reverse-engineering of the reference image additionally called `GET https://api.permit.io/v2/api-key/scope` directly with the raw env key and got HTTP 200:
 
 ```
 {"organization_id":"1c42cdd96a4e4e5d83ab1db54a7766c8",
@@ -180,7 +180,7 @@ These numbers match the docs table (block cache = memory/2 − 1 GiB, min 16 MiB
 
 Because every boot variant failed before opening any port, `curl /health`, `curl /healthy`, `curl /ready`, and `POST /allowed` could not be exercised against a real container. The endpoint shape must be re-captured when a valid Nexus PDP API key is supplied; this is documented as a known gap in `GOLDEN-RESPONSES.json::runtime_behavior::successful_endpoint_hits`.
 
-Recon-image (R-NX2) probed during the 40 ms window between supervisor start and config-error exit:
+Reverse-engineering of the reference image probed during the 40 ms window between supervisor start and config-error exit:
 
 ```
 $ curl -sS -m 1 -w 'HTTP=%{http_code}\n' http://127.0.0.1:17000/health
@@ -206,11 +206,11 @@ These strings are emitted on every successful boot and serve as parity checks (f
 
 ## 7. Open gaps for follow-on seats
 
-1. **No golden responses**: need a valid Nexus PDP API key to exercise `/health`, `/healthy`, `/ready`, `POST /allowed`. R-NX8 (perf) and R-NX11 (test-differential) depend on this.
+1. **No golden responses**: need a valid Nexus PDP API key to exercise `/health`, `/healthy`, `/ready`, `POST /allowed`. The performance benchmarks and differential testing depend on this.
 2. **Image digest drift**: tag `0.8.4` resolves to `sha256:097fe78e…` today; rebuild must lock the digest, not the tag.
 3. **/local/* and /sdk are intentionally absent** — confirm with feature-parity docs and lock the parity delta into the rebuild's accept/reject contract.
 
 ## 8. Contributor audit trail
 
-- **R-NX2 (recon-image)**: ran boot variant 6 (offline + base64-wrap), recorded the 40 ms `no-bind` window, called `GET https://api.permit.io/v2/api-key/scope` to confirm the raw key is a Permit environment key. All evidence in `GOLDEN-RESPONSES.json` (`boot_attempts[].variant_id == "v6-recon-image-offline-base64-wrap"`, `control_plane_reachability.v2_api_key_scope`).
-- **R-NX1 (recon-docs)**: authored the baseline sections 1–5 from the binary's string table and the documented config map.
+- **Reverse-engineering of the reference image**: ran boot variant 6 (offline + base64-wrap), recorded the 40 ms `no-bind` window, called `GET https://api.permit.io/v2/api-key/scope` to confirm the raw key is a Permit environment key. All evidence in `GOLDEN-RESPONSES.json` (`boot_attempts[].variant_id == "v6-offline-base64-wrap"`, `control_plane_reachability.v2_api_key_scope`).
+- **Documentation baseline**: sections 1–5 authored from the binary's string table and the documented config map.
