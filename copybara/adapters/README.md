@@ -21,11 +21,4 @@ Contract for the differential adapters. Implementation owner: writer-test (R-NX1
 
 ## Run
 
-```sh
-copybara compare \
-  --old-cmd "copybara/adapters/golden.sh" \
-  --new-cmd "copybara/adapters/rebuild.sh" \
-  --corpus copybara/corpus \
-  --out .copybara/records.jsonl \
-  --build b1
-```
+Run the compare command from `docs/COPYBARA-PLAN.md` § Verify workflow, step 3; keep the build label fresh on every rerun.

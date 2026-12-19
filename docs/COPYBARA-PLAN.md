@@ -13,10 +13,9 @@ Verification-first porting plan: behavior is mapped and copied from the old PDP 
 
 ## Terms
 
-- **old PDP** — `permitio/pdp-v2`, source at `/root/lab/src/PDP`: Rust axum API on :7000, Horizon (Python FastAPI) on :7001, OPA on :8181.
+- **old PDP** — `permitio/pdp-v2`, source at `/root/lab/src/PDP`: Rust axum API on :7000, Horizon (Python FastAPI) on :7001, OPA on :8181. Verified against `pdp-server/Cargo.toml:15` (axum), `pyproject.toml:23` (fastapi), `Dockerfile:470-478` (ports 7000, 7001, 8181).
 - **reference** — the real `permitio/nexus-pdp:0.8.4` image in dind (present, 250MB; verified `docker images`, 2026-12-19).
 - **rebuild** — the Rust workspace in this repository under `crates/` (empty at plan time; verified `ls crates`, 2026-12-19).
-- **oracle** — a command that runs one recorded request against one service and prints checkpoint JSON on stdout.
 - **corpus** — one recorded HTTP request per file under `copybara/corpus/`.
 - **dind** — the Docker-in-Docker daemon on this machine; `docker` commands run against it.
 - **wave N** — the value of the ledger column `wave` (`ledger room read`): w2 = architecture docs plus the `.vanguard` lock, w3 = implementation, w5 = differential verification.

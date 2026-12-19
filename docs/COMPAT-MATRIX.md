@@ -48,7 +48,7 @@ Template owned by the copybara seat (R-NX3); rows are filled during waves 2-5.
 | 21 | POST /trino/row-filter | yes `trino/mod.rs:15` | pending | no | NOT-IMPL (expected divergence) | - |
 | 22 | POST /trino/batch-column-masking | yes `trino/mod.rs:17` | pending | no | NOT-IMPL (expected divergence) | - |
 | 23 | /local/* cache API | yes `pdp.py:679` | no fact-pack | no | NOT-IMPL (divergence) | - |
-| 24 | /facts, /v2/facts/{proj}/{env} | yes `pdp.py:687-700` | pending | no | NOT-IMPL | - |
+| 24 | /facts, /v2/facts/{proj}/{env} | yes `pdp.py:694,700` | pending | no | NOT-IMPL | - |
 | 25 | /cloud/{path} proxy | yes `proxy/api.py:85` | pending | no | NOT-IMPL | - |
 | 26 | POST /policy-updater/trigger, /data-updater/trigger | yes `pdp.py:834,866` | pending | no | NOT-IMPL | - |
 | 27 | Sync transport | no NATS (OPAL websocket; grep: 0 matches) | yes fact-pack (NATS leaf 4222/8222) | no | NOT-IMPL | - |

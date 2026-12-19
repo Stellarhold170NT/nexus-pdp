@@ -36,7 +36,7 @@ watches:
 ## Success Criteria
 
 - Match rate 1.0 over the full corpus in the final build.
-- Zero fingerprints in status `open`, `in_progress`, or `reopened`.
+- Zero fingerprints in an active status (`open`, `in_progress`, `reopened`, `needs_human`; `lib/triage.js:20`).
 - `vanguard check` exits 0 with human attestation in `.vanguard/vanguard.lock`.
 - `docs/COMPAT-MATRIX.md` has no `pending` cell and no `DIFF` row.
 
