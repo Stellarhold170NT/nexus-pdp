@@ -53,4 +53,4 @@ Provisional list; each row needs maintainer review before its fingerprint is mar
 
 1. Verify `copybara gate --min-rate 1.0` exits 0.
 2. Point the differential verification harness at the rebuild instead of the reference; keep the golden responses captured during reverse-engineering of the reference image for one release cycle.
-3. Rollback: restore the pinned reference image (verified `docker images`: `permitio/nexus-pdp:0.8.4`, 2026-12-19) and rerun the harness against it.
+3. Rollback: restore the pinned reference image (`permitio/nexus-pdp:0.8.4`) and rerun the harness against it.
