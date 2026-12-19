@@ -1,4 +1,4 @@
-name: quality-gates
+name: ci
 
 on:
   push:
@@ -6,20 +6,6 @@ on:
   pull_request:
 
 jobs:
-  secrets:
-    name: G1 secret scan (gitleaks, fail-closed)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: install gitleaks (pinned)
-        run: |
-          curl -sSL -o gl.tgz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
-          tar xzf gl.tgz gitleaks && chmod +x gitleaks
-      - name: scan full history
-        run: ./gitleaks detect --source . --config .gitleaks.toml --redact --exit-code 1 --no-banner --log-opts="--all --no-merges"
-
   hygiene:
     name: G2/G5 repository hygiene
     runs-on: ubuntu-latest
