@@ -1,5 +1,5 @@
-# DRAFT - R-NX3 (seat copybara). Owner of activation: writer-arch (R-NX4).
-# Not active until wired into .vanguard/vanguard.yaml during the wave-2 lock.
+# Draft - pending activation. Owner of activation: the architecture implementer.
+# Not active until wired into .vanguard/vanguard.yaml during the architecture phase.
 version: 1
 discovery:
   include:

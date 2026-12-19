@@ -1,6 +1,6 @@
 # Adapters
 
-Contract for the differential adapters. Implementation owner: writer-test (R-NX11).
+Contract for the differential adapters. Implementation owner: the differential testing implementer.
 
 ## Interface
 
@@ -16,7 +16,7 @@ Contract for the differential adapters. Implementation owner: writer-test (R-NX1
 
 ## The two adapters
 
-- `golden.sh` — runs the recorded request against the reference instance; boot recipe in `docs/IMAGE-FOOTPRINT.md` (R-NX2).
+- `golden.sh` — runs the recorded request against the reference instance; boot recipe in `docs/IMAGE-FOOTPRINT.md`.
 - `rebuild.sh` — runs the same request against the rebuild instance.
 
 ## Run
