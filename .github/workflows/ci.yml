@@ -52,7 +52,8 @@ jobs:
           hits=0
           while IFS= read -r f; do
             if echo "$f" | grep -qE "$ALLOW"; then continue; fi
-            if grep -nEi "$PAT" "$f" | head -5; then hits=1; fi
+            m=$(grep -nEi "$PAT" "$f" | head -5)
+            if [ -n "$m" ]; then echo "$m"; hits=1; fi
           done < <(git ls-files | grep -Ev '\.(png|jpg|json\.gz)$')
           if [ "$hits" -eq 1 ]; then
             echo "INTERNAL PROCESS VOCABULARY FOUND IN TRACKED FILES - rewrite to production-neutral wording"; exit 1
