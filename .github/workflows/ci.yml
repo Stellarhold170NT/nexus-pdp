@@ -43,7 +43,6 @@ jobs:
   purity:
     name: G6 content purity (no internal process traces)
     runs-on: ubuntu-latest
-    continue-on-error: true  # WARN until the purity conveyor finishes; flip to blocking after first clean sweep
     steps:
       - uses: actions/checkout@v4
       - name: scan tracked text for internal process vocabulary
@@ -62,7 +61,6 @@ jobs:
   staleness:
     name: G3 documentation freshness (vanguard)
     runs-on: ubuntu-latest
-    continue-on-error: true  # WARN until the purity conveyor finishes; flip to blocking after first clean sweep
     steps:
       - uses: actions/checkout@v4
         with:
