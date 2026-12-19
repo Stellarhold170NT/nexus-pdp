@@ -21,6 +21,7 @@ This repository enforces fail-closed quality gates on every push. A change that 
 | G3 Doc staleness | vanguard check | contracts vs implementation drift | warn, then block after CONTRACT.md lands |
 | G4 Traceability | commit trailer `Ledger-Item: R-NXxx` | every commit maps to a tracked task | block (from the initial scaffold) |
 | G5 Process isolation | hook + CI | internal task-state paths never enter the repo | block |
+| G6 Purity | CI pattern scan | internal process vocabulary stays out of tracked files | block |
 
 ## Rules
 
