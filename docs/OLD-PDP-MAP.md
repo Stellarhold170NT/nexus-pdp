@@ -3,7 +3,7 @@ id: old-pdp-map
 schema: document
 watches:
   paths:
-    - "docs/CONTRACT.md"
+    - "crates/**"
   review_after: 30d
 ---
 
