@@ -1,0 +1,36 @@
+# gitleaks: fail-closed secret scanning for this repository.
+# Extends the default gitleaks rule set with project-specific token formats.
+[extend]
+useDefault = true
+
+# Masked key fragments used in documentation are intentional placeholders.
+[allowlist]
+description = "Masked documentation placeholders"
+regexes = [
+  'permit_key_[A-Za-z0-9]{6}(\.{3}|…)\s*[A-Za-z0-9]{4,8}',
+]
+
+# Project-specific secret formats
+[[rules]]
+id = "permitio-api-key"
+description = "Permit.io API key literal"
+regex = 'permit_key_[A-Za-z0-9]{40,}'
+keywords = ["permit_key_"]
+
+[[rules]]
+id = "internal-router-key"
+description = "Internal LLM router key"
+regex = 'sk-[a-f0-9]{12,}-[a-z0-9-]{4,}-[a-f0-9]{6,}'
+keywords = ["sk-"]
+
+[[rules]]
+id = "github-pat-bare"
+description = "GitHub personal access token"
+regex = 'gh[pousr]_[A-Za-z0-9]{36,}'
+keywords = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+
+[[rules]]
+id = "gitea-basic-cred"
+description = "Basic-auth credential embedded in URL"
+regex = 'https?://[A-Za-z0-9_]+:[^@\s/]{6,}@[0-9a-zA-Z.:-]+'
+keywords = ["http://", "https://"]

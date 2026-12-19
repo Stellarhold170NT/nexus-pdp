@@ -1,0 +1,15 @@
+# DRAFT - R-NX3 (seat copybara). Owner of activation: writer-arch (R-NX4).
+# Not active until wired into .vanguard/vanguard.yaml during the wave-2 lock.
+version: 1
+discovery:
+  include:
+    - "**/*.md"
+    - "**/*.yaml"
+targets:
+  source: /root/lab/src/PDP
+  target: /root/lab/nexus/crates
+bindings:
+  differential-tests:
+    cmd: ["cargo", "test", "--workspace", "--locked"]
+    cwd: "target"
+    timeout: "900s"

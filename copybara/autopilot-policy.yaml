@@ -1,0 +1,24 @@
+# DRAFT - R-NX3 (seat copybara). Policy changes are human-only (copybara AGENTS.md).
+# Not active until a human approves and places this file at
+# .vanguard/docs/state/autopilot-policy.yaml.
+id: autopilot-policy
+schema: autopilot-policy
+schema_version: 1
+allow_agent_observe: false
+auto_merge: false
+min_holdout_rate: 1.0
+max_attempts_per_fp: 3
+max_iterations: 20
+max_oscillations: 3
+writable_paths:
+  - "crates/**"
+  - "tests/**"
+  - "copybara/corpus/**"
+  - "copybara/adapters/**"
+forbidden_paths:
+  - ".ledger/**"
+  - ".agents/**"
+  - ".vanguard/vanguard.lock"
+  - "audit/**"
+  - "**/.permit-key"
+  - "**/secrets-*.env"

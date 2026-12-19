@@ -1,0 +1,53 @@
+name: quality-gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  secrets:
+    name: G1 secret scan (gitleaks, fail-closed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          config-path: .gitleaks.toml
+
+  hygiene:
+    name: G2/G5 repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: forbidden paths
+        run: |
+          if git ls-files | grep -E '(^|/)(\.ledger|logs/|MISSION\.md|LESSONS\.md|nohup\.out)$'; then
+            echo "forbidden internal-process paths present"; exit 1
+          fi
+      - name: junk files
+        run: |
+          if git ls-files | grep -E '\.(log|out)$'; then
+            echo "junk files present"; exit 1
+          fi
+
+  trace:
+    name: G4 commit traceability
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+      - name: every commit carries a Ledger-Item trailer
+        run: |
+          missing=0
+          for sha in $(git log --format=%H -30); do
+            if ! git log -1 --format='%(trailers:key=Ledger-Item,valueonly)' "$sha" | grep -q 'R-NX'; then
+              echo "commit $sha missing Ledger-Item trailer"; missing=1
+            fi
+          done
+          exit $missing

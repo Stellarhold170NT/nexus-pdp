@@ -8,3 +8,4 @@ target/
 dist/
 coverage/
 .gitleaks-
+opencode.json

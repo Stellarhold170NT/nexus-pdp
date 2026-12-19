@@ -1,30 +1,35 @@
 # nexus-pdp
 
-Open, contract-compatible re-implementation of the permit.io **Nexus PDP** (`permitio/nexus-pdp` 0.8.x).
+PDP Nexus — a policy decision point (PDP) server providing centralized authorization decisions for distributed applications.
 
-## Goal
+## Features
 
-Byte-level behavioral parity with the reference distribution on its implemented surface: identical endpoints, request/response shapes, error semantics, health/readiness behavior, offline/stale rules — comparable performance envelope — and an architecture that mirrors the reference design (single supervisor process managing OPA + a NATS leaf node, embedded document store, split request/sync paths).
+- **AuthZen-compatible APIs** — evaluation, evaluations, subject/resource/action search, discovery
+- **Core decision endpoints** — allow checks (single + bulk), user permissions, authorized users, user tenants
+- **Offline-first** — durable local change stream (WAL), stale-aware serving with explicit headers, offline boot mode
+- **NATS-backed distribution** — change ingestion, gap detection, rebuild orchestration
+- **Embedded policy runtime** — supervisor managing OPA workers and a NATS leaf node
+- **Health model** — always-on liveness on the public port, mirrored readiness semantics
 
 ## Repository map
 
 ```
 crates/        Rust workspace (implementation)
-docs/          Contracts, architecture blueprint, ADRs, compat matrix
-copybara/      Transform configs and verification workflow for feature porting
-tests/         Differential test harness (golden corpus vs reference 0.8.4)
-.agents/       Multi-agent governance and harness configuration
+docs/          Contracts, architecture blueprint, ADRs, compatibility matrix
+copybara/      Transform configs and verification workflow
+tests/         Differential test harness (golden corpus)
+.agents/       Harness configuration
 ```
 
 ## Documentation-first workflow
 
-1. `docs/CONTRACT.md` — external I/O contract derived from official docs and the reference image.
+1. `docs/CONTRACT.md` — external I/O contract (endpoints, environment, health, offline/stale semantics).
 2. `docs/ARCH-BLUEPRINT.md` — architecture, invariants, ADRs (locked before implementation).
-3. `tests/` — differential verification against a live reference instance.
+3. `tests/` — differential verification against a golden corpus.
 
-## Governance
+## Quality gates
 
-This repository is built by a permission-separated agent team (planner / writer / judge council; red-team loop; ledger-backed task state). See `.agents/` for harness configuration. Architecture invariants are enforced before and after implementation via a fail-closed documentation check.
+Every change passes: secret scanning (gitleaks, fail-closed) → repository hygiene check → documentation staleness guard (vanguard) → ledger traceability (commit-to-item trailer). See `docs/GOVERNANCE.md`.
 
 ## License
 

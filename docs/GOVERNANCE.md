@@ -1,0 +1,25 @@
+# GOVERNANCE — Quality Gates
+
+This repository enforces fail-closed quality gates on every push. A change that fails any gate does not land.
+
+## Gates
+
+| Gate | Tool | Scope | Failure mode |
+|------|------|-------|--------------|
+| G1 Secrets | gitleaks + `.gitleaks.toml` | full history + worktree | block |
+| G2 Hygiene | hook + CI | no logs, dumps, scratch files | block |
+| G3 Doc staleness | vanguard check | contracts vs implementation drift | warn, then block after CONTRACT.md lands |
+| G4 Traceability | commit trailer `Ledger-Item: R-NXxx` | every commit maps to a tracked task | block (initial scaffold: R-NX0) |
+| G5 Process isolation | hook + CI | internal task-state paths never enter the repo | block |
+
+## Rules
+
+1. **No secrets, ever.** Tokens live outside the repository; documentation refers to keys in masked form only.
+2. **No process logs.** Runtime logs, task state, and coordination messages are working artifacts, not product.
+3. **Traceability.** Each commit carries `Ledger-Item: R-NXxx` linking it to the task it fulfills.
+4. **Review before merge.** Changes to `docs/CONTRACT.md` and `crates/` require an independent review pass (adversarial review team, tracked as task items).
+5. **Documentation-first.** `docs/CONTRACT.md` and `docs/ARCH-BLUEPRINT.md` are locked before implementation begins; behavioral changes update contracts first.
+
+## Red-team loop
+
+Findings are triaged by severity (S0–S4). S0/S1 block any release. Each fix is re-hunted; the loop runs at least three rounds before a wave closes.
