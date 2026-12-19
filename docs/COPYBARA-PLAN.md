@@ -1,3 +1,12 @@
+---
+id: copybara-plan
+schema: document
+watches:
+  paths:
+    - "copybara/**"
+  review_after: 30d
+---
+
 # Copybara Plan
 
 Verification-first porting plan: behavior is mapped and copied from the old PDP into the rebuild, and compatibility is proven against the reference image, not asserted from code reading.
@@ -33,7 +42,7 @@ Verification-first porting plan: behavior is mapped and copied from the old PDP 
 | AuthZen routes (6) | `pdp-server/src/api/authzen/mod.rs:18-40` | authz crate | writer-authz (R-NX6) |
 | Horizon local/facts/cloud routes | `horizon/pdp.py:677-697`, `horizon/proxy/api.py:85` | sync crate, only rows the reference serves | writer-sync (R-NX7) |
 | Trino routes (3) | `pdp-server/src/api/trino/mod.rs:14-17` | none | none (judge approves the divergence) |
-| OPAL websocket policy sync | `opal_client` in `horizon/facts/update_subscriber.py:8`; no NATS (grep: 0 matches) | NATS leaf + LOCAL_WAL + ingest + gap detector + rebuild | writer-sync (R-NX7) |
+| OPAL websocket policy sync | `opal_client` in `horizon/facts/update_subscriber.py:9`; no NATS (grep: 0 matches) | NATS leaf + LOCAL_WAL + ingest + gap detector + rebuild | writer-sync (R-NX7) |
 | Health handlers | `pdp-server/src/api/health/handlers.rs:134-174` | supervisor core + health model | writer-core (R-NX5) |
 
 ## Divergence control
@@ -41,7 +50,7 @@ Verification-first porting plan: behavior is mapped and copied from the old PDP 
 - Diff records are shape-only: stage, piece, kind, first differing byte offset, length delta, 16-hex fingerprint. Raw payloads never enter records, logs, or prompts.
 - `copybara triage ingest .copybara/records.jsonl` groups diffs; exit 2 means new or reopened bug kinds.
 - Only a human may mark a fingerprint `intentional` or `wontfix`. The seat running the wave escalates with `ledger msg send --to judge --kind question` and waits for the reply.
-- `copybara gate --min-rate 1.0` exits 0 only when `vanguard check` is clean, no fingerprint is `open`, `in_progress`, or `reopened`, and the latest build match rate reaches the threshold.
+- `copybara gate --min-rate 1.0` exits 0 only when `vanguard check` is clean, no fingerprint is `open`, `in_progress`, `reopened`, or `needs_human`, and the latest build match rate reaches the threshold.
 
 ## Verify workflow
 

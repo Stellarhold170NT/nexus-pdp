@@ -1,3 +1,12 @@
+---
+id: old-pdp-map
+schema: document
+watches:
+  paths:
+    - "docs/CONTRACT.md"
+  review_after: 30d
+---
+
 # Old PDP map: permitio/PDP -> Nexus PDP
 
 Repo: `/root/lab/src/PDP` (clone of `permitio/PDP`, the container PDP image `permitio/pdp-v2`). Target: `permitio/nexus-pdp:0.8.4`, contract in [CONTRACT.md](CONTRACT.md).
@@ -11,7 +20,7 @@ This map reads the real code. Every code claim cites `file:line` inside `/root/l
 - The Rust process supervises the Python child and uses an inline OPA: `PDP_HORIZON_PYTHON_PATH` default `python3` (`pdp-server/src/config/horizon.rs:19`), `OPAL_INLINE_OPA_EXEC_PATH=/app/bin/opa` (`Dockerfile:377`).
 - Ports at runtime (`Dockerfile:469-471,478`): Rust API on `PDP_PORT=7000`, Python horizon on `PDP_HORIZON_PORT=7001` (host `0.0.0.0`, `horizon.rs:7-11`), OPA on 8181; `EXPOSE 7000 7001 8181`.
 - Split of duties: the Rust server answers the fast path (authz, AuthZen, health) and forwards every unmatched path to horizon (`pdp-server/src/api/horizon_fallback.rs:15-22`, wired in `pdp-server/src/api/mod.rs:36-40`); horizon carries the OPAL sync, the legacy enforcer routes, `/cloud` `/facts` proxying, `/local/*`, and system routes (`horizon/pdp.py:656-735`).
-- Config: `PDP_API_KEY` required (`pdp-server/src/config/mod.rs:17`); `PDP_CONTROL_PLANE=https://api.permit.io` (`Dockerfile:442`); `PDP_BACKEND_SERVICE_URL` is horizon's proxy target (`horizon/proxy/api.py:103`); OPA query timeout `PDP_OPA_CLIENT_QUERY_TIMEOUT` default 1 s (`pdp-server/src/config/opa.rs:11`); no persistent volume required [S1].
+- Config: `PDP_API_KEY` required (`pdp-server/src/config/mod.rs:17`); `PDP_CONTROL_PLANE=https://api.permit.io` (`Dockerfile:442`); `PDP_BACKEND_SERVICE_URL` is horizon's proxy target (`horizon/proxy/api.py:107`, defined in `horizon/config.py:124`); OPA query timeout `PDP_OPA_CLIENT_QUERY_TIMEOUT` default 1 s (`pdp-server/src/config/opa.rs:11`); no persistent volume required [S1].
 
 ## Endpoints in code
 
@@ -32,7 +41,7 @@ This map reads the real code. Every code claim cites `file:line` inside `/root/l
 | `POST /access/v1/search/action` | `pdp-server/src/api/authzen/mod.rs` (router, last entry) | action search |
 | Trino routes | `pdp-server/src/api/mod.rs:18-19,31-32` | enabled by `PDP_TRINO_AUTHZ_CONFIG_PATH` / `PDP_ALLOW_UNAUTHENTICATED_TRINO` (`config/mod.rs:37-46`) |
 
-- Auth middleware (`pdp-server/src/api/authn_middleware.rs:12-70`): missing header -> `401` plain text; header without `Bearer ` prefix or wrong key -> `403` plain text; any scheme capitalization accepted; constant-time compare (`subtle::ConstantTimeEq`, line 67); no key yet -> `503` `NO_KEY_YET`.
+- Auth middleware (`pdp-server/src/api/authn_middleware.rs:12-70`): missing header -> `401` plain text; header without `Bearer ` prefix or wrong key -> `403` plain text; any scheme capitalization accepted; constant-time compare (`subtle::ConstantTimeEq`, lines 66-69); no key yet -> `503` `NO_KEY_YET`.
 - Error shape for internal failures: `{"detail": "<message>"}` (`pdp-server/src/errors.rs:33-41`).
 
 ### Python (horizon), port 7001, reached through the Rust fallback on 7000
@@ -52,7 +61,7 @@ This map reads the real code. Every code claim cites `file:line` inside `/root/l
 | `/cloud/{path}` (all methods) | `horizon/proxy/api.py:84-112` | forwards to `BACKEND_SERVICE_URL`; write routes (`PUT users`, `DELETE users/{id}`, `POST role_assignments`, `DELETE role_assignments`) send `X-Include-Patch: true` and patch the local store from the response `patch` (lines 43-82) |
 | `/sdk/{path}` (all methods) | `horizon/proxy/api.py:131-139` | legacy proxy |
 | `/healthchecks/opa/ready\|healthy\|system` | `horizon/proxy/api.py:117-160` | proxy to OPA |
-| `/facts/*` and `/v2/facts/{proj_id}/{env_id}/*` | `horizon/facts/router.py:35,177,220,259,315,440`, mounted `horizon/pdp.py:692-704` | `POST users`, `POST tenants`, `POST/DELETE users/{id}/roles`, `POST/DELETE role_assignments`, `POST resource_instances`, `PATCH resource_instances/{id}`, `POST relationship_tuples`; read-your-own-writes wait (`facts/dependencies.py:45-62`: `X-Wait-timeout`, default `LOCAL_FACTS_WAIT_TIMEOUT`; `X-Timeout-Policy`) |
+| `/facts/*` and `/v2/facts/{proj_id}/{env_id}/*` | `horizon/facts/router.py:35,62,177,220,259,315,440`, mounted `horizon/pdp.py:692-704` | `POST users`, `POST tenants`, `POST/DELETE users/{id}/roles`, `POST/DELETE role_assignments`, `POST resource_instances`, `PATCH resource_instances/{id}`, `POST relationship_tuples`; read-your-own-writes wait (`facts/dependencies.py:45-62`: `X-Wait-timeout`, default `LOCAL_FACTS_WAIT_TIMEOUT`; `X-Timeout-Policy`) |
 | `GET /health` | `horizon/enforcer/api.py:311-329` | 200 `{"status":"ok"}` or 503 `{"status":"unavailable"}` |
 | `GET /version` | `horizon/system/api.py:15-23` | bearer |
 | `POST /_exit` | `horizon/system/api.py:24-35` | control key, exits the app |
@@ -88,8 +97,8 @@ This map reads the real code. Every code claim cites `file:line` inside `/root/l
 | Health | `{horizon, opa, cache}` components on 7000; horizon `/health` on 7001 (`health/handlers.rs`, `enforcer/api.py:311`) | 10 sync components + `ingest`; `state` machine; `/health/detail` needs bearer; probes on 7001 [S3] |
 | Cold start | none (in-memory OPA data) | volume-based; port 7000 closed until first ready -> connection refused [S3] |
 | `/ready` | Rust component check on 7000 (`health/handlers.rs:164`) | mirrors `:7001 /health/ready`, body `{"status":"ok"\|"error"}` [S3] |
-| Forwarding target | horizon -> `PDP_BACKEND_SERVICE_URL` (`proxy/api.py:103`) | Rust -> `PDP_BACKEND_URL` (0.8.4), with `error_code` bodies, path-traversal rejection, method allowlist [S1] |
-| Facts wait | `X-Permit-Update-Id`, store patch (`facts/*`) | Nexus never applies writes; waits for the control-plane change, ~600 s ceiling, 1024-wait cap [S1] |
+| Forwarding target | horizon -> `PDP_BACKEND_SERVICE_URL` (`proxy/api.py:107`) | Rust -> `PDP_BACKEND_URL` (0.8.4), with `error_code` bodies, path-traversal rejection, method allowlist [S1] |
+| Facts wait | `X-Permit-Update-Id` (`facts/opal_forwarder.py:49`), store patch | Nexus never applies writes; waits for the control-plane change, ~600 s ceiling, 1024-wait cap [S1] |
 | ABAC | evaluated (OPA with condition sets) [S3] | deny, never an error [S3] |
 | OPA exposure | 8181 exposed; direct SDK access works [S3] | loopback only; direct access impossible [S3] |
 
@@ -108,15 +117,16 @@ This map reads the real code. Every code claim cites `file:line` inside `/root/l
 | `/version`, `/_exit`, `/scalar`, `/openapi.json` | `system/api.py:15-35`, `pdp.py:726` | no counterpart documented; `VERIFY` against the real image |
 | `/policy-updater/trigger`, `/data-updater/trigger`, `/update_policy*` | `pdp.py:737` | no counterpart (sync is NATS-driven); `VERIFY` |
 | Trino routes | `pdp-server/src/api/mod.rs:18` | no counterpart documented; `VERIFY` |
-| OPAL client, Python runtime | `pyproject.toml`, `Dockerfile:429-437` | Nexus has no Python runtime [S2] |
-| `Cache-Control` handling on decision endpoints | `headers.rs:196-215` | accept and ignore (CONTRACT.md "Endpoints Nexus does not implement") |
+| OPAL client, Python runtime | `pyproject.toml:13`, `Dockerfile:429-437` | Nexus has no Python runtime [S2] |
+| `Cache-Control` handling on decision endpoints | `headers.rs:196-215` | accept and ignore (CONTRACT.md 3.7) |
 
 ### Process-model mapping for the rebuild
 
 | Old process | Nexus replacement |
 |---|---|
 | Rust `pdp-server` (Axum) | one Rust supervisor process: authorization API on 7000, health on 7001, query loopback 7002, bundle loopback 7003 [S2] |
-| Python horizon (OPAL client) | NATS leaf node child process + change ingest / gap detector / rebuild orchestrator tasks [S2] |
+| Python horizon (OPAL client) | NATS leaf node child process [S2] |
+| horizon change-sync duties | in-process tasks: change ingest, gap detector, rebuild orchestrator [S2] |
 | OPA (inline, exposed 8181) | OPA child process, loopback 8181 only [S2] |
 | OPA in-memory JSON data | SurrealDB on RocksDB at `EDGE_DB_PATH`, cache sized from the memory limit [S1], [S2] |
 

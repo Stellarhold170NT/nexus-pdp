@@ -1,3 +1,14 @@
+---
+id: contract
+schema: document
+watches:
+  paths:
+    - "crates/**"
+    - "tests/**"
+    - "crates/*/**"
+  review_after: 7d
+---
+
 # Nexus PDP I/O contract
 
 Contract for the Nexus PDP rebuild in this repo. Baseline: `permitio/nexus-pdp:0.8.4`.
@@ -68,7 +79,7 @@ The image exposes only 7000 and 7001. [A1]
 - The scheme is accepted only as `Bearer` or `bearer`; any other capitalization gets 401 even with the right key. The container PDP accepts any capitalization. [A9]
 - Nexus error semantics differ from the container PDP [A9]:
   - 401 is a JSON body `{"message": "Unauthorized"}` (the container PDP answers plain text).
-  - Nexus parses the request body before checking the token: a body that is not valid JSON gets 400 plain text, a missing or wrong-typed required field gets 422 plain text, a missing `Content-Type: application/json` gets 415 plain text, and a body over 2 MiB gets 413 plain text, even when the token is missing or wrong.
+  - Nexus parses the request body before checking the token: a body that is not valid JSON gets 400 plain text, a missing or wrong-typed required field gets 422 plain text, a missing `Content-Type: application/json` gets 415 plain text, and a body over 2 MB gets 413 plain text, even when the token is missing or wrong.
 - `GET /health` and `GET /health/ready` on :7001 need no authentication. [A5] [A6]
 - `GET /health/detail` requires the same bearer. [A5]
 - Forwarded routes require the same bearer; without it the PDP answers 401 with no body and forwards nothing. [A4]
@@ -95,14 +106,14 @@ Headers: `X-Permit-Stale-Seconds` on 2xx answers of authenticated requests while
 
 Timeout semantics: a data query that runs past `QUERY_DEFAULT_TIMEOUT_MS` fails, and the check returns the normal deny answer; the only distinguishing signal is a `Failed to query` warning in the PDP log. [A4]
 
-Errors [A9]: 401 JSON per Section 2; 400 plain text for invalid JSON; 422 plain text for a missing or wrong-typed field; 415 plain text without `Content-Type: application/json`; 413 plain text over 2 MiB. The body is parsed before the token check. 5xx bodies are `docs-silent`.
+Errors: Section 2 applies here — [A9] states the body-before-token rule for every Nexus endpoint, so a bad body gets 400, 422, 415, or 413 plain text and a bad token gets the 401 JSON body, even when both are wrong. The 5xx body is `docs-silent`; the container PDP baseline is `401`/`403` plain text on credentials and `{"detail": "<message>"}` on internal errors (`pdp-server/src/api/authn_middleware.rs:12-70`, `pdp-server/src/errors.rs:33-41`). Verify.
 
 ### 3.2 POST /allowed/bulk
 
 - Request: a JSON array of `/allowed` check objects, same item schema. [B2]
 - Response: one decision per item, in request order; SDKs flatten it to an array of booleans. [B2]
 - The container PDP body is `{"allow": [<decision objects>]}`; whether 0.8.4 keeps this shape is `docs-silent`. Verify.
-- A bulk check that exceeds the query deadline returns a timeout error instead of decisions. [B2]
+- On the container PDP, a bulk check that exceeds `PDP_OPA_CLIENT_QUERY_TIMEOUT` (default 1 s) returns a timeout error instead of decisions. [B2] On Nexus the equivalent knob is `QUERY_DEFAULT_TIMEOUT_MS`, whose documented failure mode is the normal deny with a `Failed to query` warning [A4]; the bulk-specific 0.8.4 behavior is `docs-silent`. Verify.
 
 ### 3.3 POST /user-permissions
 
@@ -131,7 +142,7 @@ Response:
 - `tenant`: the tenant the result is about. [B4]
 - `users`: object keyed by user key; each value is the list of role assignments that grant the action, each with `user`, `tenant`, `resource`, `role`. [B4]
 
-Role formats: instance roles are `type#role`; a tenant-level assignment carries resource `__tenant:<tenant_key>` and the bare role key on the container PDP. [B4]
+Role formats: instance roles are `type#role`; a tenant-level assignment carries resource `__tenant:<tenant_key>` and the bare role key on the container PDP, while the Cloud PDP prints `__tenant#<role>`. [B4] The 0.8.4 tenant-level role string is `docs-silent`. Verify.
 
 Context flag `enable_abac_authorized_users: true` adds ABAC-derived users on the container PDP only (Section 9). [B4]
 
@@ -187,6 +198,8 @@ Required body fields and equivalence, per [A9]:
 - CORS headers on locally served routes [A3]
 - Kong, NGINX, Envoy integrations; custom data sources [A3]
 - ABAC policies: denied, not an error (Section 9) [A3]
+
+`Cache-Control`: the container PDP honors `no-cache` and `no-store` and parses but ignores `max-age=` on the decision endpoints (old code `pdp-server/src/headers.rs:196-215`). The Nexus configuration reference lists no cache settings [A4]. The rebuild accepts and ignores `Cache-Control` on the decision endpoints; the 0.8.4 behavior is `docs-silent`. Verify.
 
 ### 3.8 Unknown paths
 

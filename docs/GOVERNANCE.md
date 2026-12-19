@@ -1,3 +1,13 @@
+---
+id: governance
+schema: document
+watches:
+  paths:
+    - ".gitleaks.toml"
+    - ".github/workflows/**"
+  review_after: 90d
+---
+
 # GOVERNANCE — Quality Gates
 
 This repository enforces fail-closed quality gates on every push. A change that fails any gate does not land.
