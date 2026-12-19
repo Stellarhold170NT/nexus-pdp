@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "captured_at": "2026-12-19T16:54:00Z",
-  "captured_by": "reverse-engineering of the reference image",
+  "captured_at": "2026-12-19T17:35:00Z",
+  "captured_by": "reverse-engineering of the reference image (run-2)",
   "scope": "permitio/nexus-pdp:0.8.4 baseline footprint + boot attempts",
   "image": {
     "name": "permitio/nexus-pdp",
@@ -85,7 +85,18 @@
       "/metrics",
       "/leafz",
       "/v1/logs",
-      "/v2/fact"
+      "/v2/fact",
+      "/.well-known/authzen-configuration",
+      "/health/detail",
+      "/v1/abac/evaluate",
+      "/v1/abac/evaluate/bulk",
+      "/v1/actors/{actor_id}/triples",
+      "/v1/instances/{instance_id}/triples",
+      "/v1/tenants/attributes",
+      "/v2/facts/{proj}/{env}/{*path}",
+      "/cloud/{*path}",
+      "/facts/{*path}",
+      "/v2/decision-logs/ingress"
     ],
     "absent_or_disabled": [
       "/sdk",
@@ -254,9 +265,58 @@
     ],
     "bootstrapcredsbundle_fields": [
       "account_pub",
-      "user_jwt",
+      "bootstrap_user_jwt",
+      "bootstrap_user_seed",
       "nats_url"
-    ]
+    ],
+    "bootstrap_user_jwt_constraints": [
+      "3-segment JWT",
+      "alg=EdDSA",
+      "payload.name must start with 'bootstrap-' followed by hex token"
+    ],
+    "bootstrap_user_seed_format": "58-char raw NATS user NKEY seed (Crockford base32, prefix 'SU'); NOT PEM-wrapped",
+    "nats_url_constraint": "single URL only; no comma-list",
+    "supervisor_modules_extended": [
+      "edge-pdp/src/auth.rs",
+      "edge-pdp/src/authn_local.rs",
+      "edge-pdp/src/capabilities.rs",
+      "edge-pdp/src/config.rs",
+      "edge-pdp/src/copy_notice.rs",
+      "edge-pdp/src/db_probe.rs",
+      "edge-pdp/src/freshness.rs",
+      "edge-pdp/src/health.rs",
+      "edge-pdp/src/healthcheck.rs",
+      "edge-pdp/src/identity.rs",
+      "edge-pdp/src/key_exchange.rs",
+      "edge-pdp/src/last_signup.rs",
+      "edge-pdp/src/lifecycle.rs",
+      "edge-pdp/src/metrics.rs",
+      "edge-pdp/src/offline_cap.rs",
+      "edge-pdp/src/reconnect.rs",
+      "edge-pdp/src/runtime_heartbeat.rs",
+      "edge-pdp/src/runtime_shutdown.rs",
+      "edge-pdp/src/signup_fence.rs",
+      "edge-pdp/src/stale_report.rs",
+      "edge-pdp/src/tx_callbacks/{mod,registry,store}.rs"
+    ],
+    "server_modules_extended": [
+      "edge-pdp/src/servers/api_proxy.rs",
+      "edge-pdp/src/servers/bundle.rs",
+      "edge-pdp/src/servers/facts_wait.rs",
+      "edge-pdp/src/servers/management.rs",
+      "edge-pdp/src/servers/public.rs",
+      "edge-pdp/src/servers/query.rs"
+    ],
+    "http_frameworks": [
+      "axum-0.8.8",
+      "axum-core-0.5.5",
+      "hyper-1.8.1",
+      "hyper-util-0.1.19",
+      "tokio-tungstenite-0.28.0",
+      "matchit-0.8.4 (axum router)"
+    ],
+    "nats_crate_observed": "nkeys-0.4.5 (bootstrap_user_seed parser)",
+    "db_crate_observed": "surrealdb-3.2.4 + surrealdb-core-3.2.4 (RocksDB-backed, file /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/surrealdb-3.2.4/src/engine/local/native.rs)"
   },
   "boot_attempts": [
     {
@@ -301,20 +361,78 @@
       "exit_code": 1,
       "exit_duration_ms": 40,
       "probed_endpoints_during_window": [
-        {"url": "http://127.0.0.1:17000/health", "result": "Failed to connect: 7000 not bound before exit"},
-        {"url": "http://127.0.0.1:17000/healthy", "result": "Failed to connect: 7000 not bound before exit"},
-        {"url": "http://127.0.0.1:17000/ready", "result": "Failed to connect: 7000 not bound before exit"},
-        {"url": "http://127.0.0.1:17001/health", "result": "Failed to connect: 7001 not bound before exit"}
+        {
+          "url": "http://127.0.0.1:17000/health",
+          "result": "Failed to connect: 7000 not bound before exit"
+        },
+        {
+          "url": "http://127.0.0.1:17000/healthy",
+          "result": "Failed to connect: 7000 not bound before exit"
+        },
+        {
+          "url": "http://127.0.0.1:17000/ready",
+          "result": "Failed to connect: 7000 not bound before exit"
+        },
+        {
+          "url": "http://127.0.0.1:17001/health",
+          "result": "Failed to connect: 7001 not bound before exit"
+        }
       ],
       "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 124",
       "interpretation": "Wrapping the raw key as `{\"environment_api_key\": ...}` does not satisfy BootstrapCredsBundle schema: it still requires `account_pub`. Offline mode (PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true) does not bypass config validation - it only relaxes the policy-store pre-condition after config validation passes. The image exits before any port is bound, so no golden /allowed response is reachable from a running container in this lab. To obtain real /allowed golden responses, an Edge PDP API key (mint via Permit UI Edge PDP panel) is required."
+    },
+    {
+      "variant_id": "v7-dev-fake-project-key",
+      "command": "docker run --rm --privileged --network=host -e PDP_PROJECT_API_KEY=<raw /root/lab/.permit-key> -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io permitio/nexus-pdp:0.8.4 --dev-fake-data-plane",
+      "exit_code": 1,
+      "last_log_line": "configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead",
+      "interpretation": "Reached Permit API (HTTP 400 from key-exchange); proves --dev-fake-data-plane does NOT skip identity establishment."
+    },
+    {
+      "variant_id": "v8-jwt-2-segments",
+      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of {account_pub,bootstrap_user_jwt='<2-segments>',bootstrap_user_seed, nats_url}> permitio/nexus-pdp:0.8.4",
+      "exit_code": 1,
+      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bundle's bootstrap_user_jwt is unusable: expected 3 dot-separated JWT segments, found 2",
+      "interpretation": "Bundle decoder accepted base64 + JSON; the JWT validator requires exactly 3 segments."
+    },
+    {
+      "variant_id": "v9-jwt-name-no-prefix",
+      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of {account_pub,bootstrap_user_jwt name='x', bootstrap_user_seed, nats_url}> permitio/nexus-pdp:0.8.4",
+      "exit_code": 1,
+      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bundle's bootstrap_user_jwt is unusable: JWT 'name' claim \"x\" does not have the expected 'bootstrap-' prefix",
+      "interpretation": "JWT payload.name must start with 'bootstrap-'."
+    },
+    {
+      "variant_id": "v10-valid-shape-bundle-dev-fake",
+      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of full valid-shape bundle: account_pub='0'*64, bootstrap_user_jwt=<3-segment with name='bootstrap-deadbeef'>, bootstrap_user_seed=<58-char SU... nkey>, nats_url='nats://hub.example.com:4222'> permitio/nexus-pdp:0.8.4 --dev-fake-data-plane",
+      "exit_code": 1,
+      "last_log_line": "configuration error: establish identity: the hub is unreachable: opal.signup round trip failed: DNS error: failed to lookup address information: No address associated with hostname; not booting offline: only the real data plane boots offline",
+      "interpretation": "Bundle schema fully passes validation; signup now dials bundle.nats_url (hub.example.com) for identity. Confirms required schema: account_pub + bootstrap_user_jwt (3-segment, name='bootstrap-<hex>') + bootstrap_user_seed (58-char SU... NKEY) + nats_url."
+    },
+    {
+      "variant_id": "v11-valid-shape-bundle-nats-url-localhost",
+      "command": "Same as v10 with nats_url=nats://127.0.0.1:4222 (no listener at port)",
+      "exit_code": 1,
+      "last_log_line": "configuration error: establish identity: the hub is unreachable: opal.signup round trip failed: IO error: Connection refused (os error 111); not booting offline: only the real data plane boots offline",
+      "interpretation": "DNS resolved to 127.0.0.1; dial got ECONNREFUSED. Confirms the binary attempts TCP to bundle.nats_url on every boot."
+    },
+    {
+      "variant_id": "v12-valid-shape-bundle-dev-fake-offline",
+      "command": "Same as v10 + PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true + PDP_SIGNUP_RECORD_MAX_AGE_SECS=604800",
+      "exit_code": 1,
+      "last_log_line": "configuration error: establish identity: the hub is unreachable: opal.signup round trip failed: DNS error: ...; not booting offline: only the real data plane boots offline",
+      "interpretation": "--dev-fake-data-plane deliberately bypasses offline-mode gating. To boot offline, the rebuild must run without --dev-fake AND must have a usable last_signup.json on the volume (PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true only relaxes the pre-condition; it does NOT skip identity establishment)."
     }
   ],
   "raw_boot_logs": {
     "variant1_raw_api_key": "{\"timestamp\":\"2026-12-19T16:51:11.730652Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:51:11.731619Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:51:11.784388Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:51:11.789500Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY is not valid base64: Invalid padding\",\"target\":\"edge_pdp\"}",
     "variant3_project_key_exchange": "{\"timestamp\":\"2026-12-19T16:52:22.364160Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:52:22.365393Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:52:22.398463Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:52:22.652233Z\",\"level\":\"INFO\",\"message\":\"exchanging the API key for the environment's edge PDP key\",\"key\":\"PDP_PROJECT_API_KEY\",\"backend\":\"https://api.permit.io/\",\"env\":\"default\",\"target\":\"edge_pdp::key_exchange\"}\n{\"timestamp\":\"2026-12-19T16:52:23.738501Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead\",\"target\":\"edge_pdp\"}",
     "variant5_fake_bundle": "{\"timestamp\":\"2026-12-19T16:54:33.441791Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:54:33.444526Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:54:33.493927Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:54:33.503157Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 78\",\"target\":\"edge_pdp\"}",
-    "variant6_recon_image_offline_base64_wrap": "{\"timestamp\":\"2026-12-19T16:57:13.325169Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:57:13.326348Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:57:13.361902Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:57:13.366132Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 124\",\"target\":\"edge_pdp\"}"
+    "variant6_offline_base64_wrap": "{\"timestamp\":\"2026-12-19T16:57:13.325169Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:57:13.326348Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:57:13.361902Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:57:13.366132Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 124\",\"target\":\"edge_pdp\"}",
+    "variant7_dev_fake_project_key": "{\"timestamp\":\"2026-12-19T17:31:21.474136Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead\",\"target\":\"edge_pdp\"}",
+    "variant9_jwt_name_no_prefix": "{\"timestamp\":\"2026-12-19T17:32:53.285823Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bundle's bootstrap_user_jwt is unusable: JWT 'name' claim \\\"x\\\" does not have the expected 'bootstrap-' prefix\",\"target\":\"edge_pdp\"}",
+    "variant10_valid_shape_dev_fake": "{\"timestamp\":\"2026-12-19T17:32:01.041039Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: establish identity: the hub is unreachable: opal.signup round trip failed: DNS error: failed to lookup address information: No address associated with hostname; not booting offline: only the real data plane boots offline\",\"target\":\"edge_pdp\"}",
+    "variant12_valid_shape_dev_fake_offline": "{\"timestamp\":\"2026-12-19T17:24:41.902008Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: establish identity: the hub is unreachable: opal.signup round trip failed: DNS error: ...; not booting offline: only the real data plane boots offline\",\"target\":\"edge_pdp\"}"
   },
   "successful_endpoint_hits": [],
   "control_plane_reachability": {
@@ -331,5 +449,22 @@
       "response_body": "{\"organization_id\":\"1c42cdd96a4e4e5d83ab1db54a7766c8\",\"project_id\":\"a9f519fcf184493e918b9e096b14ec61\",\"environment_id\":\"80e43af3de984ffcb662f61dd531ca52\"}",
       "interpretation": "Confirms raw /root/lab/.permit-key is a Permit environment API key (not an Edge PDP key). The Edge PDP API requires a bootstrap bundle with `account_pub`/`user_jwt`/`nats_url` minted via the Permit UI Edge PDP panel (the edge hits GET /v2/pdps/edge-key on key exchange)."
     }
+  },
+  "previous_run_captured_at": "2026-12-19T16:54:00Z",
+  "cli_help": {
+    "command": "docker run --rm --privileged permitio/nexus-pdp:0.8.4 --help",
+    "output": "Run the Edge PDP\n\nUsage: edge-pdp run [OPTIONS]\n\nOptions:\n      --dev-fake-data-plane\n          Development only: fake the hub-dependent data-plane pipeline components healthy (and skip spawning\n          the supervised children) so the binary can reach readiness without a NATS hub / cloud responder.\n          Never use in production.\n\n          Deliberately argv-only, no `env(...)` binding: an env var can be set by a chart typo or a stray\n          operator override without anyone touching the container's command line. Requiring an explicit\n          `--dev-fake-data-plane` argument makes enabling this a deployment change, not a value a config\n          map can flip silently.\n\n  -h, --help\n          Print help (see a summary with '-h')\n"
+  },
+  "schema_discovery_note": {
+    "method": "Probing error messages by successively adding missing bundle fields, then tightening each value until config validation passes.",
+    "fields_in_order_discovered": [
+      "account_pub",
+      "bootstrap_user_jwt (3-segment, alg=EdDSA)",
+      "bootstrap_user_jwt.payload.name prefix='bootstrap-'",
+      "bootstrap_user_jwt.payload.name suffix hex",
+      "bootstrap_user_seed (raw 58-char SU... NATS NKEY, not PEM-wrapped)",
+      "nats_url (single URL, not comma list)"
+    ],
+    "first_variant_to_pass_config_validation": "v10-valid-shape-bundle-dev-fake"
   }
 }

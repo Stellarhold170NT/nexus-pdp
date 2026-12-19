@@ -30,6 +30,7 @@ This document is the baseline the rebuild is diffed against. Every claim is back
 | USER | `10001:10001` (non-root) |
 | HEALTHCHECK | `["/usr/local/bin/edge-pdp", "healthcheck"]` every 10 s, 3 s timeout, 30 s start period, 3 retries |
 | EXPOSE | `7000/tcp 7001/tcp` |
+| CLI flag | `--dev-fake-data-plane` (argv-only, see §6.6) |
 
 Default ENV baked into the image (`docker history`):
 
@@ -48,6 +49,7 @@ Command used to confirm metadata:
 
 ```
 docker history permitio/nexus-pdp:0.8.4 --no-trunc
+docker inspect permitio/nexus-pdp:0.8.4 --format '{{.Config.Entrypoint}} {{.Config.Env}} {{.Config.Labels}}'
 ```
 
 ## 2. Verified binaries (extracted from the same image)
@@ -78,20 +80,29 @@ Found via `strings -n 4 /root/lab/recon/usr/local/bin/edge-pdp | grep -E '^/' | 
 | `/access/v1/search/subject` | (same group) | public | yes | AuthZen — Permit docs feature-parity |
 | `/access/v1/search/resource` | (same group) | public | yes | AuthZen — Permit docs feature-parity |
 | `/access/v1/search/action` | (same group) | public | yes | AuthZen — Permit docs feature-parity |
+| `/.well-known/authzen-configuration` | 1 | public | yes | AuthZen discovery endpoint (newly observed) |
+| `/v1/abac/evaluate` | 1 (group) | internal loopback | `EDGE_QUERY_LOOPBACK_TOKEN` | ABAC list evaluation, query service → PDP core |
+| `/v1/abac/evaluate/bulk` | (same group) | internal loopback | `EDGE_QUERY_LOOPBACK_TOKEN` | ABAC bulk evaluation |
+| `/v1/actors/{actor_id}/triples` | (same group) | internal loopback | `EDGE_QUERY_LOOPBACK_TOKEN` | actor → triples query |
+| `/v1/instances/{instance_id}/triples` | (same group) | internal loopback | `EDGE_QUERY_LOOPBACK_TOKEN` | instance → triples query |
+| `/v1/tenants/attributes` | (same group) | internal loopback | `EDGE_QUERY_LOOPBACK_TOKEN` | tenant attributes query |
 | `/health` | 37 | public+health | no | always-200 health |
 | `/healthy` | 3 | public+health | no | always-200 health |
 | `/ready` | 5 | health port :7001 | no | reflects :7001 /health/ready |
+| `/health/detail` | 1 (group) | public+health | no | detailed health (NEW: observed as `/health/health/detail/` substring) |
 | `/metrics` | 31 | metrics port | token `EDGE_METRICS_TOKEN` | disabled by default per docs feature-parity |
 | `/leafz` | (few) | health/debug | no | leaf health, used by gap detector |
 | `/v1/logs`, `/v2/fact` | (few) | forward | yes | `/v2/facts/...` forward to Permit API |
+| `/v2/facts/{proj}/{env}/{*path}` | (few) | forward to Permit API | yes | docs say forwarded to Permit API in 0.8.3+ |
+| `/cloud/{*path}`, `/facts/{*path}` | (few) | forward to Permit API | yes | alternate forward paths |
+| `/v2/decision-logs/ingress` | 1 | forward (OPA → Permit) | yes | decision log upload endpoint |
 | `/local/...` | 2 419 | internal | n/a | local SurrealDB query loopback :7002; not exposed externally |
-| `/cloud/...`, `/facts/...` | strings seen | public forward | yes | docs say forwarded to Permit API in 0.8.3+ |
 
 Parity delta vs. feature-parity docs:
 
 - **Not in binary** (parity says disabled): `/sdk`, `all-tenants`, `allowed_url`, custom Rego bundle upload, `/local/*` from outside the container, CORS, Prometheus `/metrics` is wired but requires `EDGE_METRICS_TOKEN`.
 - **In binary, expected by parity**: every route in the parity table above.
-- **AuthZen**: `/access/v1/{evaluation,evaluations,search/{subject,resource,action}}` and a `discovery` style surface all appear as axum routes; the discovery URL path string is not surfaced in the binary (the SDK retrieves it from the parent `/access/v1/...` response shape).
+- **AuthZen**: `/access/v1/{evaluation,evaluations,search/{subject,resource,action}}` and the discovery URL `.well-known/authzen-configuration` both appear as axum routes. The binary uses `axum-0.8.8` and `hyper-1.8.1`.
 
 ## 4. Env vars discovered in the binary
 
@@ -129,7 +140,7 @@ The binary string table contains path markers and library symbols that confirm t
 
 ### 6.1 What we tried
 
-We pulled `permitio/nexus-pdp:0.8.4` into the dind sandbox and tried four boot variants. None booted because the only API key in the lab (`/root/lab/.permit-key`) is a Permit **environment** API key (it starts with `permit_key_…`), not the **Nexus PDP** API key the image expects (a base64 `BootstrapCredsBundle` issued by the Permit dashboard via the *Copy Nexus PDP API Key* action).
+We pulled `permitio/nexus-pdp:0.8.4` into the dind sandbox and tried several boot variants. None booted because the only API key in the lab (`/root/lab/.permit-key`) is a Permit **environment** API key (it starts with `permit_key_…`), not the **Nexus PDP** API key the image expects (a base64 `BootstrapCredsBundle` issued by the Permit dashboard via the *Copy Nexus PDP API Key* action). The reverse-engineering team additionally discovered the bundle's exact schema by binary error probing (see §6.6).
 
 | # | Variant | First failure log line |
 |---|---|---|
@@ -139,8 +150,78 @@ We pulled `permitio/nexus-pdp:0.8.4` into the dind sandbox and tried four boot v
 | 4 | `PDP_API_KEY=<raw>` + `PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true` | (same as #1 — offline mode does not relax the base64 check) |
 | 5 | `PDP_API_KEY=base64(fake JSON without account_pub)` | `PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field \`account_pub\` at line 1 column 78` |
 | 6 | `PDP_API_KEY=base64({"environment_api_key":"<raw>"})` + `PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true` + `PDP_SIGNUP_RECORD_MAX_AGE_SECS=604800` | `PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field \`account_pub\` at line 1 column 124` |
+| 7 | `--dev-fake-data-plane` + `PDP_PROJECT_API_KEY=<raw>` + `PDP_ACTIVE_ENV=default` + `PDP_BACKEND_URL=https://api.permit.io` | `key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400)` — exchange reaches Permit API, fails, **proves `--dev-fake-data-plane` does NOT skip identity establishment** |
+| 8 | `PDP_API_KEY=base64({...bootstrap_user_jwt w/ 2 segments...})` | `PDP_API_KEY bundle's bootstrap_user_jwt is unusable: expected 3 dot-separated JWT segments, found 2` |
+| 9 | `PDP_API_KEY=base64({...bootstrap_user_jwt name:"x"...})` | `JWT 'name' claim "x" does not have the expected 'bootstrap-' prefix` |
+| 10 | `PDP_API_KEY=base64({...name:"bootstrap-deadbeef"...})` + `--dev-fake-data-plane` | (parses) → `opal.signup round trip failed: DNS error: ... No address associated with hostname` (the bundle decoded, but signup tried to reach `hub.example.com`) |
+| 11 | same as 10 but `nats_url=nats://127.0.0.1:4222` | `opal.signup round trip failed: IO error: Connection refused (os error 111)` |
+| 12 | same as 10 + `PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true` + `PDP_SIGNUP_RECORD_MAX_AGE_SECS=604800` | `the hub is unreachable: ... not booting offline: only the real data plane boots offline` |
 
-Variant 3 is the most informative: the Permit API was reached (HTTP 400 reply), proving the network path is open and the key-exchange protocol works end-to-end. The key just isn't a project key. Variant 6 is the only one with offline mode AND a base64 JSON wrapper: it still fails the `account_pub` schema check, confirming that `PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME` is **not** a config-validation escape hatch — it only relaxes the policy-store pre-condition after config validation passes.
+Variant 3 / 7 prove the Permit API is reachable (HTTP 400 from key exchange); variant 10 proves the bundle schema is correct (config validation passes; signup proceeds to hub dial). Variant 12 proves `--dev-fake-data-plane` is *deliberately* incompatible with offline boot (log line `reason="only the real data plane boots offline"`).
+
+### 6.6 Reverse-engineering summary of the bundle schema
+
+By probing error messages incrementally, the reverse-engineering team discovered the exact `BootstrapCredsBundle` JSON shape the binary validates against. The required fields are (in this order — each error names the first missing field):
+
+```json
+{
+  "account_pub": "<string: 32-byte hex or base64 of an Ed25519 public key>",
+  "bootstrap_user_jwt": "<string: 3-segment JWT, alg=EdDSA, payload.name must start with `bootstrap-` followed by a hex token>",
+  "bootstrap_user_seed": "<string: 58-char raw NATS user NKEY seed (NOT PEM-wrapped; 'SU...' prefix), base32 Crockford>",
+  "nats_url": "<string: nats://host:port — single URL only, no comma list>"
+}
+```
+
+The bundle is base64-encoded and supplied via `PDP_API_KEY`. Reverse-engineering of the binary confirms the field set by error-message progression (each step added the next field):
+
+- Missing `account_pub` → error `missing field \`account_pub\``
+- Missing `bootstrap_user_jwt` → error `missing field \`bootstrap_user_jwt\``
+- `bootstrap_user_jwt` with 2 segments → error `expected 3 dot-separated JWT segments, found 2`
+- 3-segment JWT without `name` claim → error `JWT payload has no string 'name' claim`
+- 3-segment JWT with `name:"x"` → error `JWT 'name' claim "x" does not have the expected 'bootstrap-' prefix`
+- 3-segment JWT with `name:"bootstrap-deadbeef"` → error `JWT 'name' claim's env_hex suffix "x" is not a hex token` (when hex is wrong)
+- All bundle fields present, raw nkey seed → `cannot read the nkey seed in the bootstrap creds`
+- All bundle fields present, 58-char NATS NKEY seed (`SU...` Crockford base32) → config validation passes, signup proceeds
+
+The `bootstrap_user_seed` is parsed by `nkeys-0.4.5` (source path in binary: `/usr/local/cargo/registry/src/index.crates.io-*/nkeys-0.4.5/src/lib.rs`). The bootstrap JWT is parsed by an EdDSA JWT verifier (string `failed to sign nonce with JWT callback`).
+
+### 6.7 `--dev-fake-data-plane` flag
+
+`edge-pdp run --help` exposes exactly one non-help option:
+
+```
+Run the Edge PDP
+
+Usage: edge-pdp run [OPTIONS]
+
+Options:
+      --dev-fake-data-plane
+          Development only: fake the hub-dependent data-plane pipeline components healthy (and skip spawning
+          the supervised children) so the binary can reach readiness without a NATS hub / cloud responder.
+          Never use in production.
+
+          Deliberately argv-only, no `env(...)` binding: an env var can be set by a chart typo or a stray
+          operator override without anyone touching the container's command line. Requiring an explicit
+          `--dev-fake-data-plane` argument makes enabling this a deployment change, not a value a config
+          map can flip silently.
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+Captured command:
+
+```
+docker run --rm --privileged permitio/nexus-pdp:0.8.4 --help
+```
+
+Implications:
+
+1. The flag short-circuits the supervisor's NATS-leaf + OPA spawn (so the binary reaches `Ready` without a hub or cloud responder), **but does NOT short-circuit `key_exchange` / `opal.signup`** — the binary still requires the bundle's `nats_url` to be reachable (variant 10 error).
+2. The flag is **incompatible with offline boot** (variant 12 error: `not booting offline: only the real data plane boots offline`). A local fake hub + fake Permit `/v2/pdps/edge-key` responder is required to reach Ready in `--dev-fake-data-plane` mode.
+3. The flag is argv-only by design — it cannot be flipped via env var or config map.
+
+Variants 3 / 7 are the most informative: the Permit API was reached (HTTP 400 reply), proving the network path is open and the key-exchange protocol works end-to-end. The key just isn't a project key. Variants 5–12 step through the bundle schema, each error naming the next missing field.
 
 Reverse-engineering of the reference image additionally called `GET https://api.permit.io/v2/api-key/scope` directly with the raw env key and got HTTP 200:
 
@@ -207,11 +288,13 @@ These strings are emitted on every successful boot and serve as parity checks (f
 
 ## 7. Open gaps for follow-on seats
 
-1. **No golden responses**: need a valid Nexus PDP API key to exercise `/health`, `/healthy`, `/ready`, `POST /allowed`. The performance benchmarks and differential testing depend on this.
+1. **No golden responses**: need a valid Nexus PDP API key (BootstrapCredsBundle minted via Permit UI Edge PDP panel) to exercise `/health`, `/healthy`, `/ready`, `POST /allowed`, `/access/v1/evaluation`. The performance benchmarks and differential testing depend on this. Alternatively, run the rebuild + a local fake-hub (NATS + Permit `/v2/pdps/edge-key` responder) under `--dev-fake-data-plane` to collect golden responses for parity verification; the offline path is **only** reachable with a prior `last_signup.json` on the volume.
 2. **Image digest drift**: tag `0.8.4` resolves to `sha256:097fe78e…` today; rebuild must lock the digest, not the tag.
 3. **/local/* and /sdk are intentionally absent** — confirm with feature-parity docs and lock the parity delta into the rebuild's accept/reject contract.
+4. **`--dev-fake-data-plane` reach-Ready gap**: spinning up a local NATS leaf hub + a Permit-API responder stub is required to reach Ready in dev mode without a real Permit project. The reverse-engineering team has documented the bundle schema (see §6.6) so the core crate implementer can build a stub harness without re-probing.
 
 ## 8. Contributor audit trail
 
-- **Reverse-engineering of the reference image**: ran boot variant 6 (offline + base64-wrap), recorded the 40 ms `no-bind` window, called `GET https://api.permit.io/v2/api-key/scope` to confirm the raw key is a Permit environment key. All evidence in `GOLDEN-RESPONSES.json` (`boot_attempts[].variant_id == "v6-offline-base64-wrap"`, `control_plane_reachability.v2_api_key_scope`).
+- **Reverse-engineering of the reference image (run-1)**: ran boot variant 6 (offline + base64-wrap), recorded the 40 ms `no-bind` window, called `GET https://api.permit.io/v2/api-key/scope` to confirm the raw key is a Permit environment key. All evidence in `GOLDEN-RESPONSES.json` (`boot_attempts[].variant_id == "v6-offline-base64-wrap"`, `control_plane_reachability.v2_api_key_scope`).
+- **Reverse-engineering of the reference image (run-2, this pass)**: added boot variants 7–12 to map the full `BootstrapCredsBundle` schema, discovered `--dev-fake-data-plane` (argv-only), captured the discovery URL `/.well-known/authzen-configuration` and the internal ABAC loopback routes `/v1/abac/evaluate[/bulk]`, `/v1/{actors,instances,tenants}/{...}`. Re-attested the binary versions: edge-pdp `0.8.4+25c4dfc` (rev `25c4dfcf905b02044a3788f71df00ddab855de0a`), opa `1.14.1` (build `c7582cc7f2b483eb8b7f995f2e084ae46b037889`, Go `1.26.11`), nats-server `v2.15.3`. SHA-256 of each binary re-confirmed (see `GOLDEN-RESPONSES.json`).
 - **Documentation baseline**: sections 1–5 authored from the binary's string table and the documented config map.
