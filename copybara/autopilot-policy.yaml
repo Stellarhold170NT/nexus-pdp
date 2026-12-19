@@ -1,6 +1,4 @@
-# Draft - pending activation. Policy changes are human-only (copybara AGENTS.md).
-# Not active until a human approves and places this file at
-# .vanguard/docs/state/autopilot-policy.yaml.
+# Draft - pending activation. Effective only after a human approves and places this file at .vanguard/docs/state/autopilot-policy.yaml. Policy changes are human-only.
 id: autopilot-policy
 schema: autopilot-policy
 schema_version: 1
