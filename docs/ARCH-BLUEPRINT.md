@@ -118,7 +118,7 @@ The variables of each group are exactly the ones the anchored section lists; thi
 The rebuild serves no Trino routes.
 
 - The replaced PDP serves `/trino/allowed`, `/trino/row-filter`, and `/trino/batch-column-masking` behind `PDP_TRINO_AUTHZ_CONFIG_PATH` and `PDP_ALLOW_UNAUTHENTICATED_TRINO` (OLD-PDP-MAP "Endpoints in code").
-- The reference binary carries no Trino routes: `strings -n 4 edge-pdp | grep -iE '/trino|trino_|TRINO'` returns 0 matches (the one case-insensitive hit is a substring of an HTML entity table), and IMAGE-FOOTPRINT §3 lists no Trino route.
+- The reference binary carries no Trino routes: the case-insensitive scan `strings -n 4 edge-pdp | grep -iE '/trino|trino_|TRINO'` returns one hit, the substring `tRiNo` inside the HTML entity name `tRiNotSudcaron`; IMAGE-FOOTPRINT §3 lists no Trino route.
 - The workspace therefore declares no `edge-trino` crate, and `edge-config` parses no Trino variables. Position: COMPAT-MATRIX rows 20-22 (old PDP yes, reference pending, rebuild no, expected divergence).
 
 ## 8. Test layout
