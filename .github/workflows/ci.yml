@@ -47,7 +47,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: scan tracked text for internal process vocabulary
         run: |
-          ALLOW='^(\.github/workflows/quality-gates\.yml|\.gitignore)$'
+          ALLOW='^(\.github/workflows/(ci|gitleaks)\.yml|\.gitignore)$'
           PAT='R-NX[0-9]+|recon-(image|docs)|watchdog|planner|judge|writer-(core|authz|sync|test|docs|perf|sec|clean)|copybara seat|wave-?[0-9]|tam-quyen|ledger (msg|room|item|seat|council)'
           hits=0
           while IFS= read -r f; do
