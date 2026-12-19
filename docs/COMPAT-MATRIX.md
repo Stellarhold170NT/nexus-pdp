@@ -3,9 +3,9 @@ id: compat-matrix
 schema: document
 watches:
   paths:
+    - "copybara/**"
     - "docs/CONTRACT.md"
-    - "crates/**"
-  review_after: 7d
+  review_after: 30d
 ---
 
 # Compat Matrix

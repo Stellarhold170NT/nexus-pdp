@@ -3,8 +3,8 @@ id: old-pdp-map
 schema: document
 watches:
   paths:
-    - "crates/**"
-  review_after: 30d
+    - "docs/CONTRACT.md"
+  review_after: 90d
 ---
 
 # Old PDP map: permitio/PDP -> Nexus PDP

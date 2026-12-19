@@ -5,3 +5,6 @@ doc_roots:
     discovery:
       - "**/*.md"
       - "**/*.yaml"
+bindings:
+  workspace-tests:
+    cmd: ["cargo", "test", "--workspace"]

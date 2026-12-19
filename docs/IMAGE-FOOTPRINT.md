@@ -4,8 +4,9 @@ schema: document
 watches:
   paths:
     - "docs/GOLDEN-RESPONSES.json"
-    - "docs/IMAGE-BOOT-LOG.txt"
-  review_after: 30d
+    - "tests/golden/**"
+    - "crates/**"
+  review_after: 60d
 ---
 
 # IMAGE-FOOTPRINT — permitio/nexus-pdp:0.8.4

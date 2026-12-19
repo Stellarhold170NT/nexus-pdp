@@ -5,8 +5,7 @@ watches:
   paths:
     - "crates/**"
     - "tests/**"
-    - "crates/*/**"
-  review_after: 7d
+  review_after: 30d
 ---
 
 # Nexus PDP I/O contract

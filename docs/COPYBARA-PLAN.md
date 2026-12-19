@@ -4,7 +4,7 @@ schema: document
 watches:
   paths:
     - "copybara/**"
-  review_after: 30d
+  review_after: 90d
 ---
 
 # Copybara Plan

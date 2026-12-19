@@ -58,3 +58,18 @@ jobs:
           if [ "$hits" -eq 1 ]; then
             echo "INTERNAL PROCESS VOCABULARY FOUND IN TRACKED FILES - rewrite to production-neutral wording"; exit 1
           fi
+
+  staleness:
+    name: G3 documentation freshness (vanguard)
+    runs-on: ubuntu-latest
+    continue-on-error: true  # WARN until the purity conveyor finishes; flip to blocking after first clean sweep
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: install vanguard (pinned)
+        run: |
+          curl -sSL -o vg.tgz https://github.com/vanguard-lint/vanguard-spec/releases/download/v0.5.1/vanguard-linux-x64.tar.gz
+          tar xzf vg.tgz && chmod +x vanguard
+      - name: vanguard check
+        run: ./vanguard check --format text
