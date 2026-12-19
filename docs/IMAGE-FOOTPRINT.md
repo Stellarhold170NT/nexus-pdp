@@ -286,7 +286,7 @@ These strings are emitted on every successful boot and serve as parity checks (f
 - `edge-pdp starting` (INFO; first non-config line).
 - `edge-pdp refuses to start:` (only on refusal paths).
 
-## 7. Open gaps for follow-on seats
+## 7. Open gaps for subsequent phases
 
 1. **No golden responses**: need a valid Nexus PDP API key (BootstrapCredsBundle minted via Permit UI Edge PDP panel) to exercise `/health`, `/healthy`, `/ready`, `POST /allowed`, `/access/v1/evaluation`. The performance benchmarks and differential testing depend on this. Alternatively, run the rebuild + a local fake-hub (NATS + Permit `/v2/pdps/edge-key` responder) under `--dev-fake-data-plane` to collect golden responses for parity verification; the offline path is **only** reachable with a prior `last_signup.json` on the volume.
 2. **Image digest drift**: tag `0.8.4` resolves to `sha256:097fe78e…` today; rebuild must lock the digest, not the tag.
