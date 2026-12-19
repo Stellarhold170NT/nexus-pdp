@@ -53,3 +53,22 @@ jobs:
             fi
           done
           exit $missing
+
+  purity:
+    name: G6 content purity (no internal process traces)
+    runs-on: ubuntu-latest
+    continue-on-error: true  # WARN until the purity conveyor finishes; flip to blocking after first clean sweep
+    steps:
+      - uses: actions/checkout@v4
+      - name: scan tracked text for internal process vocabulary
+        run: |
+          ALLOW='^(\.github/workflows/quality-gates\.yml|\.gitignore)$'
+          PAT='R-NX[0-9]+|recon-(image|docs)|watchdog|planner|judge|writer-(core|authz|sync|test|docs|perf|sec|clean)|copybara seat|wave-?[0-9]|tam-quyen|ledger (msg|room|item|seat|council)'
+          hits=0
+          while IFS= read -r f; do
+            if echo "$f" | grep -qE "$ALLOW"; then continue; fi
+            if grep -nEi "$PAT" "$f" | head -5; then hits=1; fi
+          done < <(git ls-files | grep -Ev '\.(png|jpg|json\.gz)$')
+          if [ "$hits" -eq 1 ]; then
+            echo "INTERNAL PROCESS VOCABULARY FOUND IN TRACKED FILES - rewrite to production-neutral wording"; exit 1
+          fi
