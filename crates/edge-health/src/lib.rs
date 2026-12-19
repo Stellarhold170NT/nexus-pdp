@@ -6,5 +6,5 @@ mod state;
 
 pub use router::{health_router, public_health_router, BearerVerifier};
 pub use state::{
-    Component, ComponentStatus, HealthReport, HealthState, HealthStateValue,
+    ChildDetail, Component, ComponentStatus, HealthReport, HealthState, HealthStateValue,
 };

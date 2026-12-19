@@ -69,6 +69,13 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "edge-auth"
 version = "0.1.0"
+dependencies = [
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+]
 
 [[package]]
 name = "edge-authz"
@@ -109,6 +116,13 @@ version = "0.1.0"
 [[package]]
 name = "edge-supervisor"
 version = "0.1.0"
+dependencies = [
+ "edge-config",
+ "edge-health",
+ "libc",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "edge-sync"
