@@ -1,0 +1,335 @@
+{
+  "schema": 1,
+  "captured_at": "2026-12-19T16:54:00Z",
+  "captured_by": "recon-image",
+  "scope": "permitio/nexus-pdp:0.8.4 baseline footprint + boot attempts",
+  "image": {
+    "name": "permitio/nexus-pdp",
+    "tag": "0.8.4",
+    "image_id": "sha256:097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45",
+    "size_bytes": 262144000,
+    "size_mib": 250,
+    "base": "debian:bookworm (Bazel-built layers)",
+    "entrypoint": [
+      "/usr/local/bin/edge-pdp",
+      "run"
+    ],
+    "exposed_ports": [
+      "7000/tcp",
+      "7001/tcp"
+    ],
+    "default_user": "10001:10001",
+    "default_env": {
+      "EDGE_DATA_DIR": "/var/lib/edge-pdp",
+      "EDGE_DB_PATH": "/var/lib/edge-pdp/db",
+      "EDGE_NATS_BIN": "/usr/local/bin/nats-server",
+      "EDGE_OPA_BIN": "/usr/local/bin/opa",
+      "EDGE_HEALTH_PORT": "7001",
+      "EDGE_PUBLIC_PORT": "7000",
+      "EDGE_LOG_FORMAT": "json",
+      "HOME": "/var/lib/edge-pdp"
+    },
+    "healthcheck": {
+      "test": [
+        "/usr/local/bin/edge-pdp",
+        "healthcheck"
+      ],
+      "interval_s": 10,
+      "timeout_s": 3,
+      "start_period_s": 30,
+      "retries": 3
+    }
+  },
+  "binaries": {
+    "edge-pdp": {
+      "path": "/root/lab/recon/usr/local/bin/edge-pdp",
+      "size_bytes": 129884000,
+      "format": "ELF64 little-endian x86-64",
+      "sha256": "564acb0e2a983e1446101bce9d00c591fe092ae60b0da81b90c1725ee3e66d00",
+      "version_in_binary": "0.8.4+25c4dfc",
+      "revision_in_binary": "25c4dfcf905b02044a3788f71df00ddab855de0a",
+      "rustc_version": "1.98.1 (48a229cea 2026-09-01)",
+      "clang_version": "22.1.0-rc2",
+      "verification": "strings -n 4 /root/lab/recon/usr/local/bin/edge-pdp | grep -E '0\\.8\\.4\\+[0-9a-f]+'"
+    },
+    "opa": {
+      "path": "/root/lab/recon/usr/local/bin/opa",
+      "size_bytes": 76649092,
+      "sha256": "80da53ea6a7cc0bca3e7b9b1e058799b17d1206a6dcd139145744f17abdff4e5",
+      "version_output": "Version: 1.14.1\nBuild Commit: c7582cc7f2b483eb8b7f995f2e084ae46b037889\nBuild Timestamp: 2026-11-23T16:16:30Z\nBuild Hostname: \nGo Version: go1.26.11",
+      "verification": "/root/lab/recon/usr/local/bin/opa version"
+    },
+    "nats-server": {
+      "path": "/root/lab/recon/usr/local/bin/nats-server",
+      "size_bytes": 19117749,
+      "sha256": "c1a56aca1f0210120dd816a345a7da7561ad0adee9bcac59e1be5d7d111031f2",
+      "version_output": "nats-server: v2.15.3",
+      "verification": "/root/lab/recon/usr/local/bin/nats-server --version"
+    }
+  },
+  "routes_found_in_binary": {
+    "_command": "strings -n 4 /root/lab/recon/usr/local/bin/edge-pdp | grep -E '^/' | sort -u",
+    "present": [
+      "/allowed",
+      "/user-permissions",
+      "/authorized_users",
+      "/user-tenants",
+      "/access/v1/evaluation",
+      "/access/v1/evaluations",
+      "/access/v1/search/subject",
+      "/access/v1/search/resource",
+      "/access/v1/search/action",
+      "/health",
+      "/healthy",
+      "/ready",
+      "/metrics",
+      "/leafz",
+      "/v1/logs",
+      "/v2/fact"
+    ],
+    "absent_or_disabled": [
+      "/sdk",
+      "all-tenants",
+      "allowed_url",
+      "/local/* (external)",
+      "CORS"
+    ]
+  },
+  "env_vars_found_in_binary": {
+    "_command": "strings -n 4 /root/lab/recon/usr/local/bin/edge-pdp | grep -oE '(PDP|EDGE)_[A-Z_]+' | sort -u",
+    "count_unique": 111,
+    "subsets": {
+      "credentials": [
+        "PDP_API_KEY",
+        "PDP_PROJECT_API_KEY",
+        "PDP_ORG_API_KEY",
+        "PDP_ACTIVE_ENV",
+        "PDP_ACTIVE_PROJECT",
+        "PDP_BACKEND_URL",
+        "PDP_CONTROL_PLANE"
+      ],
+      "behaviour": [
+        "PDP_DEBUG",
+        "PDP_DECISION_LOG_TOKEN",
+        "PDP_MAX_STALE_SECS",
+        "PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME",
+        "PDP_SIGNUP_RECORD_MAX_AGE_SECS",
+        "PDP_SIGNUP_FENCED_WAIT_SECS",
+        "PDP_LOCAL_FACTS_WAIT_TIMEOUT",
+        "PDP_LOCAL_FACTS_TIMEOUT_POLICY"
+      ],
+      "tunables": [
+        "PDP_ABAC_LIST_TIMEOUT_MS",
+        "PDP_TENANT_ATTRIBUTES_MAX_READ_BYTES",
+        "PDP_TENANT_ATTRIBUTES_MAX_ADDED_BYTES",
+        "PDP_OPA_BUNDLE_POLLING_MIN_DELAY_SECONDS",
+        "PDP_OPA_BUNDLE_POLLING_MAX_DELAY_SECONDS",
+        "PDP_OPA_DECISION_LOG_UPLOAD_SIZE_LIMIT"
+      ],
+      "storage": [
+        "PDP_ROOT_TENANT",
+        "PDP_RUNTIME_DIR"
+      ],
+      "edge_storage": [
+        "EDGE_DATA_DIR",
+        "EDGE_DB_PATH",
+        "EDGE_PUBLIC_PORT",
+        "EDGE_HEALTH_PORT",
+        "EDGE_LOG_FORMAT",
+        "EDGE_PARALLELISM"
+      ],
+      "edge_binaries": [
+        "EDGE_NATS_BIN",
+        "EDGE_OPA_BIN"
+      ],
+      "edge_loopback_ports": [
+        "EDGE_NATS_CLIENT_PORT",
+        "EDGE_NATS_MONITOR_PORT",
+        "EDGE_OPA_PORT",
+        "EDGE_QUERY_PORT",
+        "EDGE_BUNDLE_PORT"
+      ],
+      "edge_auth": [
+        "EDGE_METRICS_TOKEN",
+        "EDGE_QUERY_LOOPBACK_TOKEN",
+        "EDGE_OPA_LISTENER_TOKEN"
+      ],
+      "edge_timing": [
+        "EDGE_CHILD_HEALTHY_TIMEOUT_SECS",
+        "EDGE_CHILD_HEALTH_INTERVAL_SECS",
+        "EDGE_CHILD_INITIAL_STARTUP_DELAY_SECS",
+        "EDGE_CHILD_RESTART_INTERVAL_SECS",
+        "EDGE_CHILD_TERMINATION_TIMEOUT_SECS",
+        "EDGE_DRAIN_TIMEOUT_SECS",
+        "EDGE_BOOT_READINESS_DEADLINE_SECS",
+        "EDGE_COLDSTART_REQUEST_TIMEOUT_SECS",
+        "EDGE_COLDSTART_SUBJECT_BASE",
+        "EDGE_LEAFZ_POLL_SECS",
+        "EDGE_LEAF_LINK_FAILURE_THRESHOLD",
+        "EDGE_GAP_POLL_SECS",
+        "EDGE_SOURCE_ACTIVE_THRESHOLD_SECS",
+        "EDGE_PING_INTERVAL_SECS",
+        "EDGE_NATS_PING_MAX",
+        "EDGE_WAL_RETENTION_INTERVAL_SECS",
+        "EDGE_WAL_RETENTION_MIN_AGE_SECS"
+      ],
+      "edge_streams_buckets": [
+        "EDGE_WAL_LOCAL_STREAM",
+        "EDGE_WAL_DEAD_LETTER_STREAM",
+        "EDGE_WAL_DEAD_LETTER_MAX_MIB",
+        "EDGE_WAL_INFLIGHT_BYTES",
+        "EDGE_KV_LOCAL_BUCKET",
+        "EDGE_SNAP_STREAM",
+        "EDGE_SNAP_SUBJECT_BASE",
+        "EDGE_SNAP_LOCAL_STREAM",
+        "EDGE_POLICY_FILES_BUCKET",
+        "EDGE_POLICY_DATA_BUCKET",
+        "EDGE_BUNDLE_FALLBACK_DELAY_SECS",
+        "EDGE_BUNDLE_WARN_ON_DEFAULT",
+        "EDGE_HUB_API_PREFIX"
+      ],
+      "edge_logs": [
+        "EDGE_DECISION_LOG_OPT_OUT",
+        "EDGE_DECISION_LOG_CONSOLE",
+        "EDGE_DECISION_LOG_INGRESS_URL",
+        "EDGE_DECISION_LOG_INGRESS_ROUTE",
+        "EDGE_NATS_LOG_LEVEL",
+        "EDGE_OPA_LOG_LEVEL",
+        "EDGE_NATS_CREDS_FILE",
+        "EDGE_OPA_STATUS_PROMETHEUS"
+      ]
+    }
+  },
+  "architecture_markers": {
+    "supervisor_modules": [
+      "edge-pdp/src/supervisor/child.rs",
+      "edge-pdp/src/supervisor/child_log.rs",
+      "edge-pdp/src/supervisor/nats_server.rs",
+      "edge-pdp/src/supervisor/opa.rs"
+    ],
+    "dataplane_modules": [
+      "edge-pdp/src/dataplane/coldstart.rs",
+      "edge-pdp/src/dataplane/continuity.rs",
+      "edge-pdp/src/dataplane/detector.rs",
+      "edge-pdp/src/dataplane/generation.rs",
+      "edge-pdp/src/dataplane/ingest.rs",
+      "edge-pdp/src/dataplane/kv_record.rs",
+      "edge-pdp/src/dataplane/leaf.rs",
+      "edge-pdp/src/dataplane/policy.rs",
+      "edge-pdp/src/dataplane/reap_clock.rs",
+      "edge-pdp/src/dataplane/rebuild.rs",
+      "edge-pdp/src/dataplane/reseed.rs",
+      "edge-pdp/src/dataplane/retention.rs",
+      "edge-pdp/src/dataplane/snap_reader.rs",
+      "edge-pdp/src/dataplane/source.rs"
+    ],
+    "server_modules": [
+      "edge-pdp/src/servers/api_proxy.rs",
+      "edge-pdp/src/servers/bundle.rs",
+      "edge-pdp/src/servers/facts_wait.rs",
+      "edge-pdp/src/servers/management.rs",
+      "edge-pdp/src/servers/public.rs",
+      "edge-pdp/src/servers/query.rs"
+    ],
+    "external_crates_observed": [
+      "axum",
+      "surrealdb-3.2.4",
+      "surrealdb-core-3.2.4",
+      "matchit-0.8.4",
+      "semver-1.0.28",
+      "async-nats"
+    ],
+    "opa_policy_paths": [
+      "permit.check",
+      "permit.bulk_check",
+      "permit.user_permissions",
+      "permit.authorized_users"
+    ],
+    "opa_listener_default": "http://127.0.0.1:8181",
+    "nats_leaf_default": "nats://localhost:7422",
+    "jetstream_subjects": [
+      "LOCAL_WAL",
+      "EDGE_SNAP_STREAM",
+      "KV_RECORD"
+    ],
+    "bootstrapcredsbundle_fields": [
+      "account_pub",
+      "user_jwt",
+      "nats_url"
+    ]
+  },
+  "boot_attempts": [
+    {
+      "variant_id": "v1-raw-permit-key",
+      "command": "docker run --name nx-real --privileged --user root -p 17000:7000 -p 17001:7001 -e PDP_API_KEY=$(cat /root/lab/.permit-key) -e EDGE_LOG_FORMAT=json -e RUST_LOG=info permitio/nexus-pdp:0.8.4",
+      "exit_code": 1,
+      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY is not valid base64: Invalid padding",
+      "interpretation": "/root/lab/.permit-key is a Permit environment API key (raw `permit_key_...`); PDP_API_KEY must be the base64 BootstrapCredsBundle from the dashboard's 'Copy Nexus PDP API Key'."
+    },
+    {
+      "variant_id": "v2-base64-wrapped-permit-key",
+      "command": "python3 -c 'import base64; print(base64.b64encode(open(\"/root/lab/.permit-key\",\"rb\").read().strip()).decode())' | xargs -I {} docker run -e PDP_API_KEY={} ...",
+      "exit_code": 1,
+      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: expected value at line 1 column 1",
+      "interpretation": "base64(API_key) is not the BootstrapCredsBundle shape."
+    },
+    {
+      "variant_id": "v3-project-key-exchange",
+      "command": "docker run --privileged --user root -e PDP_PROJECT_API_KEY=$(cat /root/lab/.permit-key) -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io permitio/nexus-pdp:0.8.4",
+      "exit_code": 1,
+      "last_log_line": "configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead",
+      "interpretation": "/root/lab/.permit-key is an environment API key, not a project/org key. Permit API was reached (HTTP 400 reply) so the network path is open."
+    },
+    {
+      "variant_id": "v4-offline-mode-raw-key",
+      "command": "docker run -e PDP_API_KEY=$(cat /root/lab/.permit-key) -e PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true ...",
+      "exit_code": 1,
+      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY is not valid base64: Invalid padding",
+      "interpretation": "Offline mode does not relax the PDP_API_KEY base64-format check."
+    },
+    {
+      "variant_id": "v5-fake-bundle",
+      "command": "docker run -e PDP_API_KEY=$(python3 -c 'import base64; print(base64.b64encode(b\"{\\\"user_jwt\\\":\\\"eyJ.fake\\\",\\\"nats_url\\\":\\\"nats://localhost:4222\\\"}\").decode())') ...",
+      "exit_code": 1,
+      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 78",
+      "interpretation": "Bundle schema requires `account_pub`."
+    },
+    {
+      "variant_id": "v6-recon-image-offline-base64-wrap",
+      "command": "docker run --name nx-real --privileged -p 17000:7000 -p 17001:7001 --env-file /tmp/pdp-key.env -e PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true -e PDP_SIGNUP_RECORD_MAX_AGE_SECS=604800 permitio/nexus-pdp:0.8.4",
+      "env_file_contents": "PDP_API_KEY=$(python3 -c 'import base64,json; print(base64.b64encode(json.dumps({\"environment_api_key\": open(\"/root/lab/.permit-key\").read().strip()}).encode()).decode())')",
+      "exit_code": 1,
+      "exit_duration_ms": 40,
+      "probed_endpoints_during_window": [
+        {"url": "http://127.0.0.1:17000/health", "result": "Failed to connect: 7000 not bound before exit"},
+        {"url": "http://127.0.0.1:17000/healthy", "result": "Failed to connect: 7000 not bound before exit"},
+        {"url": "http://127.0.0.1:17000/ready", "result": "Failed to connect: 7000 not bound before exit"},
+        {"url": "http://127.0.0.1:17001/health", "result": "Failed to connect: 7001 not bound before exit"}
+      ],
+      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 124",
+      "interpretation": "Wrapping the raw key as `{\"environment_api_key\": ...}` does not satisfy BootstrapCredsBundle schema: it still requires `account_pub`. Offline mode (PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true) does not bypass config validation - it only relaxes the policy-store pre-condition after config validation passes. The image exits before any port is bound, so no golden /allowed response is reachable from a running container in this lab. To obtain real /allowed golden responses, an Edge PDP API key (mint via Permit UI Edge PDP panel) is required."
+    }
+  ],
+  "raw_boot_logs": {
+    "variant1_raw_api_key": "{\"timestamp\":\"2026-12-19T16:51:11.730652Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:51:11.731619Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:51:11.784388Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:51:11.789500Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY is not valid base64: Invalid padding\",\"target\":\"edge_pdp\"}",
+    "variant3_project_key_exchange": "{\"timestamp\":\"2026-12-19T16:52:22.364160Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:52:22.365393Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:52:22.398463Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:52:22.652233Z\",\"level\":\"INFO\",\"message\":\"exchanging the API key for the environment's edge PDP key\",\"key\":\"PDP_PROJECT_API_KEY\",\"backend\":\"https://api.permit.io/\",\"env\":\"default\",\"target\":\"edge_pdp::key_exchange\"}\n{\"timestamp\":\"2026-12-19T16:52:23.738501Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead\",\"target\":\"edge_pdp\"}",
+    "variant5_fake_bundle": "{\"timestamp\":\"2026-12-19T16:54:33.441791Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:54:33.444526Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:54:33.493927Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:54:33.503157Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 78\",\"target\":\"edge_pdp\"}",
+    "variant6_recon_image_offline_base64_wrap": "{\"timestamp\":\"2026-12-19T16:57:13.325169Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:57:13.326348Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:57:13.361902Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:57:13.366132Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 124\",\"target\":\"edge_pdp\"}"
+  },
+  "successful_endpoint_hits": [],
+  "control_plane_reachability": {
+    "permit_api": {
+      "url": "https://api.permit.io",
+      "reachable": true,
+      "evidence": "Variant 3 boot reached PDP_BACKEND_URL and received HTTP 400 from /v2/api-key/exchange, proving the network path is open and the protocol works end-to-end."
+    },
+    "v2_api_key_scope": {
+      "url": "https://api.permit.io/v2/api-key/scope",
+      "method": "GET",
+      "auth_header": "Bearer permit_key_nXvt...srTQ (raw env key, value redacted)",
+      "status_code": 200,
+      "response_body": "{\"organization_id\":\"1c42cdd96a4e4e5d83ab1db54a7766c8\",\"project_id\":\"a9f519fcf184493e918b9e096b14ec61\",\"environment_id\":\"80e43af3de984ffcb662f61dd531ca52\"}",
+      "interpretation": "Confirms raw /root/lab/.permit-key is a Permit environment API key (not an Edge PDP key). The Edge PDP API requires a bootstrap bundle with `account_pub`/`user_jwt`/`nats_url` minted via the Permit UI Edge PDP panel (the edge hits GET /v2/pdps/edge-key on key exchange)."
+    }
+  }
+}
