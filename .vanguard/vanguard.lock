@@ -21,6 +21,13 @@
       "scope_tree_hash": "sha256v2:8791b456cb72f66b6e96603a024105a38828625b0736e9163f7ae8005ab052d3",
       "scope_file_count": 2,
       "content_hash": "sha256:67a8f76426e31e7052089d9185a208e7258d52dc5b55150ef771878b0f98a3b1"
+    },
+    "old-pdp-map": {
+      "anchor": "e902b8aa47dd240c2f754f84f52aefa0695f852f",
+      "observed_at": "2026-12-19T17:07:00Z",
+      "scope_tree_hash": "sha256v2:ca72b5de5fad4f9100b8f8a9b23a99dad01fbcec841a3b891d38110f63e669ec",
+      "scope_file_count": 1,
+      "content_hash": "sha256:cbaa7ae01b09292d1636a52445d03ba59bb588e8f9507f8bd8ac6cca1c3b807e"
     }
   }
 }
