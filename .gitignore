@@ -1,0 +1,6 @@
+.ledger/
+logs/
+*.out
+node_modules/
+target/
+.env
