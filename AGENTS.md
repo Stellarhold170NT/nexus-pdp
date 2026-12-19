@@ -9,6 +9,7 @@ Normative contracts live under `docs/`; freshness is enforced by the `.vanguard/
 - Check repository hygiene end to end: `gitleaks detect --source . --config .gitleaks.toml --redact --exit-code 1 --no-banner`
 - Check documentation freshness: `vanguard check --format text`
 - Attest a reviewed document: `vanguard observe DOC-ID` (see invariants)
+- Before changing a module, reverse-look-up its watchers: `vanguard check --path crates/AUTHOR-CRATE --format json` — if a stale document watches that path, review the document first, commit the doc update in the same change.
 - Build and test (once the workspace lands): `cargo build --workspace` / `cargo test --workspace`
 
 ## Invariants
