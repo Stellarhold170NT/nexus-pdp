@@ -1,0 +1,210 @@
+//! The decision endpoints of CONTRACT §3.1–3.2: `POST /allowed` and
+//! `POST /allowed/bulk`.
+
+use std::sync::Arc;
+
+use axum::extract::State;
+use axum::response::Response;
+use axum::Json;
+use serde_json::Value;
+
+use crate::bearer::require_bearer;
+use crate::error::ApiError;
+use crate::evaluate::{build_opa_input, run_allowed, run_bulk};
+use crate::extract::PlainJson;
+use crate::queries::{AllowedQuery, BulkAuthorizationResult};
+use crate::{finish_decision, AuthzState, StaleSnapshot};
+use axum::response::IntoResponse;
+
+/// `POST /allowed` (CONTRACT §3.1): the body is parsed before the token,
+/// the check runs with the whole-decision deadline, and a failed or
+/// resultless query answers the normal deny.
+pub(crate) async fn allowed_handler(
+    State(state): State<Arc<AuthzState>>,
+    stale: StaleSnapshot,
+    headers: axum::http::HeaderMap,
+    PlainJson(query): PlainJson<AllowedQuery>,
+) -> Response {
+    if let Err(response) = require_bearer(&state, &headers) {
+        return response;
+    }
+
+    let input = match serde_json::to_value(&query) {
+        Ok(value) => build_opa_input(value, stale, state.debug),
+        Err(err) => {
+            tracing::error!("Failed to serialize the check: {err}");
+            return ApiError::serialization(err).into_response();
+        }
+    };
+    let decision = match run_allowed(&state, input).await {
+        Ok(decision) => decision,
+        Err(err) => {
+            tracing::error!("Failed to send request to OPA: {err}");
+            return err.into_response();
+        }
+    };
+    finish_decision((axum::http::StatusCode::OK, Json(decision)).into_response(), stale)
+}
+
+/// `POST /allowed/bulk` (CONTRACT §3.2): the body is a JSON array of check
+/// objects; the answer carries one decision per item in request order.
+pub(crate) async fn allowed_bulk_handler(
+    State(state): State<Arc<AuthzState>>,
+    stale: StaleSnapshot,
+    headers: axum::http::HeaderMap,
+    PlainJson(queries): PlainJson<Vec<AllowedQuery>>,
+) -> Response {
+    if let Err(response) = require_bearer(&state, &headers) {
+        return response;
+    }
+
+    // The OPA input of the bulk call is `{"checks": [...]}` — the whole
+    // bulk query is the input, so `stale_seconds` rides beside `checks`.
+    let mut checks = Vec::with_capacity(queries.len());
+    for query in &queries {
+        match serde_json::to_value(query) {
+            Ok(value) => checks.push(value),
+            Err(err) => {
+                tracing::error!("Failed to serialize a bulk check: {err}");
+                return ApiError::serialization(err).into_response();
+            }
+        }
+    }
+    let mut input = serde_json::Map::new();
+    input.insert("checks".to_string(), Value::Array(checks.clone()));
+    let input = build_opa_input(Value::Object(input), stale, state.debug);
+
+    let decisions = match run_bulk(&state, checks, input).await {
+        Ok(decisions) => decisions,
+        Err(err) => {
+            tracing::error!("Failed to send request to OPA: {err}");
+            return err.into_response();
+        }
+    };
+    finish_decision(
+        (
+            axum::http::StatusCode::OK,
+            Json(BulkAuthorizationResult { allow: decisions }),
+        )
+            .into_response(),
+        stale,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bearer::tests::auth_header;
+    use crate::test_support::fixture;
+    use crate::{AuthzConfig, MAX_BODY_BYTES};
+    use edge_health::HealthState;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::post;
+    use axum::Router;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    fn router(state: Arc<AuthzState>) -> Router {
+        Router::new()
+            .route("/allowed", post(allowed_handler))
+            .route("/allowed/bulk", post(allowed_bulk_handler))
+            .with_state(state)
+    }
+
+    async fn post_json(router: Router, path: &str, body: &str) -> Response {
+        router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("Authorization", auth_header("right"))
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    const CHECK: &str = r#"{"user":{"key":"u"},"action":"read","resource":{"type":"document"}}"#;
+
+    #[tokio::test]
+    async fn an_allowed_check_answers_the_opa_decision() {
+        let (state, opa) = fixture(Some("right")).await;
+        let response = post_json(router(state), "/allowed", CHECK).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(answer, json!({"allow": true, "result": true}));
+
+        let calls = opa.calls().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/v1/data/permit/root");
+        assert_eq!(calls[0].1["user"]["key"], "u");
+        assert_eq!(calls[0].1["action"], "read");
+        assert_eq!(calls[0].1["resource"]["type"], "document");
+        // Optional and empty fields stay off the wire.
+        assert!(calls[0].1.get("context").is_none());
+        assert!(calls[0].1.get("sdk").is_none());
+        assert!(calls[0].1.get("use_debugger").is_none());
+        assert!(calls[0].1.get("stale_seconds").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_bulk_check_answers_one_decision_per_item_in_order() {
+        let (state, opa) = fixture(Some("right")).await;
+        opa.reply_with(json!({"result": {"allow": [
+            {"allow": true, "result": true},
+            {"allow": false, "result": false}
+        ]}})).await;
+        let body = format!("[{CHECK},{CHECK}]");
+        let response = post_json(router(state), "/allowed/bulk", &body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            answer,
+            json!({"allow": [{"allow": true, "result": true}, {"allow": false, "result": false}]})
+        );
+
+        let calls = opa.calls().await;
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/v1/data/permit/bulk");
+        assert_eq!(calls[0].1["checks"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_opa_outage_answers_the_gateway_error() {
+        // A port nothing listens on makes the OPA hop fail.
+        let state = AuthzState::new(
+            AuthzConfig {
+                opa_base_url: "http://127.0.0.1:1".to_string(),
+                opa_bearer: None,
+                api_key: Some("right".to_string().into()),
+                debug: false,
+                decision_timeout: std::time::Duration::from_millis(300),
+                list_timeout: std::time::Duration::from_millis(300),
+                cache: None,
+            },
+            Arc::new(HealthState::new(None)),
+        );
+        let response = post_json(router(state), "/allowed", CHECK).await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(answer["detail"].as_str().unwrap().contains("OPA"));
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_answers_413_as_plain_text() {
+        let (state, opa) = fixture(Some("right")).await;
+        let big = "x".repeat(MAX_BODY_BYTES + 1);
+        let body = format!(r#"[{{"user":{{"key":"{big}"}},"action":"read","resource":{{"type":"d"}}}}]"#);
+        let response = post_json(router(state), "/allowed/bulk", &body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = axum::body::to_bytes(response.into_body(), 128).await.unwrap();
+        assert!(!serde_json::from_slice::<Value>(&bytes).is_ok());
+        opa.expect_no_calls().await;
+    }
+}
