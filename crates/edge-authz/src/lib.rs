@@ -321,7 +321,7 @@ mod tests {
                 serde_json::json!({"message": "Unauthorized"})
             );
         }
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 
     #[tokio::test]
@@ -342,7 +342,7 @@ mod tests {
 
         let response = call(router.clone(), "/allowed", Some("Bearer wrong"), None, "{}").await;
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 
     #[tokio::test]
@@ -354,13 +354,13 @@ mod tests {
         let body = format!(r#"{{"user":{{"key":"{big}"}},"action":"read","resource":{{"type":"d"}}}}"#);
         let response = call(router, "/allowed", Some(auth_header("right").as_str()), Some("application/json"), &body).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 
     #[tokio::test]
     async fn the_stale_header_rides_2xx_answers_of_authenticated_requests_only() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(serde_json::json!({"result": {"allow": true}})).await;
+        opa.reply_with(serde_json::json!({"result": {"allow": true}}));
         let router = public_router(Arc::clone(&state));
 
         let response = call(router.clone(), "/allowed", Some(auth_header("right").as_str()), Some("application/json"), CHECK).await;
