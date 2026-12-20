@@ -6,28 +6,13 @@ Normative contracts live under `docs/`; freshness is enforced by the `.vanguard/
 
 ## Prerequisites (run before starting work)
 
-Verify the three governance CLIs are installed; install any missing tool before making changes:
+Run the one-command idempotent bootstrap script first (installs any missing `vanguard`, `ledger`, `copybara`, squad CLI, `gitleaks`, and configures `scripts/hooks`):
 
-1. **vanguard** (documentation freshness guard):
-   ```sh
-   vanguard --version || {
-     curl -fSL -o /usr/local/bin/vanguard \
-       https://github.com/vanguard-lint/vanguard-spec/releases/download/v0.5.2/vanguard-0.5.2-linux-amd64
-     chmod +x /usr/local/bin/vanguard
-   }
-   ```
-2. **ledger** (work coordination & dependency gates):
-   ```sh
-   ledger --version || npm install -g @vanguard-lint/ledger@latest
-   ledger skill check || ledger skill install
-   ```
-3. **copybara** (differential parity verification):
-   ```sh
-   copybara --version || npm install -g @vanguard-lint/copybara@latest
-   copybara skill check || copybara skill install
-   ```
+```sh
+./scripts/bootstrap.sh
+```
 
-Before claiming or editing any file, read the repository-tracked skills under `.agents/skills/` (`ledger`, `copybara`, `vanguard-spec`, `agent-giveup-audit`, `bug-taxonomy`, `artex-pentest`, `security-bug-taxonomy`, `repo-hygiene-audit`), install the repository hooks (`git config core.hooksPath scripts/hooks`), and inspect the active work items and dependency graph.
+Before claiming or editing any file, read the repository-tracked skills under `.agents/skills/` (`ledger`, `copybara`, `vanguard-spec`, `agent-giveup-audit`, `bug-taxonomy`, `artex-pentest`, `security-bug-taxonomy`, `repo-hygiene-audit`), and inspect the active work items and dependency graph.
 
 ## Read on demand
 
