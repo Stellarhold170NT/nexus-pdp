@@ -4,6 +4,11 @@
 //! the health surfaces, and the fixed startup and shutdown order (ADR-008).
 //! Every behavior lives in the library crates.
 
+// The wiring tests assert exact outcomes and panic on any other, so `unwrap`
+// is the honest expression there; the workspace deny on `unwrap_used`
+// targets the production paths above, not test assertions.
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -134,38 +139,23 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     // including during cold start. /health/detail is guarded by the
     // edge-auth bearer verifier over the configured Nexus PDP API key
     // (R5); /health and /health/ready need no authentication (CONTRACT §6).
-    let detail_verifier = wiring::bearer_verifier(&config);
-    let health_addr = SocketAddr::from(([0, 0, 0, 0], config.storage.health_port));
-    let health_listener = match TcpListener::bind(health_addr).await {
-        Ok(listener) => listener,
+    let (health_close_tx, mut health_task) = match spawn_health_server(&state, &config).await {
+        Ok((close_tx, task)) => (close_tx, task),
         Err(err) => {
-            tracing::error!("failed to bind the health port {health_addr}: {err}");
+            tracing::error!(
+                health_port = config.storage.health_port,
+                "failed to bind the health port: {err}"
+            );
             return ExitCode::from(1);
         }
     };
-    let (health_close_tx, mut health_close_rx) = watch::channel(false);
-    let health_state = Arc::clone(&state);
-    let mut health_task = tokio::spawn(async move {
-        if let Err(err) = axum::serve(
-            health_listener,
-            health_router(health_state, Some(detail_verifier)),
-        )
-            .with_graceful_shutdown(async move {
-                let _ = health_close_rx.changed().await;
-            })
-            .await
-        {
-            tracing::error!("health server exited with error: {err}");
-        }
-    });
 
     // The supervised children. The development flag skips the spawn and
     // stands in the hub-dependent pipeline components so the wiring runs
     // without a control plane (IMAGE-FOOTPRINT §6.7); the embedded-db,
     // query-loopback, and bundle-server components are never faked and come
     // up only when their implementations run.
-    let mut supervisor = None;
-    if options.dev_fake_data_plane {
+    let mut supervisor = if options.dev_fake_data_plane {
         Supervisor::fake_healthy(&state);
         for component in [
             Component::HubLink,
@@ -176,26 +166,91 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         ] {
             state.set_component(component, ComponentStatus::Up);
         }
+        None
     } else {
         let specs = vec![ChildSpec::opa(&config), ChildSpec::nats(&config)];
-        supervisor = Some(Supervisor::start(
+        Some(Supervisor::start(
             Arc::clone(&state),
             specs,
             supervisor_options(&config),
-        ));
-    }
+        ))
+    };
 
     // Port 7000 opens only after the first ready report (R2); before that,
     // connections are refused. A termination signal during cold start
-    // follows the same shutdown order without ever opening the port.
-    tokio::select! {
-        () = signal_wait(signal_rx.clone()) => {
-            return cold_start_shutdown(&state, &mut supervisor, health_close_tx, &mut health_task)
-                .await;
+    // follows the same shutdown order without ever opening the port, and a
+    // start that never reports ready exits with code 1 at the startup
+    // readiness deadline (CONTRACT §7.3).
+    let readiness_deadline = boot_readiness_deadline(&config);
+    match wait_for_cold_start(&state, signal_rx.clone(), readiness_deadline).await {
+        ColdStart::Terminated => {
+            return cold_start_shutdown(
+                &state,
+                &mut supervisor,
+                health_close_tx,
+                &mut health_task,
+                ExitCode::SUCCESS,
+            )
+            .await;
         }
-        () = wait_for_first_ready(&state) => {}
+        ColdStart::DeadlineElapsed => {
+            tracing::error!(
+                deadline_secs = readiness_deadline.as_secs(),
+                "the startup readiness deadline elapsed without a ready report"
+            );
+            return cold_start_shutdown(
+                &state,
+                &mut supervisor,
+                health_close_tx,
+                &mut health_task,
+                ExitCode::from(1),
+            )
+            .await;
+        }
+        ColdStart::Ready => {}
     }
 
+    serve_public(state, &config, signal_rx, &mut supervisor, health_close_tx, &mut health_task)
+        .await
+}
+
+/// Binds the health port 7001 and serves it until the close signal fires.
+/// The port answers from process start (R1); a bind failure is fatal and
+/// exits with code 1 before any child runs.
+async fn spawn_health_server(
+    state: &Arc<HealthState>,
+    config: &Config,
+) -> Result<(watch::Sender<bool>, tokio::task::JoinHandle<()>), std::io::Error> {
+    let (health_close_tx, mut health_close_rx) = watch::channel(false);
+    let detail_verifier = wiring::bearer_verifier(config);
+    let health_addr = SocketAddr::from(([0, 0, 0, 0], config.storage.health_port));
+    let listener = TcpListener::bind(health_addr).await?;
+    let health_state = Arc::clone(state);
+    let task = tokio::spawn(async move {
+        if let Err(err) =
+            axum::serve(listener, health_router(health_state, Some(detail_verifier)))
+                .with_graceful_shutdown(async move {
+                    let _ = health_close_rx.changed().await;
+                })
+                .await
+        {
+            tracing::error!("health server exited with error: {err}");
+        }
+    });
+    Ok((health_close_tx, task))
+}
+
+/// Serves the decision surface on port 7000 until the termination signal,
+/// then runs the ADR-008 shutdown order: stop accepting on 7000, drain,
+/// close 7000, terminate the children within the budget, close 7001 last.
+async fn serve_public(
+    state: Arc<HealthState>,
+    config: &Config,
+    signal_rx: watch::Receiver<bool>,
+    supervisor: &mut Option<Supervisor>,
+    health_close_tx: watch::Sender<bool>,
+    health_task: &mut tokio::task::JoinHandle<()>,
+) -> ExitCode {
     let public_addr = SocketAddr::from(([0, 0, 0, 0], config.storage.public_port));
     let public_listener = match TcpListener::bind(public_addr).await {
         Ok(listener) => listener,
@@ -203,15 +258,16 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
             tracing::error!("failed to bind the public port {public_addr}: {err}");
             return cold_start_shutdown(
                 &state,
-                &mut supervisor,
+                supervisor,
                 health_close_tx,
-                &mut health_task,
+                health_task,
+                ExitCode::from(1),
             )
             .await;
         }
     };
     let (public_close_tx, mut public_close_rx) = watch::channel(false);
-    let public_router = wiring::public_router(Arc::clone(&state), &config);
+    let public_router = wiring::public_router(Arc::clone(&state), config);
     let mut public_task = tokio::spawn(async move {
         if let Err(err) = axum::serve(public_listener, public_router)
             .with_graceful_shutdown(async move {
@@ -233,8 +289,6 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
 
     signal_wait(signal_rx).await;
 
-    // ADR-008: stop accepting on 7000, drain, close 7000, terminate the
-    // children within the budget, close 7001 last.
     state.set_shutting_down();
     let _ = public_close_tx.send(true);
     if tokio::time::timeout(config.behavior.drain_timeout, &mut public_task)
@@ -251,7 +305,7 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         supervisor.terminate().await;
     }
     let _ = health_close_tx.send(true);
-    if tokio::time::timeout(Duration::from_secs(5), &mut health_task)
+    if tokio::time::timeout(Duration::from_secs(5), &mut *health_task)
         .await
         .is_err()
     {
@@ -266,6 +320,7 @@ async fn cold_start_shutdown(
     supervisor: &mut Option<Supervisor>,
     health_close_tx: watch::Sender<bool>,
     health_task: &mut tokio::task::JoinHandle<()>,
+    exit: ExitCode,
 ) -> ExitCode {
     state.set_shutting_down();
     if let Some(supervisor) = supervisor.as_mut() {
@@ -278,15 +333,59 @@ async fn cold_start_shutdown(
     {
         health_task.abort();
     }
-    ExitCode::SUCCESS
+    exit
 }
 
-async fn wait_for_first_ready(state: &HealthState) {
+/// The startup readiness deadline (CONTRACT §7.3):
+/// `EDGE_BOOT_READINESS_DEADLINE_SECS`, 120 seconds by default. A start
+/// that never reports ready shuts down in the ADR-008 order and exits
+/// with code 1 instead of waiting forever.
+fn boot_readiness_deadline(config: &Config) -> Duration {
+    config
+        .inventory
+        .boot_readiness_deadline
+        .unwrap_or(Duration::from_secs(
+            edge_config::DEFAULT_BOOT_READINESS_DEADLINE_SECS,
+        ))
+}
+
+/// How the cold start ended.
+enum ColdStart {
+    /// The first ready report arrived: port 7000 may open (R2).
+    Ready,
+    /// A termination signal arrived before the first ready report.
+    Terminated,
+    /// The startup readiness deadline elapsed without a ready report
+    /// (CONTRACT §7.3): exit with code 1.
+    DeadlineElapsed,
+}
+
+/// Waits for the first ready report, a termination signal, or the startup
+/// readiness deadline, whichever comes first.
+async fn wait_for_cold_start(
+    state: &HealthState,
+    signal_rx: watch::Receiver<bool>,
+    deadline: Duration,
+) -> ColdStart {
+    tokio::select! {
+        () = signal_wait(signal_rx) => ColdStart::Terminated,
+        ready = wait_for_first_ready(state, deadline) => {
+            if ready { ColdStart::Ready } else { ColdStart::DeadlineElapsed }
+        }
+    }
+}
+
+async fn wait_for_first_ready(state: &HealthState, deadline: Duration) -> bool {
+    let expires = tokio::time::sleep(deadline);
+    tokio::pin!(expires);
     loop {
         if state.readiness().ready {
-            return;
+            return true;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::select! {
+            () = &mut expires => return false,
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
     }
 }
 
@@ -323,7 +422,16 @@ mod tests {
     use super::*;
 
     fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+        list.iter().copied().map(str::to_string).collect()
+    }
+
+    fn config(vars: &[(&str, &str)]) -> Config {
+        let mut env = edge_config::EnvMap::default();
+        env.0.insert("PDP_API_KEY".to_string(), "k".to_string());
+        for (name, value) in vars {
+            env.0.insert((*name).to_string(), (*value).to_string());
+        }
+        Config::load(&mut env, || Some(8 * 1024 * 1024 * 1024)).unwrap()
     }
 
     #[test]
@@ -340,5 +448,125 @@ mod tests {
         assert!(parse_args(args(&["serve"]).into_iter()).is_err());
         assert!(parse_args(args(&["run", "--fake-data-plane"]).into_iter()).is_err());
         assert!(parse_args(args(&["run", "extra"]).into_iter()).is_err());
+    }
+
+    #[test]
+    fn the_readiness_deadline_defaults_to_the_documented_120_seconds() {
+        let deadline = boot_readiness_deadline(&config(&[]));
+        assert_eq!(deadline, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn the_readiness_deadline_follows_the_environment_variable() {
+        let deadline = boot_readiness_deadline(&config(&[("EDGE_BOOT_READINESS_DEADLINE_SECS", "7")]));
+        assert_eq!(deadline, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn the_wiring_ports_follow_the_image_baked_defaults() {
+        let config = config(&[]);
+        assert_eq!(config.storage.public_port, 7000);
+        assert_eq!(config.storage.health_port, 7001);
+        assert_eq!(config.storage.query_port, 7002);
+        assert_eq!(config.storage.bundle_port, 7003);
+        assert_eq!(config.storage.opa_port, 8181);
+        assert_eq!(config.storage.nats_client_port, 4222);
+        assert_eq!(config.storage.nats_monitor_port, 8222);
+    }
+
+    #[test]
+    fn the_supervised_children_are_opa_and_the_nats_leaf_on_loopback() {
+        let config = config(&[]);
+        let specs = [ChildSpec::opa(&config), ChildSpec::nats(&config)];
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].component, Component::Opa);
+        assert!(specs[0].args.contains(&"127.0.0.1:8181".to_string()));
+        assert_eq!(specs[1].component, Component::NatsLeaf);
+        assert!(specs[1].args.contains(&"127.0.0.1:4222".to_string()));
+        assert!(specs[1].args.contains(&"8222".to_string()));
+    }
+
+    #[test]
+    fn the_nats_leaf_carries_the_configured_creds_file() {
+        let config = config(&[("EDGE_NATS_CREDS_FILE", "/run/secrets/nats-permit.json")]);
+        let spec = ChildSpec::nats(&config);
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|pair| pair[0] == "--creds" && pair[1] == "/run/secrets/nats-permit.json"));
+    }
+
+    #[test]
+    fn the_supervisor_options_follow_the_documented_defaults() {
+        let options = supervisor_options(&config(&[]));
+        assert_eq!(options.health_interval, Duration::from_secs(10));
+        assert_eq!(options.initial_startup_delay, Duration::from_secs(5));
+        assert_eq!(options.restart_interval, Duration::from_secs(1));
+        assert_eq!(options.health_probe_timeout, Duration::from_secs(3));
+        assert_eq!(options.termination_budget, Duration::from_secs(30));
+        assert_eq!(options.failure_threshold, 3);
+    }
+
+    #[test]
+    fn the_supervisor_options_follow_the_child_environment_variables() {
+        let options = supervisor_options(&config(&[
+            ("EDGE_CHILD_HEALTH_INTERVAL_SECS", "13"),
+            ("EDGE_CHILD_INITIAL_STARTUP_DELAY_SECS", "2"),
+            ("EDGE_CHILD_RESTART_INTERVAL_SECS", "4"),
+            ("EDGE_CHILD_HEALTHY_TIMEOUT_SECS", "9"),
+            ("EDGE_CHILD_TERMINATION_TIMEOUT_SECS", "21"),
+        ]));
+        assert_eq!(options.health_interval, Duration::from_secs(13));
+        assert_eq!(options.initial_startup_delay, Duration::from_secs(2));
+        assert_eq!(options.restart_interval, Duration::from_secs(4));
+        assert_eq!(options.health_probe_timeout, Duration::from_secs(9));
+        assert_eq!(options.termination_budget, Duration::from_secs(21));
+    }
+
+    #[tokio::test]
+    async fn the_cold_start_wait_reports_terminated_when_the_signal_arrives() {
+        let state = HealthState::new(None);
+        let (signal_tx, signal_rx) = watch::channel(false);
+        let _ = signal_tx.send(true);
+        assert!(matches!(
+            wait_for_cold_start(&state, signal_rx, Duration::from_secs(5)).await,
+            ColdStart::Terminated
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_cold_start_wait_reports_the_deadline_when_never_ready() {
+        let state = HealthState::new(None);
+        let (_signal_tx, signal_rx) = watch::channel(false);
+        assert!(matches!(
+            wait_for_cold_start(&state, signal_rx, Duration::from_millis(50)).await,
+            ColdStart::DeadlineElapsed
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_first_ready_wait_answers_true_when_readiness_reports_ready() {
+        let state = HealthState::new(None);
+        for component in [
+            Component::NatsLeaf,
+            Component::HubLink,
+            Component::WalMirror,
+            Component::KvSource,
+            Component::PolicyFilesSource,
+            Component::PolicyDataSource,
+            Component::EmbeddedDb,
+            Component::Opa,
+            Component::QueryLoopback,
+            Component::BundleServer,
+        ] {
+            state.set_component(component, ComponentStatus::Up);
+        }
+        assert!(wait_for_first_ready(&state, Duration::from_secs(5)).await);
+    }
+
+    #[tokio::test]
+    async fn the_first_ready_wait_answers_false_at_the_deadline() {
+        let state = HealthState::new(None);
+        assert!(!wait_for_first_ready(&state, Duration::from_millis(50)).await);
     }
 }
