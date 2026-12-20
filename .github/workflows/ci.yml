@@ -58,18 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: scan tracked text for internal process vocabulary
-        run: |
-          ALLOW='^(\.github/workflows/(ci|gitleaks)\.yml|\.gitignore)$'
-          PAT='R-NX[0-9]+|recon-(image|docs)|watchdog|planner|judge|writer-(core|authz|sync|test|docs|perf|sec|clean)|copybara seat|wave-?[0-9]|tam-quyen|ledger (msg|room|item|seat|council)|opencode|reverse-engineering|/root/lab'
-          hits=0
-          while IFS= read -r f; do
-            if echo "$f" | grep -qE "$ALLOW"; then continue; fi
-            m=$(grep -nEi "$PAT" "$f" | head -5)
-            if [ -n "$m" ]; then echo "$m"; hits=1; fi
-          done < <(git ls-files | grep -Ev '\.(png|jpg|json\.gz)$')
-          if [ "$hits" -eq 1 ]; then
-            echo "INTERNAL PROCESS VOCABULARY FOUND IN TRACKED FILES - rewrite to production-neutral wording"; exit 1
-          fi
+        run: ./scripts/check-purity.sh
 
   staleness:
     name: G3 documentation freshness (vanguard)

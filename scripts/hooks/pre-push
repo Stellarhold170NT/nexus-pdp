@@ -30,4 +30,6 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     fi
   done
 done
-echo 'pre-push gates passed (G1 secrets, G4 trace)'
+"$ROOT/scripts/check-purity.sh" || { echo 'G6 purity FAILED - push refused'; exit 1; }
+echo 'pre-push gates passed (G1 secrets, G4 trace, G6 purity)'
+

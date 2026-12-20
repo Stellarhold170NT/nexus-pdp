@@ -12,9 +12,9 @@ watches:
 ## Scope
 
 - **Mode**: Mode A (service rewrite across frameworks).
-- **Source (porting oracle)**: `/root/lab/src/PDP` (old PDP).
-- **Target**: `/root/lab/nexus/crates` (rebuild).
-- **Compatibility oracle**: `permitio/nexus-pdp:0.8.4` in dind; boot recipe owned by reverse-engineering of the reference image (`docs/IMAGE-FOOTPRINT.md`).
+- **Source (porting oracle)**: the upstream working copy (old PDP).
+- **Target**: this workspace (rebuild).
+- **Compatibility oracle**: `permitio/nexus-pdp:0.8.4` in dind; boot recipe owned by static analysis of the reference container image (`docs/IMAGE-FOOTPRINT.md`).
 - **Live traffic**: none; offline corpus only.
 - **Moving target**: no. The old PDP is a pinned checkout and the reference is a pinned image tag.
 - **Side effects**: authorization decisions only; adapters write nothing outside `.copybara/`.
@@ -52,5 +52,5 @@ Provisional list; each row needs maintainer review before its fingerprint is mar
 ## Cutover and Rollback
 
 1. Verify `copybara gate --min-rate 1.0` exits 0.
-2. Point the differential verification harness at the rebuild instead of the reference; keep the golden responses captured during reverse-engineering of the reference image for one release cycle.
+2. Point the differential verification harness at the rebuild instead of the reference; keep the golden responses captured during static analysis of the reference container image for one release cycle.
 3. Rollback: restore the pinned reference image (`permitio/nexus-pdp:0.8.4`) and rerun the harness against it.

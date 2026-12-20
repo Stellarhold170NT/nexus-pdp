@@ -6,8 +6,8 @@ discovery:
     - "**/*.md"
     - "**/*.yaml"
 targets:
-  source: /root/lab/src/PDP
-  target: /root/lab/nexus/crates
+  source: pdp-server (imported upstream workspace member)
+  target: crates/
 bindings:
   differential-tests:
     cmd: ["cargo", "test", "--workspace", "--locked"]
