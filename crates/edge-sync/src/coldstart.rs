@@ -54,6 +54,11 @@ mod base64_bytes {
 
 /// Assembles the chunks in index order. A missing chunk or an empty
 /// assembly is refused before any byte is trusted (CONTRACT §8).
+///
+/// # Errors
+/// Returns [`SyncError::Snapshot`] when the chunks disagree on the
+/// assembly total, an index falls outside the total, a chunk arrives
+/// twice, the assembled payload misses a chunk, or no chunk arrives.
 pub fn assemble(chunks: impl IntoIterator<Item = SnapshotChunk>) -> Result<Vec<u8>, SyncError> {
     let mut by_index: Vec<Option<Vec<u8>>> = Vec::new();
     let mut total: Option<u32> = None;
@@ -109,6 +114,7 @@ pub fn assemble(chunks: impl IntoIterator<Item = SnapshotChunk>) -> Result<Vec<u
 }
 
 /// The SHA-256 of an assembled payload, lowercase hex.
+#[must_use]
 pub fn payload_sha256(payload: &[u8]) -> String {
     let digest = Sha256::digest(payload);
     let mut hex = String::with_capacity(digest.len() * 2);
@@ -121,6 +127,10 @@ pub fn payload_sha256(payload: &[u8]) -> String {
 
 /// Verifies the assembled payload against the expected digest before it is
 /// parsed or served (CONTRACT §8).
+///
+/// # Errors
+/// Returns [`SyncError::Snapshot`] when the digest of the payload does not
+/// match the expected value.
 pub fn verify_payload(payload: &[u8], expected_sha256: &str) -> Result<(), SyncError> {
     let actual = payload_sha256(payload);
     if actual.eq_ignore_ascii_case(expected_sha256) {
@@ -135,6 +145,11 @@ pub fn verify_payload(payload: &[u8], expected_sha256: &str) -> Result<(), SyncE
 /// Parses the assembled payload into the snapshot envelope. An empty
 /// bundle, an empty database payload, or a missing field refuses the
 /// snapshot: no serving from a partial data set (CONTRACT §8).
+///
+/// # Errors
+/// Returns [`SyncError::Snapshot`] when the payload is empty, is not a
+/// valid envelope, or carries an empty bundle, an empty database payload,
+/// or a schema that is not an object.
 pub fn parse_envelope(payload: &[u8]) -> Result<SnapshotEnvelope, SyncError> {
     if payload.is_empty() {
         return Err(SyncError::Snapshot(
