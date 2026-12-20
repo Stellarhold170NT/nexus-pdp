@@ -9,9 +9,9 @@
       "content_hash": "sha256:cf82053e9bc44c8193a38e909603b3e34842a5c23badd9ac0219879c102e3f59"
     },
     "agents": {
-      "anchor": "4378df07f8dedefbe4f6e934e356c0a771cde790",
-      "observed_at": "2026-12-20T15:54:24Z",
-      "scope_tree_hash": "sha256v2:6d32c4a77d34e32bbc7528bc0c951c20562212b6bc291d3b71abffadbbaf8ec7",
+      "anchor": "a8ec023757f85b55edf113443c2958b5781ad9f5",
+      "observed_at": "2026-12-20T16:00:20Z",
+      "scope_tree_hash": "sha256v2:e618e1e12b1e8f3172a00e31bf7f65ef0ffcf77d047a8ec7625591387e37547a",
       "scope_file_count": 1,
       "content_hash": "sha256:3480db6ceea71ff97ef347bd5f190ce0d707449f14c38636c438bbbd8b84053a"
     },
@@ -58,9 +58,9 @@
       "content_hash": "sha256:91ee77b3b9941d8092e427b7ca4016a311c3e662e55d5e407a57b47767fb4518"
     },
     "harness-runbook": {
-      "anchor": "4378df07f8dedefbe4f6e934e356c0a771cde790",
-      "observed_at": "2026-12-20T15:54:26Z",
-      "scope_tree_hash": "sha256v2:e8999c5a3448a36ff82ed237b6088f01b23591a40194c200c847aef54b420e2d",
+      "anchor": "a8ec023757f85b55edf113443c2958b5781ad9f5",
+      "observed_at": "2026-12-20T16:00:20Z",
+      "scope_tree_hash": "sha256v2:98277bd9430cd67c6d42f1268e5b6e28e81d9d3dbd5514ef27bcd0bc0664dd3a",
       "scope_file_count": 4,
       "content_hash": "sha256:ba6e009d5198552e5b650662a0b65c7b87d360e650e5df53c1d3b9d766fdd162"
     },
@@ -72,9 +72,9 @@
       "content_hash": "sha256:a0d832bb4777963d4483bf1da9e85641a51a90a00a433a67ab0768cc35789a98"
     },
     "loop-engineering": {
-      "anchor": "4378df07f8dedefbe4f6e934e356c0a771cde790",
-      "observed_at": "2026-12-20T15:54:27Z",
-      "scope_tree_hash": "sha256v2:f8a3450ab61daeed1b39eafd488f92af02abea988ba36e03cd4bee378be833ab",
+      "anchor": "a8ec023757f85b55edf113443c2958b5781ad9f5",
+      "observed_at": "2026-12-20T16:00:21Z",
+      "scope_tree_hash": "sha256v2:55744ee5284a685a275a9f0cd2c017778b3776e019990c8e70fb0a0468bbaac4",
       "scope_file_count": 4,
       "content_hash": "sha256:e23aeb2c80ddae09fb23f2da190e2fb5c7f54463575456e51cc4b07ade219467"
     },
