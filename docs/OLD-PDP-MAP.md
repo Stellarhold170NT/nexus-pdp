@@ -3,7 +3,9 @@ id: old-pdp-map
 schema: document
 watches:
   paths:
-    - "docs/CONTRACT.md"
+    - "pdp-server/**"
+    - "watchdog/**"
+    - "README.md"
   review_after: 90d
 ---
 
