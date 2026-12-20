@@ -20,3 +20,7 @@ Normative contracts live under `docs/`; freshness is enforced by the `.vanguard/
 - Documentation changes accompany behavior changes in the same commit; the vanguard watches will flag drift otherwise.
 - Internal-process vocabulary (worker roles, work-item codes, phase nicknames, orchestration commands) must never appear in tracked files. The CI `purity` job enforces this.
 - Copybara transform configs under `copybara/` define the old-to-new migration map; compat-matrix rows may be marked intentional or wontfix only by a human reviewer.
+
+
+## Branch and merge discipline
+Writers do not commit to main. Each writer owns a worktree under wt/ on its own wip branch (wip-core, wip-authz, wip-sync); the shared checkout belongs to the coordination role and the reviewer has a separate gate worktree. A writer finishes a wave by committing on its branch and requesting review through the ledger; the independent reviewer verifies the branch compiles and tests clean in the gate worktree before issuing a merge verdict. The coordination role merges to main only on an explicit merge verdict and never adopts a writer uncommitted state to unblock a build; if main breaks, the offending change is reverted whole, not patched in place.
