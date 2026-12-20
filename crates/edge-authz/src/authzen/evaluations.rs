@@ -196,7 +196,7 @@ pub(crate) async fn handler(
     }
     if let Some(err) = failed {
         tracing::error!("Failed to serialize an evaluation: {err}");
-        return ApiError::serialization(err).into_response();
+        return ApiError::serialization(&err).into_response();
     }
     let mut input = serde_json::Map::new();
     input.insert("checks".to_string(), Value::Array(checks.clone()));
