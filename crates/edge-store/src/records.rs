@@ -1,4 +1,4 @@
-//! The SurrealDB record cache (ADR-006, CONTRACT §8): the embedded
+//! The `SurrealDB` record cache (ADR-006, CONTRACT §8): the embedded
 //! database the query loopback serves OPA from. Every write arrives
 //! through [`RecordCache::apply`], one change transaction at a time, with
 //! the convergent merge of CONTRACT §8 enforced inside one atomic store
@@ -51,6 +51,10 @@ pub struct RecordCache {
 
 impl RecordCache {
     /// Opens an in-memory cache: the unit-test and development shape.
+    ///
+    /// # Errors
+    /// Returns the error of the engine open or the namespace
+    /// configuration.
     pub async fn open_in_memory() -> Result<Self, SyncError> {
         let engine = Surreal::new::<Mem>(())
             .await
@@ -59,6 +63,10 @@ impl RecordCache {
     }
 
     /// Opens a persistent cache over a generation directory.
+    ///
+    /// # Errors
+    /// Returns the error of the engine open after the bounded lock-retry
+    /// window, or of the namespace configuration.
     pub async fn open_at(path: &Path) -> Result<Self, SyncError> {
         let mut last_err = None;
         for attempt in 0..20 {
@@ -85,9 +93,7 @@ impl RecordCache {
         Err(SyncError::Apply(format!(
             "the database at {} did not open: {}",
             path.display(),
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "lock timeout".into())
+            last_err.map_or_else(|| "lock timeout".into(), |e| e.to_string())
         )))
     }
 
@@ -113,6 +119,10 @@ impl RecordCache {
 
     /// A handle bound to the heartbeat namespace (CONTRACT §6: the
     /// heartbeat row lives in its own namespace).
+    ///
+    /// # Errors
+    /// Returns the error of the heartbeat namespace activation or the
+    /// heartbeat table initialization.
     pub async fn heartbeat_client(&self) -> Result<Surreal<Db>, SyncError> {
         let heartbeat = self.engine.clone();
         heartbeat
@@ -128,6 +138,9 @@ impl RecordCache {
     }
 
     /// The value of one record, or `None` when absent or tombstoned.
+    ///
+    /// # Errors
+    /// Returns the error of the record read.
     pub async fn get(&self, record: &str) -> Result<Option<serde_json::Value>, SyncError> {
         let mut response = self
             .engine
@@ -144,6 +157,9 @@ impl RecordCache {
 
     /// The records the cache serves, tombstones skipped; the shape a
     /// snapshot or a diagnostic dump needs.
+    ///
+    /// # Errors
+    /// Returns the error of the record listing.
     pub async fn list(&self) -> Result<BTreeMap<String, serde_json::Value>, SyncError> {
         let mut response = self
             .engine
@@ -158,6 +174,9 @@ impl RecordCache {
 
     /// The applied position of the stream, or `None` before the first
     /// settled transaction.
+    ///
+    /// # Errors
+    /// Returns the error of the applied-position read.
     pub async fn applied(&self) -> Result<Option<u64>, SyncError> {
         let mut response = self
             .engine
@@ -285,6 +304,9 @@ impl RecordCache {
 
     /// Imports snapshot records with the same convergent merge; the
     /// snapshot's checksum is verified before this runs (CONTRACT §8).
+    ///
+    /// # Errors
+    /// Returns the error of a batch transaction that did not settle.
     pub async fn import(&self, records: &[SnapshotRecord]) -> Result<(), SyncError> {
         for batch in records.chunks(IMPORT_BATCH) {
             let mut script = String::from("BEGIN TRANSACTION; ");
@@ -324,6 +346,10 @@ impl RecordCache {
 
     /// Writes one heartbeat row in the heartbeat namespace and returns how
     /// long the write took (CONTRACT §6).
+    ///
+    /// # Errors
+    /// Returns the error of the heartbeat namespace activation or the
+    /// heartbeat write.
     pub async fn write_heartbeat(&self) -> Result<Duration, SyncError> {
         let heartbeat = self.heartbeat_client().await?;
         let started = std::time::Instant::now();
