@@ -4,6 +4,8 @@
 
 pub mod credentials;
 pub mod error;
+pub mod extract;
 
 pub use credentials::{NEXUS_PDP_API_KEY_ENV, constant_time_eq, verify_bearer};
 pub use error::ApiError;
+pub use extract::extract_token;
