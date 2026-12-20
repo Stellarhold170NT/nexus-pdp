@@ -1029,10 +1029,13 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "edge-auth",
+ "edge-authz",
  "edge-config",
  "edge-health",
  "edge-supervisor",
+ "serde_json",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]
