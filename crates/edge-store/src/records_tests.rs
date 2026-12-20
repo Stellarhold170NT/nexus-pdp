@@ -1,0 +1,251 @@
+//! The record-cache tests: convergent merge, tombstones, replays, atomic
+//! transactions, persistence, and the heartbeat namespace.
+
+use super::*;
+use edge_sync::types::{ChangeOperation, TransactionId};
+
+fn op(record: &str, action: OperationAction, version: u64) -> ChangeOperation {
+    ChangeOperation {
+        record: record.to_string(),
+        action,
+        value: (action == OperationAction::Set)
+            .then(|| serde_json::json!({"v": version})),
+        version,
+    }
+}
+
+fn tx(position: u64, id: &str, ops: Vec<ChangeOperation>) -> ChangeTransaction {
+    ChangeTransaction {
+        transaction_id: TransactionId(id.to_string()),
+        position,
+        timestamp_millis: 1_700_000_000_000 + position as i64,
+        operations: ops,
+    }
+}
+
+async fn cache() -> RecordCache {
+    RecordCache::open_in_memory().await.unwrap()
+}
+
+#[tokio::test]
+async fn applies_a_new_record_and_reads_it_back() {
+    let store = cache().await;
+    let outcome = store
+        .apply(&tx(1, "t1", vec![op("actor:1", OperationAction::Set, 100)]))
+        .await
+        .unwrap();
+    assert_eq!(outcome, ApplyOutcome::Applied);
+    assert_eq!(
+        store.get("actor:1").await.unwrap(),
+        Some(serde_json::json!({"v": 100}))
+    );
+    assert_eq!(store.applied().await.unwrap(), Some(1));
+}
+
+#[tokio::test]
+async fn convergent_merge_drops_older_writes() {
+    let store = cache().await;
+    store
+        .apply(&tx(1, "t1", vec![op("actor:1", OperationAction::Set, 2_000)]))
+        .await
+        .unwrap();
+    let outcome = store
+        .apply(&tx(2, "t2", vec![op("actor:1", OperationAction::Set, 1_000)]))
+        .await
+        .unwrap();
+    assert_eq!(outcome, ApplyOutcome::Stale);
+    // The strictly newer value survives an out-of-order arrival, and the
+    // stream position settles past the stale write (CONTRACT §8).
+    assert_eq!(
+        store.get("actor:1").await.unwrap(),
+        Some(serde_json::json!({"v": 2_000}))
+    );
+    assert_eq!(store.applied().await.unwrap(), Some(2));
+}
+
+#[tokio::test]
+async fn replays_settle_without_effect() {
+    let store = cache().await;
+    let first = store
+        .apply(&tx(1, "t1", vec![op("actor:1", OperationAction::Set, 100)]))
+        .await
+        .unwrap();
+    assert_eq!(first, ApplyOutcome::Applied);
+    let replay = store
+        .apply(&tx(1, "t1", vec![op("actor:1", OperationAction::Set, 100)]))
+        .await
+        .unwrap();
+    assert_eq!(replay, ApplyOutcome::Replayed);
+    assert_eq!(store.applied().await.unwrap(), Some(1));
+    assert_eq!(
+        store.get("actor:1").await.unwrap(),
+        Some(serde_json::json!({"v": 100}))
+    );
+}
+
+#[tokio::test]
+async fn a_delete_becomes_a_tombstone_that_blocks_older_writes() {
+    let store = cache().await;
+    store
+        .apply(&tx(1, "t1", vec![op("actor:1", OperationAction::Set, 10)]))
+        .await
+        .unwrap();
+    store
+        .apply(&tx(2, "t2", vec![op("actor:1", OperationAction::Delete, 20)]))
+        .await
+        .unwrap();
+    assert_eq!(store.get("actor:1").await.unwrap(), None);
+    let stale_resurrection = store
+        .apply(&tx(3, "t3", vec![op("actor:1", OperationAction::Set, 15)]))
+        .await
+        .unwrap();
+    assert_eq!(stale_resurrection, ApplyOutcome::Stale);
+    assert_eq!(store.get("actor:1").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_newer_set_revives_a_tombstoned_record() {
+    let store = cache().await;
+    store
+        .apply(&tx(1, "t1", vec![op("actor:1", OperationAction::Set, 10)]))
+        .await
+        .unwrap();
+    store
+        .apply(&tx(2, "t2", vec![op("actor:1", OperationAction::Delete, 20)]))
+        .await
+        .unwrap();
+    store
+        .apply(&tx(3, "t3", vec![op("actor:1", OperationAction::Set, 30)]))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get("actor:1").await.unwrap(),
+        Some(serde_json::json!({"v": 30}))
+    );
+}
+
+#[tokio::test]
+async fn the_store_transaction_is_atomic() {
+    // The apply path wraps every operation of one transaction in
+    // BEGIN/COMMIT; a failure in the middle must leave no partial state.
+    let store = cache().await;
+    let response = store
+        .engine
+        .query(
+            "BEGIN TRANSACTION; \
+             CREATE type::thing($t, $k) SET version = 9, deleted = false, key = $k; \
+             CREATE type::thing($t, $k) SET version = 10; \
+             COMMIT;",
+        )
+        .bind(("t", RECORD_TABLE))
+        .bind(("k", "actor:atomic"))
+        .await
+        .unwrap();
+    assert!(!response.take_errors().is_empty());
+    assert_eq!(store.get("actor:atomic").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn get_of_a_missing_record_is_none() {
+    let store = cache().await;
+    assert_eq!(store.get("actor:missing").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn import_applies_records_with_the_merge() {
+    let store = cache().await;
+    let records = vec![
+        SnapshotRecord {
+            record: "actor:1".into(),
+            version: 5,
+            value: Some(serde_json::json!({"v": 5})),
+            deleted: false,
+        },
+        SnapshotRecord {
+            record: "actor:1".into(),
+            version: 9,
+            value: Some(serde_json::json!({"v": 9})),
+            deleted: false,
+        },
+        SnapshotRecord {
+            record: "actor:2".into(),
+            version: 7,
+            value: None,
+            deleted: true,
+        },
+    ];
+    store.import(&records).await.unwrap();
+    // Within one payload the convergent merge keeps the newest version.
+    assert_eq!(
+        store.get("actor:1").await.unwrap(),
+        Some(serde_json::json!({"v": 9}))
+    );
+    // A tombstone in the payload stays a tombstone.
+    assert_eq!(store.get("actor:2").await.unwrap(), None);
+    // A live write older than an imported tombstone never revives it.
+    let outcome = store
+        .apply(&tx(1, "t1", vec![op("actor:2", OperationAction::Set, 6)]))
+        .await
+        .unwrap();
+    assert_eq!(outcome, ApplyOutcome::Stale);
+}
+
+#[tokio::test]
+async fn the_persistent_cache_survives_a_reopen() {
+    let root = crate::test_support::temp_root("persistent-cache");
+    let dir = root.join("gen");
+    {
+        let store = RecordCache::open_at(&dir).await.unwrap();
+        store
+            .apply(&tx(1, "t1", vec![op("actor:1", OperationAction::Set, 100)]))
+            .await
+            .unwrap();
+    }
+    let reopened = RecordCache::open_at(&dir).await.unwrap();
+    assert_eq!(reopened.applied().await.unwrap(), Some(1));
+    assert_eq!(
+        reopened.get("actor:1").await.unwrap(),
+        Some(serde_json::json!({"v": 100}))
+    );
+    // A replay after the reopen still carries no effect.
+    let replay = reopened
+        .apply(&tx(1, "t1", vec![op("actor:1", OperationAction::Set, 100)]))
+        .await
+        .unwrap();
+    assert_eq!(replay, ApplyOutcome::Replayed);
+}
+
+#[tokio::test]
+async fn the_heartbeat_lives_in_its_own_namespace() {
+    let store = cache().await;
+    store.write_heartbeat().await.unwrap();
+    // The record data namespace holds no heartbeat rows.
+    assert!(store.list().await.unwrap().is_empty());
+    // The heartbeat namespace holds the row.
+    let heartbeat = store.heartbeat_client().await.unwrap();
+    let mut response = heartbeat.query("SELECT VALUE at FROM heartbeat;").await.unwrap();
+    let rows: Vec<serde_json::Value> = response.take(0).unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+#[tokio::test]
+async fn listings_skip_tombstones_and_carry_the_values() {
+    let store = cache().await;
+    store
+        .apply(&tx(1, "t1", vec![
+            op("actor:1", OperationAction::Set, 10),
+            op("actor:2", OperationAction::Set, 20),
+        ]))
+        .await
+        .unwrap();
+    store
+        .apply(&tx(2, "t2", vec![op("actor:2", OperationAction::Delete, 30)]))
+        .await
+        .unwrap();
+    let listed = store.list().await.unwrap();
+    assert_eq!(
+        listed.get("actor:1"),
+        Some(&serde_json::json!({"v": 10}))
+    );
+    assert!(!listed.contains_key("actor:2"));
+}

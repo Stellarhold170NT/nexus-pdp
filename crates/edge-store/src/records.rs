@@ -1,0 +1,404 @@
+//! The SurrealDB record cache (ADR-006, CONTRACT §8): the embedded
+//! database the query loopback serves OPA from. Every write arrives
+//! through [`RecordCache::apply`], one change transaction at a time, with
+//! the convergent merge of CONTRACT §8 enforced inside one atomic store
+//! transaction: a write lands only when strictly newer than the stored
+//! value, deletes become tombstones that block older writes, and a replay
+//! of an already-settled transaction has no effect.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use edge_sync::ingest::ChangeApplier;
+use edge_sync::types::{ApplyOutcome, ChangeTransaction, OperationAction, SyncError};
+use surrealdb::engine::local::{Db, Mem, SurrealKv};
+use surrealdb::types::SurrealValue;
+use surrealdb::{IndexedResults, Surreal};
+
+/// The namespace the record cache owns inside the embedded engine. The
+/// heartbeat writer works in its own namespace beside this one (CONTRACT
+/// §6).
+pub const DATA_NAMESPACE: &str = "data";
+pub const DATA_DATABASE: &str = "main";
+/// The namespace and database of the heartbeat row.
+pub const HEARTBEAT_NAMESPACE: &str = "heartbeat";
+pub const HEARTBEAT_DATABASE: &str = "pulse";
+
+/// The table holding one row per settled change transaction.
+pub const TX_TABLE: &str = "tx";
+/// The table holding the records the query loopback serves.
+pub const RECORD_TABLE: &str = "record";
+/// The single row tracking the applied position of the stream.
+pub const META_TABLE: &str = "meta";
+pub const META_STREAM_KEY: &str = "stream";
+/// The table the heartbeat rows land in.
+pub const HEARTBEAT_TABLE: &str = "heartbeat";
+
+/// How many snapshot records one import transaction applies; bounded so a
+/// snapshot import never builds one unbounded store transaction.
+pub const IMPORT_BATCH: usize = 512;
+
+/// The embedded database the sync path writes and the query loopback
+/// reads.
+pub struct RecordCache {
+    engine: Surreal<Db>,
+    /// Serializes the apply path: the settled check, the version
+    /// classification, and the atomic write must observe one state.
+    apply_lock: tokio::sync::Mutex<()>,
+}
+
+impl RecordCache {
+    /// Opens an in-memory cache: the unit-test and development shape.
+    pub async fn open_in_memory() -> Result<Self, SyncError> {
+        let engine = Surreal::new::<Mem>(())
+            .await
+            .map_err(engine_error("the in-memory database did not open"))?;
+        Self::configure(engine).await
+    }
+
+    /// Opens a persistent cache over a generation directory.
+    pub async fn open_at(path: &Path) -> Result<Self, SyncError> {
+        let engine = Surreal::new::<SurrealKv>(path)
+            .await
+            .map_err(engine_error(&format!(
+                "the database at {} did not open",
+                path.display()
+            )))?;
+        Self::configure(engine).await
+    }
+
+    async fn configure(engine: Surreal<Db>) -> Result<Self, SyncError> {
+        engine
+            .use_ns(DATA_NAMESPACE)
+            .use_db(DATA_DATABASE)
+            .await
+            .map_err(engine_error("the database namespace did not activate"))?;
+        Ok(RecordCache {
+            engine,
+            apply_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    /// A handle bound to the heartbeat namespace (CONTRACT §6: the
+    /// heartbeat row lives in its own namespace).
+    pub async fn heartbeat_client(&self) -> Result<Surreal<Db>, SyncError> {
+        let heartbeat = self.engine.clone();
+        heartbeat
+            .use_ns(HEARTBEAT_NAMESPACE)
+            .use_db(HEARTBEAT_DATABASE)
+            .await
+            .map_err(engine_error("the heartbeat namespace did not activate"))?;
+        Ok(heartbeat)
+    }
+
+    /// The value of one record, or `None` when absent or tombstoned.
+    pub async fn get(&self, record: &str) -> Result<Option<serde_json::Value>, SyncError> {
+        let mut response = self
+            .engine
+            .query("SELECT value, deleted FROM type::thing($table, $key);")
+            .bind((BIND_TABLE, RECORD_TABLE))
+            .bind((BIND_KEY, record))
+            .await
+            .map_err(engine_error("the record read failed"))?;
+        let row: Option<RecordRow> = response
+            .take(0)
+            .map_err(engine_error("the record read failed"))?;
+        Ok(row.filter(|row| !row.deleted).map(|row| row.value))
+    }
+
+    /// The records the cache serves, tombstones skipped; the shape a
+    /// snapshot or a diagnostic dump needs.
+    pub async fn list(&self) -> Result<BTreeMap<String, serde_json::Value>, SyncError> {
+        let mut response = self
+            .engine
+            .query("SELECT key, value FROM record WHERE deleted = false;")
+            .await
+            .map_err(engine_error("the record listing failed"))?;
+        let rows: Vec<ListedRecord> = response
+            .take(0)
+            .map_err(engine_error("the record listing failed"))?;
+        Ok(rows.into_iter().map(|row| (row.key, row.value)).collect())
+    }
+
+    /// The applied position of the stream, or `None` before the first
+    /// settled transaction.
+    pub async fn applied(&self) -> Result<Option<u64>, SyncError> {
+        let mut response = self
+            .engine
+            .query("SELECT VALUE applied FROM type::thing($table, $key);")
+            .bind((BIND_TABLE, META_TABLE))
+            .bind((BIND_KEY, META_STREAM_KEY))
+            .await
+            .map_err(engine_error("the applied position read failed"))?;
+        let applied: Vec<u64> = response
+            .take(0)
+            .map_err(engine_error("the applied position read failed"))?;
+        Ok(applied.first().copied())
+    }
+
+    /// Whether the transaction was already settled (CONTRACT §8: a replay
+    /// carries the same transaction id).
+    async fn settled(&self, transaction: &ChangeTransaction) -> Result<bool, SyncError> {
+        let mut response = self
+            .engine
+            .query("SELECT VALUE position FROM type::thing($table, $key);")
+            .bind((BIND_TABLE, TX_TABLE))
+            .bind((BIND_KEY, transaction.transaction_id.0.as_str()))
+            .await
+            .map_err(engine_error("the transaction lookup failed"))?;
+        let found: Vec<u64> = response
+            .take(0)
+            .map_err(engine_error("the transaction lookup failed"))?;
+        Ok(!found.is_empty())
+    }
+
+    /// The stored version of one record; a missing record reads as 0.
+    async fn stored_version(&self, record: &str) -> Result<u64, SyncError> {
+        let mut response = self
+            .engine
+            .query("SELECT VALUE version FROM type::thing($table, $key);")
+            .bind((BIND_TABLE, RECORD_TABLE))
+            .bind((BIND_KEY, record))
+            .await
+            .map_err(engine_error("the version lookup failed"))?;
+        let versions: Vec<u64> = response
+            .take(0)
+            .map_err(engine_error("the version lookup failed"))?;
+        Ok(versions.first().copied().unwrap_or(0))
+    }
+
+    /// Settles the transaction without touching records: only the
+    /// transaction row and the applied position move. Every stale write
+    /// settles, so the stream position advances past it (CONTRACT §8).
+    async fn settle_without_effect(
+        &self,
+        transaction: &ChangeTransaction,
+    ) -> Result<ApplyOutcome, SyncError> {
+        let mut response = self
+            .engine
+            .query(format!(
+                "BEGIN TRANSACTION; \
+                 CREATE type::thing($tx_table, $tx_id) SET position = $position; \
+                 UPSERT type::thing($meta_table, $meta_key) SET applied = $position \
+                 WHERE applied IS NONE OR applied < $position; \
+                 COMMIT;"
+            ))
+            .bind((BIND_TX_TABLE, TX_TABLE))
+            .bind((BIND_TX_ID, transaction.transaction_id.0.as_str()))
+            .bind((BIND_POSITION, transaction.position))
+            .bind((BIND_META_TABLE, META_TABLE))
+            .bind((BIND_META_KEY, META_STREAM_KEY))
+            .await
+            .map_err(engine_error("the settlement failed"))?;
+        raise_first(&mut response, "the settlement failed")
+    }
+
+    /// Applies the transaction atomically with the convergent merge: each
+    /// operation carries its own version guard, so two stores that applied
+    /// the same set of transactions hold the same records (CONTRACT §8).
+    async fn apply_atomically(
+        &self,
+        transaction: &ChangeTransaction,
+    ) -> Result<ApplyOutcome, SyncError> {
+        let mut script = String::from("BEGIN TRANSACTION; ");
+        script.push_str(
+            "CREATE type::thing($tx_table, $tx_id) SET position = $position; ",
+        );
+        script.push_str(
+            "UPSERT type::thing($meta_table, $meta_key) SET applied = $position \
+             WHERE applied IS NONE OR applied < $position; ",
+        );
+        let mut bindings: Vec<(String, serde_json::Value)> = vec![
+            (BIND_TX_TABLE.into(), RECORD_TABLE.into()),
+            (BIND_TX_ID.into(), transaction.transaction_id.0.clone().into()),
+            (BIND_POSITION.into(), transaction.position.into()),
+            (BIND_META_TABLE.into(), META_TABLE.into()),
+            (BIND_META_KEY.into(), META_STREAM_KEY.into()),
+            (BIND_RECORD_TABLE.into(), RECORD_TABLE.into()),
+        ];
+        for (index, op) in transaction.operations.iter().enumerate() {
+            let key = format!("k{index}");
+            let version = format!("v{index}");
+            let value = format!("x{index}");
+            bindings.push((key.clone(), op.record.clone().into()));
+            bindings.push((version.clone(), op.version.into()));
+            bindings.push((
+                value.clone(),
+                op.value.clone().unwrap_or(serde_json::Value::Null),
+            ));
+            let statement = match op.action {
+                OperationAction::Set => format!(
+                    "UPSERT type::thing($record_table, ${key}) \
+                     SET version = ${version}, value = ${value}, deleted = false, key = ${key} \
+                     WHERE version IS NONE OR version < ${version}; "
+                ),
+                OperationAction::Delete => format!(
+                    "UPSERT type::thing($record_table, ${key}) \
+                     SET version = ${version}, value = NONE, deleted = true, key = ${key} \
+                     WHERE version IS NONE OR version < ${version}; "
+                ),
+            };
+            script.push_str(&statement);
+        }
+        script.push_str("COMMIT;");
+        let mut response = bind_all(self.engine.query(&script), bindings)
+            .await
+            .map_err(engine_error("the transaction failed"))?;
+        raise_first(&mut response, "the transaction failed")
+    }
+
+    /// Imports snapshot records with the same convergent merge; the
+    /// snapshot's checksum is verified before this runs (CONTRACT §8).
+    pub async fn import(&self, records: &[SnapshotRecord]) -> Result<(), SyncError> {
+        for batch in records.chunks(IMPORT_BATCH) {
+            let mut script = String::from("BEGIN TRANSACTION; ");
+            let mut bindings: Vec<(String, serde_json::Value)> =
+                vec![(BIND_RECORD_TABLE.into(), RECORD_TABLE.into())];
+            for (index, record) in batch.iter().enumerate() {
+                let key = format!("k{index}");
+                let version = format!("v{index}");
+                let value = format!("x{index}");
+                bindings.push((key.clone(), record.record.clone().into()));
+                bindings.push((version.clone(), record.version.into()));
+                bindings.push((
+                    value.clone(),
+                    record.value.clone().unwrap_or(serde_json::Value::Null),
+                ));
+                let statement = if record.deleted {
+                    format!(
+                        "UPSERT type::thing($record_table, ${key}) \
+                         SET version = ${version}, value = NONE, deleted = true, key = ${key} \
+                         WHERE version IS NONE OR version < ${version}; "
+                    )
+                } else {
+                    format!(
+                        "UPSERT type::thing($record_table, ${key}) \
+                         SET version = ${version}, value = ${value}, deleted = false, key = ${key} \
+                         WHERE version IS NONE OR version < ${version}; "
+                    )
+                };
+                script.push_str(&statement);
+            }
+            script.push_str("COMMIT;");
+            let mut response = bind_all(self.engine.query(&script), bindings)
+                .await
+                .map_err(engine_error("the snapshot import failed"))?;
+            raise_first(&mut response, "the snapshot import failed")?;
+        }
+        Ok(())
+    }
+
+    /// Writes one heartbeat row in the heartbeat namespace and returns how
+    /// long the write took (CONTRACT §6).
+    pub async fn write_heartbeat(&self) -> Result<Duration, SyncError> {
+        let heartbeat = self.heartbeat_client().await?;
+        let started = std::time::Instant::now();
+        heartbeat
+            .query("CREATE type::thing($table, $key) SET at = time::now();")
+            .bind((BIND_TABLE, HEARTBEAT_TABLE))
+            .bind((
+                BIND_KEY,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis().to_string())
+                    .unwrap_or_default(),
+            ))
+            .await
+            .map_err(engine_error("the heartbeat write failed"))?;
+        Ok(started.elapsed())
+    }
+}
+
+/// Binds every variable of one transaction script; the bind order of the
+/// builder merges into one variable set.
+async fn bind_all(
+    query: surrealdb::method::Query<'_, Db>,
+    bindings: Vec<(String, serde_json::Value)>,
+) -> Result<IndexedResults, SyncError> {
+    let mut query = query;
+    for (name, value) in bindings {
+        query = query.bind((name.as_str(), value));
+    }
+    query
+        .await
+        .map_err(engine_error("the store query failed"))
+}
+
+/// Turns the first error of a store response into a [`SyncError::Apply`];
+/// an empty error map means every statement of the script succeeded.
+fn raise_first(response: &mut IndexedResults, what: &str) -> Result<(), SyncError> {
+    let errors = response.take_errors();
+    match errors.values().next() {
+        Some(e) => Err(SyncError::Apply(format!("{what}: {e}"))),
+        None => Ok(()),
+    }
+}
+
+/// One row of the `record` table as the reads see it.
+#[derive(Debug, SurrealValue)]
+struct RecordRow {
+    value: serde_json::Value,
+    deleted: bool,
+}
+
+/// One row of a `SELECT key, value` listing.
+#[derive(Debug, SurrealValue)]
+struct ListedRecord {
+    key: String,
+    value: serde_json::Value,
+}
+
+/// One record of a snapshot payload: the same shape a change operation
+/// carries, so import shares the merge rules of the live path.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotRecord {
+    pub record: String,
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+const BIND_TABLE: &str = "table";
+const BIND_KEY: &str = "key";
+const BIND_TX_TABLE: &str = "tx_table";
+const BIND_TX_ID: &str = "tx_id";
+const BIND_POSITION: &str = "position";
+const BIND_META_TABLE: &str = "meta_table";
+const BIND_META_KEY: &str = "meta_key";
+const BIND_RECORD_TABLE: &str = "record_table";
+
+fn engine_error(what: &str) -> impl Fn(surrealdb::Error) -> SyncError + '_ {
+    move |e| SyncError::Apply(format!("{what}: {e}"))
+}
+
+#[async_trait]
+impl ChangeApplier for RecordCache {
+    async fn apply(&self, transaction: &ChangeTransaction) -> Result<ApplyOutcome, SyncError> {
+        // The apply path is serialized: the settled check, the version
+        // classification, and the atomic write must observe one state.
+        let _guard = self.apply_lock.lock().await;
+        if self.settled(transaction).await? {
+            return Ok(ApplyOutcome::Replayed);
+        }
+        let mut would_apply = false;
+        for op in &transaction.operations {
+            if op.version > self.stored_version(&op.record).await? {
+                would_apply = true;
+                break;
+            }
+        }
+        if would_apply {
+            self.apply_atomically(transaction).await
+        } else {
+            self.settle_without_effect(transaction).await
+        }
+    }
+
+    async fn applied_position(&self) -> Result<Option<u64>, SyncError> {
+        self.applied().await
+    }
+}
