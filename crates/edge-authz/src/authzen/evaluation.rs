@@ -143,7 +143,7 @@ mod tests {
         let answer: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(answer, json!({"decision": true}));
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/root");
         assert_eq!(calls[0].1["user"]["key"], "alice");
         assert_eq!(calls[0].1["action"], "read");
@@ -172,6 +172,6 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({"message": "Unauthorized"})
         );
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 }
