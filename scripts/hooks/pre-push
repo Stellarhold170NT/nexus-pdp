@@ -44,8 +44,8 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     shas=$(git rev-list "$remote_sha..$local_sha")
   fi
   for sha in $shas; do
-    if ! git log -1 --format='%(trailers:key=Ledger-Item,valueonly)' "$sha" | grep -q 'R-NX'; then
-      echo "G4 commit $sha missing Ledger-Item: R-NX* trailer - push refused"
+    if ! git log -1 --format='%(trailers:key=Ledger-Item,valueonly)' "$sha" | grep -Eq 'R-NX[0-9]+|ITEM-[0-9]+'; then
+      echo "G4 commit $sha missing Ledger-Item: R-NX* or ITEM-* trailer - push refused"
       exit 1
     fi
   done
