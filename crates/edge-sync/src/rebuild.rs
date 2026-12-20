@@ -20,6 +20,18 @@ const VOLUME_FACTOR_OWN_VOLUME: f64 = 2.2;
 
 /// The disk headroom a rebuild needs before it starts, from the size of
 /// the assembled snapshot (CONTRACT §8).
+// `snapshot_len as f64` is the only int-to-float conversion `std`
+// offers for `u64` (the volume multiple is a float by contract, §8:
+// 3.2x / 2.2x), and the ceiled product back to `u64` is exact for
+// every snapshot a real volume can hold: the product is non-negative
+// and a snapshot large enough to overflow `u64` cannot reach this
+// call, so the casts never lose a fraction or the sign in practice.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 pub fn required_free_bytes(snapshot_len: u64, db_path_on_own_volume: bool) -> u64 {
     let factor = if db_path_on_own_volume {
         VOLUME_FACTOR_OWN_VOLUME
@@ -39,6 +51,9 @@ pub trait GenerationBuilder: Send + Sync {
     async fn build(&self, envelope: &SnapshotEnvelope) -> Result<String, SyncError>;
 
     /// The bytes free on the volume holding the database directory.
+    ///
+    /// # Errors
+    /// Returns the error of the volume inspection that failed.
     fn free_bytes(&self) -> Result<u64, SyncError>;
 }
 
@@ -53,6 +68,10 @@ pub trait GenerationSwapper: Send + Sync {
 /// The `cold_rebuild` detail keys of CONTRACT §6, reported through the one
 /// state owner (ADR-007). The health adapter implements this; the
 /// orchestrator only reports transitions.
+// The four flags are the `cold_rebuild` detail keys CONTRACT §6 reports
+// one-for-one; they stay independent booleans because the report shape is
+// pinned by the contract, not by convenience.
+#[expect(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default)]
 pub struct RebuildDetail {
     pub rebuilding: bool,
@@ -122,20 +141,24 @@ impl<B: GenerationBuilder + ?Sized, S: GenerationSwapper + ?Sized> RebuildOrches
     /// One rebuild pass from the raw snapshot payload. Every failure
     /// reports `last_error` and leaves the served generation untouched:
     /// no serving from a partial data set (CONTRACT §8).
+    ///
+    /// # Errors
+    /// Returns the checksum, envelope, builder, or swapper error of the
+    /// failed pass; the served generation stays untouched.
     pub async fn run_once(&self, payload: &[u8]) -> Result<RebuildOutcome, SyncError> {
         if let Some(expected) = self.expected_sha256.as_deref() {
             if let Err(e) = verify_payload(payload, expected) {
-                return self.fail(e).await;
+                return self.fail(e);
             }
         }
         let envelope = match parse_envelope(payload) {
             Ok(envelope) => envelope,
-            Err(e) => return self.fail(e).await,
+            Err(e) => return self.fail(e),
         };
         let required = required_free_bytes(payload.len() as u64, self.db_path_on_own_volume);
         let free = match self.builder.free_bytes() {
             Ok(free) => free,
-            Err(e) => return self.fail(e).await,
+            Err(e) => return self.fail(e),
         };
         if free < required {
             let outcome = RebuildOutcome::Blocked {
@@ -163,10 +186,10 @@ impl<B: GenerationBuilder + ?Sized, S: GenerationSwapper + ?Sized> RebuildOrches
         let built = self.builder.build(&envelope).await;
         let generation = match built {
             Ok(generation) => generation,
-            Err(e) => return self.fail(e).await,
+            Err(e) => return self.fail(e),
         };
         if let Err(e) = self.swapper.swap(&generation).await {
-            return self.fail(e).await;
+            return self.fail(e);
         }
         self.reporter.report(RebuildDetail::default());
         tracing::info!(
@@ -180,7 +203,7 @@ impl<B: GenerationBuilder + ?Sized, S: GenerationSwapper + ?Sized> RebuildOrches
         })
     }
 
-    async fn fail(&self, error: SyncError) -> Result<RebuildOutcome, SyncError> {
+    fn fail(&self, error: SyncError) -> Result<RebuildOutcome, SyncError> {
         self.reporter.report(RebuildDetail {
             last_error: Some(error.to_string()),
             ..RebuildDetail::default()
