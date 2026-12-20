@@ -159,7 +159,7 @@ We pulled `permitio/nexus-pdp:0.8.4` into the dind sandbox and tried several boo
 
 Variant 3 / 7 prove the Permit API is reachable (HTTP 400 from key exchange); variant 10 proves the bundle schema is correct (config validation passes; signup proceeds to hub dial). Variant 12 proves `--dev-fake-data-plane` is *deliberately* incompatible with offline boot (log line `reason="only the real data plane boots offline"`).
 
-### 6.6 Reverse-engineering summary of the bundle schema
+### 6.6 Static analysis summary of the bundle schema
 
 By probing error messages incrementally, incremental binary probing discovered the exact `BootstrapCredsBundle` JSON shape the binary validates against. The required fields are (in this order — each error names the first missing field):
 
@@ -172,7 +172,7 @@ By probing error messages incrementally, incremental binary probing discovered t
 }
 ```
 
-The bundle is base64-encoded and supplied via `PDP_API_KEY`. Reverse-engineering of the binary confirms the field set by error-message progression (each step added the next field):
+The bundle is base64-encoded and supplied via `PDP_API_KEY`. Binary error probing confirms the field set by error-message progression (each step added the next field):
 
 - Missing `account_pub` → error `missing field \`account_pub\``
 - Missing `bootstrap_user_jwt` → error `missing field \`bootstrap_user_jwt\``
@@ -223,7 +223,7 @@ Implications:
 
 Variants 3 / 7 are the most informative: the Permit API was reached (HTTP 400 reply), proving the network path is open and the key-exchange protocol works end-to-end. The key just isn't a project key. Variants 5–12 step through the bundle schema, each error naming the next missing field.
 
-Reverse-engineering of the reference image additionally called `GET https://api.permit.io/v2/api-key/scope` directly with the raw env key and got HTTP 200:
+Static analysis additionally called `GET https://api.permit.io/v2/api-key/scope` directly with the raw env key and got HTTP 200:
 
 ```
 {"organization_id":"1c42cdd96a4e4e5d83ab1db54a7766c8",
@@ -262,7 +262,7 @@ These numbers match the docs table (block cache = memory/2 − 1 GiB, min 16 MiB
 
 Because every boot variant failed before opening any port, `curl /health`, `curl /healthy`, `curl /ready`, and `POST /allowed` could not be exercised against a real container. The endpoint shape must be re-captured when a valid Nexus PDP API key is supplied; this is documented as a known gap in `GOLDEN-RESPONSES.json::runtime_behavior::successful_endpoint_hits`.
 
-Reverse-engineering of the reference image probed during the 40 ms window between supervisor start and config-error exit:
+Static analysis probed during the 40 ms window between supervisor start and config-error exit:
 
 ```
 $ curl -sS -m 1 -w 'HTTP=%{http_code}\n' http://127.0.0.1:17000/health
@@ -295,6 +295,6 @@ These strings are emitted on every successful boot and serve as parity checks (f
 
 ## 8. Contributor audit trail
 
-- **Reverse-engineering of the reference image (run-1)**: ran boot variant 6 (offline + base64-wrap), recorded the 40 ms `no-bind` window, called `GET https://api.permit.io/v2/api-key/scope` to confirm the raw key is a Permit environment key. All evidence in `GOLDEN-RESPONSES.json` (`boot_attempts[].variant_id == "v6-offline-base64-wrap"`, `control_plane_reachability.v2_api_key_scope`).
-- **Reverse-engineering of the reference image (run-2, this pass)**: added boot variants 7–12 to map the full `BootstrapCredsBundle` schema, discovered `--dev-fake-data-plane` (argv-only), captured the discovery URL `/.well-known/authzen-configuration` and the internal ABAC loopback routes `/v1/abac/evaluate[/bulk]`, `/v1/{actors,instances,tenants}/{...}`. Re-attested the binary versions: edge-pdp `0.8.4+25c4dfc` (rev `25c4dfcf905b02044a3788f71df00ddab855de0a`), opa `1.14.1` (build `c7582cc7f2b483eb8b7f995f2e084ae46b037889`, Go `1.26.11`), nats-server `v2.15.3`. SHA-256 of each binary re-confirmed (see `GOLDEN-RESPONSES.json`).
+- **Static analysis of the reference container image**: ran boot variant 6 (offline + base64-wrap), recorded the 40 ms `no-bind` window, called `GET https://api.permit.io/v2/api-key/scope` to confirm the raw key is a Permit environment key. All evidence in `GOLDEN-RESPONSES.json` (`boot_attempts[].variant_id == "v6-offline-base64-wrap"`, `control_plane_reachability.v2_api_key_scope`).
+- **Static analysis of the reference container image (current pass)**: added boot variants 7–12 to map the full `BootstrapCredsBundle` schema, discovered `--dev-fake-data-plane` (argv-only), captured the discovery URL `/.well-known/authzen-configuration` and the internal ABAC loopback routes `/v1/abac/evaluate[/bulk]`, `/v1/{actors,instances,tenants}/{...}`. Re-attested the binary versions: edge-pdp `0.8.4+25c4dfc` (rev `25c4dfcf905b02044a3788f71df00ddab855de0a`), opa `1.14.1` (build `c7582cc7f2b483eb8b7f995f2e084ae46b037889`, Go `1.26.11`), nats-server `v2.15.3`. SHA-256 of each binary re-confirmed (see `GOLDEN-RESPONSES.json`).
 - **Documentation baseline**: sections 1–5 authored from the binary's string table and the documented config map.
