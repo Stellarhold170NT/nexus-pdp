@@ -153,7 +153,7 @@ mod tests {
         opa.reply_with(json!({"result": {"permissions": {
             "__tenant:acme": {"tenant": {"key": "acme"}, "permissions": ["read"], "roles": ["viewer"]},
             "document:123": {"resource": {"key": "123", "type": "document"}, "permissions": ["edit"]}
-        }}})).await;
+        }}}));
 
         let body = r#"{"user":{"key":"u"},"tenants":["acme"],"context":{}}"#;
         let response = post_json(router(state), "/user-permissions", body).await;
@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(answer["__tenant:acme"]["permissions"], json!(["read"]));
         assert_eq!(answer["document:123"]["resource"]["type"], "document");
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/user_permissions");
         assert_eq!(calls[0].1["tenants"], json!(["acme"]));
         // The context passes through verbatim; only an absent one stays
@@ -178,7 +178,7 @@ mod tests {
             "resource": "document:123",
             "tenant": "default",
             "users": {"alice": [{"user": "alice", "tenant": "default", "resource": "document:123", "role": "reader"}]}
-        }}})).await;
+        }}}));
 
         let body = r#"{"action":"read","resource":"document:123"}"#;
         let response = post_json(router(state), "/authorized_users", body).await;
@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(answer["resource"], "document:123");
         assert_eq!(answer["users"]["alice"][0]["role"], "reader");
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(
             calls[0].0,
             "/v1/data/permit/authorized_users/authorized_users"
@@ -200,7 +200,7 @@ mod tests {
     #[tokio::test]
     async fn user_tenants_answers_the_tenant_list() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": {"tenants": [{"key": "acme"}, {"key": "other", "attributes": {"tier": 1}}]}})).await;
+        opa.reply_with(json!({"result": {"tenants": [{"key": "acme"}, {"key": "other", "attributes": {"tier": 1}}]}}));
 
         let body = r#"{"user":{"key":"u"}}"#;
         let response = post_json(router(state), "/user-tenants", body).await;
@@ -212,7 +212,7 @@ mod tests {
             json!([{"key": "acme"}, {"key": "other", "attributes": {"tier": 1}}])
         );
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/user_permissions/tenants");
         assert_eq!(calls[0].1["user"]["key"], "u");
     }
@@ -220,7 +220,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_opa_answer_is_the_empty_listing_not_an_error() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({})).await;
+        opa.reply_with(json!({}));
 
         for path in ["/user-permissions", "/authorized_users", "/user-tenants"] {
             let body = match path {
