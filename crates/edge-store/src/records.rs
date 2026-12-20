@@ -360,7 +360,7 @@ impl RecordCache {
                 BIND_KEY,
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map_or_else(String::new, |d| d.as_millis().to_string()),
+                    .map_or_else(|_| String::new(), |d| d.as_millis().to_string()),
             ))
             .await
             .map_err(engine_error("the heartbeat write failed"))?;
