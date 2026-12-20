@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Collected, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper::{Request as HttpRequest, Response as HttpResponse};
@@ -32,19 +32,19 @@ pub(crate) struct FixtureOpa {
 impl FixtureOpa {
     /// Sets the JSON body every subsequent OPA call receives (default: an
     /// allow decision).
-    pub(crate) async fn reply_with(&self, body: Value) {
+    pub(crate) fn reply_with(&self, body: Value) {
         *self.inner.reply.lock().unwrap() = body;
     }
 
     /// The calls OPA received so far.
-    pub(crate) async fn calls(&self) -> Vec<RecordedCall> {
+    pub(crate) fn calls(&self) -> Vec<RecordedCall> {
         self.inner.calls.lock().unwrap().clone()
     }
 
     /// Asserts OPA received no calls at all — the assertion behind "the
     /// request never reached OPA".
-    pub(crate) async fn expect_no_calls(&self) {
-        let calls = self.calls().await;
+    pub(crate) fn expect_no_calls(&self) {
+        let calls = self.calls();
         assert!(calls.is_empty(), "OPA received {calls:?}");
     }
 }
@@ -62,9 +62,8 @@ pub(crate) async fn fixture(api_key: Option<&str>) -> (Arc<AuthzState>, FixtureO
     let state = Arc::clone(&inner);
     tokio::spawn(async move {
         loop {
-            let (stream, _) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(_) => return,
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
             };
             let state = Arc::clone(&state);
             tokio::spawn(async move {
@@ -105,8 +104,7 @@ async fn answer(
         .into_body()
         .collect()
         .await
-        .map(|body| body.to_bytes())
-        .unwrap_or_default();
+        .map_or_else(|_| Bytes::new(), Collected::to_bytes);
     let input = serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|body| body.get("input").cloned())
