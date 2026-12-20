@@ -70,7 +70,10 @@ jobs:
           fetch-depth: 0
       - name: install vanguard (pinned)
         run: |
-          curl -sSL -o vg.tgz https://github.com/vanguard-lint/vanguard-spec/releases/download/v0.5.1/vanguard-linux-x64.tar.gz
+          for i in 1 2 3; do
+            curl -fSL --retry 2 -o vg.tgz https://github.com/vanguard-lint/vanguard-spec/releases/download/v0.5.1/vanguard-linux-x64.tar.gz && gzip -t vg.tgz && break
+            sleep 10
+          done
           tar xzf vg.tgz && chmod +x vanguard
       - name: vanguard check
         run: ./vanguard check --strict --format text
