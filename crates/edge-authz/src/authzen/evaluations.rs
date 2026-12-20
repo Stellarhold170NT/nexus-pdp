@@ -1,5 +1,5 @@
 //! `POST /access/v1/evaluations` (CONTRACT §3.6): a batch of access
-//! decisions in AuthZen form, answered like `POST /allowed/bulk`. The two
+//! decisions in `AuthZen` form, answered like `POST /allowed/bulk`. The two
 //! Nexus checks ([A9]) run after the token: an item without `subject`,
 //! `action`, or `resource` (and no top-level value) gets 400 plain text,
 //! and an empty `evaluations` array gets 400 with the JSON body
@@ -138,7 +138,7 @@ fn convert_to_allowed_query(
 /// ([A9]); the batch itself is one OPA call.
 pub(crate) async fn handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(request): PlainJson<AccessEvaluationsRequest>,
 ) -> Response {
@@ -200,7 +200,7 @@ pub(crate) async fn handler(
     }
     let mut input = serde_json::Map::new();
     input.insert("checks".to_string(), Value::Array(checks.clone()));
-    let input = build_opa_input(Value::Object(input), stale, state.debug);
+    let input = build_opa_input(Value::Object(input), snapshot, state.debug);
 
     match run_bulk(&state, checks, input).await {
         Ok(decisions) => {
@@ -208,7 +208,7 @@ pub(crate) async fn handler(
             finish_decision(
                 (StatusCode::OK, Json(AccessEvaluationsResponse { evaluations: results }))
                     .into_response(),
-                stale,
+                snapshot,
             )
         }
         Err(err) => AuthZenError::from(err).into_response(),
