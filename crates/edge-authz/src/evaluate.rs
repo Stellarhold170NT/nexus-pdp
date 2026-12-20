@@ -195,27 +195,24 @@ pub(crate) async fn run_authorized_users(
                 .get("result")
                 .and_then(|result| result.get("result"))
                 .cloned();
-            match nested {
-                Some(nested) => {
-                    let result: AuthorizedUsersResult = serde_json::from_value(nested)
-                        .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-                    cache_store(state, &key, &result);
-                    Ok(result)
-                }
-                None => {
-                    // The replaced code base's empty-result fallback names
-                    // the queried resource and tenant.
-                    tracing::debug!("No 'result' field found in the OPA result");
-                    Ok(AuthorizedUsersResult {
-                        resource: format!(
-                            "{}:{}",
-                            query_resource.r#type,
-                            query_resource.instance_key()
-                        ),
-                        tenant: query_resource.tenant_or_default().to_string(),
-                        users: HashMap::new(),
-                    })
-                }
+            if let Some(nested) = nested {
+                let result: AuthorizedUsersResult = serde_json::from_value(nested)
+                    .map_err(|err| ApiError::parse_opa(err.to_string()))?;
+                cache_store(state, &key, &result);
+                Ok(result)
+            } else {
+                // The replaced code base's empty-result fallback names
+                // the queried resource and tenant.
+                tracing::debug!("No 'result' field found in the OPA result");
+                Ok(AuthorizedUsersResult {
+                    resource: format!(
+                        "{}:{}",
+                        query_resource.r#type,
+                        query_resource.instance_key()
+                    ),
+                    tenant: query_resource.tenant_or_default().to_string(),
+                    users: HashMap::new(),
+                })
             }
         }
         Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
