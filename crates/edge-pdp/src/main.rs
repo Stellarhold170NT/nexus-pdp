@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use edge_config::{Config, ConfigError};
 use edge_health::{Component, ComponentStatus, HealthState};
-use edge_health::{health_router, public_health_router};
+use edge_health::health_router;
 use edge_supervisor::{ChildSpec, Supervisor, SupervisorOptions};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -211,9 +211,9 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         }
     };
     let (public_close_tx, mut public_close_rx) = watch::channel(false);
-    let public_state = Arc::clone(&state);
+    let public_router = wiring::public_router(Arc::clone(&state), &config);
     let mut public_task = tokio::spawn(async move {
-        if let Err(err) = axum::serve(public_listener, public_health_router(public_state))
+        if let Err(err) = axum::serve(public_listener, public_router)
             .with_graceful_shutdown(async move {
                 let _ = public_close_rx.changed().await;
             })
@@ -227,9 +227,9 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         "the public port is open after the first ready report"
     );
 
-    // The decision endpoints and the forwarding routes land with their
-    // crates; their router mounts here, and the auth layer reports served
-    // decisions into the health state for the serving-stale tolerance.
+    // The forwarding routes mount here once the forward client lands with
+    // its crate; served decisions report into the health state for the
+    // serving-stale tolerance.
 
     signal_wait(signal_rx).await;
 
