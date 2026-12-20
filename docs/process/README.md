@@ -24,6 +24,7 @@ directory alone.
 | --- | --- |
 | [LOOP-ENGINEERING.md](./LOOP-ENGINEERING.md) | The development loop's design: roles, work branches, the review gate, coordination, stop triggers — mapped to the nine principles of loop engineering |
 | [HARNESS-RUNBOOK.md](./HARNESS-RUNBOOK.md) | The operating manual: runtime map, seat lifecycle, message protocol, the coordination sweep, gate inventory, recovery procedures, and the meta-loop for improving the harness itself |
+| [EXECUTION-PLAN.md](./EXECUTION-PLAN.md) | Multi-squad delivery plan for this repository: role topology, `owned_paths` partition, `blocked_by` dependency graph (`S1`–`S5`), and anti-drift rules |
 
 ## Planned additions
 

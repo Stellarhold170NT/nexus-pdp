@@ -4,6 +4,37 @@ Nexus PDP is a policy decision point exposing AuthZen-compatible authorization A
 
 Normative contracts live under `docs/`; freshness is enforced by the `.vanguard/` store (`vanguard check`), and file-change rules are defined per-path in the store.
 
+## Prerequisites (run before starting work)
+
+Verify the three governance CLIs are installed; install any missing tool before making changes:
+
+1. **vanguard** (documentation freshness guard):
+   ```sh
+   vanguard --version || {
+     curl -fSL -o /usr/local/bin/vanguard \
+       https://github.com/vanguard-lint/vanguard-spec/releases/download/v0.5.2/vanguard-0.5.2-linux-amd64
+     chmod +x /usr/local/bin/vanguard
+   }
+   ```
+2. **ledger** (work coordination & dependency gates):
+   ```sh
+   ledger --version || npm install -g @vanguard-lint/ledger@latest
+   ledger skill check || ledger skill install
+   ```
+3. **copybara** (differential parity verification):
+   ```sh
+   copybara --version || npm install -g @vanguard-lint/copybara@latest
+   copybara skill check || copybara skill install
+   ```
+
+Before claiming or editing any file, read the synced skills under `.agents/skills/` (or `~/.agents/skills/`), install the repository hooks (`git config core.hooksPath scripts/hooks`), and inspect the active work items and dependency graph.
+
+## Read on demand
+
+- Architecture & I/O contract: `docs/ARCH-BLUEPRINT.md`, `docs/CONTRACT.md`, `docs/ADR-DECISIONS.md`
+- Differential parity plan & corpus: `docs/COPYBARA-PLAN.md`, `docs/GOLDEN-RESPONSES.json`, `copybara/`
+- Governance & multi-squad execution: `docs/GOVERNANCE.md`, `docs/process/README.md`, `docs/process/EXECUTION-PLAN.md`, `docs/process/HARNESS-RUNBOOK.md`, `docs/process/LOOP-ENGINEERING.md`
+
 ## Commands
 
 - Check repository hygiene end to end: `gitleaks detect --source . --config .gitleaks.toml --redact --exit-code 1 --no-banner`
