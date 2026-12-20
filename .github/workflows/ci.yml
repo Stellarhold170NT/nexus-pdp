@@ -40,6 +40,18 @@ jobs:
           done
           exit $missing
 
+  build:
+    name: compile and test the workspace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check
+        run: cargo check --workspace
+      - name: cargo test
+        run: cargo test --workspace
+
   purity:
     name: G6 content purity (no internal process traces)
     runs-on: ubuntu-latest
@@ -48,7 +60,7 @@ jobs:
       - name: scan tracked text for internal process vocabulary
         run: |
           ALLOW='^(\.github/workflows/(ci|gitleaks)\.yml|\.gitignore)$'
-          PAT='R-NX[0-9]+|recon-(image|docs)|watchdog|planner|judge|writer-(core|authz|sync|test|docs|perf|sec|clean)|copybara seat|wave-?[0-9]|tam-quyen|ledger (msg|room|item|seat|council)'
+          PAT='R-NX[0-9]+|recon-(image|docs)|watchdog|planner|judge|writer-(core|authz|sync|test|docs|perf|sec|clean)|copybara seat|wave-?[0-9]|tam-quyen|ledger (msg|room|item|seat|council)|opencode|reverse-engineering|/root/lab'
           hits=0
           while IFS= read -r f; do
             if echo "$f" | grep -qE "$ALLOW"; then continue; fi
