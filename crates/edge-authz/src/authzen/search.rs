@@ -1,4 +1,4 @@
-//! The three AuthZen searches (CONTRACT §3.6): subject search answered
+//! The three `AuthZen` searches (CONTRACT §3.6): subject search answered
 //! like `POST /authorized_users`, resource and action search answered like
 //! `POST /user-permissions`. No pagination: every result comes back in one
 //! response and `page.next_token` is always empty.
@@ -24,8 +24,8 @@ use crate::extract::PlainJson;
 use crate::queries::{AuthorizedUsersQuery, UserPermissionsQuery};
 use crate::{finish_decision, AuthzState, StaleSnapshot};
 
-fn empty_page() -> Option<PageResponse> {
-    Some(PageResponse { next_token: None })
+fn empty_page() -> PageResponse {
+    PageResponse { next_token: None }
 }
 
 // ---------------------------------------------------------------- subject
@@ -109,7 +109,7 @@ pub(crate) async fn subject_handler(
             StatusCode::OK,
             Json(SubjectSearchResponse {
                 results: subjects,
-                page: empty_page(),
+                page: Some(empty_page()),
                 context: None,
             }),
         )
@@ -214,7 +214,7 @@ pub(crate) async fn resource_handler(
             StatusCode::OK,
             Json(ResourceSearchResponse {
                 results: unique_resources.into_values().collect(),
-                page: empty_page(),
+                page: Some(empty_page()),
                 context: None,
             }),
         )
@@ -312,7 +312,7 @@ pub(crate) async fn action_handler(
             StatusCode::OK,
             Json(ActionSearchResponse {
                 results,
-                page: empty_page(),
+                page: Some(empty_page()),
                 context: None,
             }),
         )
