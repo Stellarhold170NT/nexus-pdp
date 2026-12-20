@@ -1,4 +1,4 @@
-.ledger/
+.ledger
 logs/
 *.out
 node_modules/
