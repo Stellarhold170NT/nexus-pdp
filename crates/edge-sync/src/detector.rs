@@ -21,6 +21,7 @@ pub struct Gap {
 
 /// The verdict of one detection pass: the gap to rebuild against, or `None`
 /// while the stream still holds everything the store needs.
+#[must_use]
 pub fn detect(applied: Option<u64>, oldest_retained: u64) -> Option<Gap> {
     let first_needed = applied.map_or(1, |p| p.saturating_add(1));
     (oldest_retained > first_needed).then_some(Gap {
@@ -48,6 +49,10 @@ impl<A: ChangeApplier + ?Sized, S: ChangeSource + ?Sized> GapDetector<A, S> {
     }
 
     /// One detection pass.
+    ///
+    /// # Errors
+    /// Returns the error of the applied-position view or of the change
+    /// source when either fails to report.
     pub async fn check_once(&self) -> Result<Option<Gap>, crate::types::SyncError> {
         let applied = self.applier.applied_position().await?;
         let oldest_retained = self.source.oldest_retained().await?;
