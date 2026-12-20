@@ -9,6 +9,12 @@
 //! The path and the request path meet only at the embedded database; sync
 //! never blocks a decision (CONTRACT §1).
 
+// The test suite asserts on exact outcomes and panics on any other, so
+// `unwrap` is the honest expression there; the workspace deny on
+// `unwrap_used` targets production paths (the sync pipeline below never
+// unwraps), not test assertions.
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+
 pub mod coldstart;
 pub mod detector;
 pub mod ingest;
