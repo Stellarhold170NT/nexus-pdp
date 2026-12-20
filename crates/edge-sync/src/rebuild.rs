@@ -329,7 +329,9 @@ mod tests {
                 assert_eq!(position, 9);
                 assert!(generation.starts_with("gen-"));
             }
-            other => panic!("expected completion, got {other:?}"),
+            other @ RebuildOutcome::Blocked { .. } => {
+                panic!("expected completion, got {other:?}")
+            }
         }
         let detail = reporter.0.lock().unwrap().take().unwrap();
         assert!(!detail.rebuilding);
@@ -350,7 +352,9 @@ mod tests {
                     required_free_bytes(payload.len() as u64, false)
                 );
             }
-            other => panic!("expected block, got {other:?}"),
+            other @ RebuildOutcome::Completed { .. } => {
+                panic!("expected block, got {other:?}")
+            }
         }
         let detail = reporter.0.lock().unwrap().take().unwrap();
         assert!(detail.rebuild_blocked);
