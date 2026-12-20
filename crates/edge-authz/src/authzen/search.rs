@@ -74,7 +74,7 @@ impl From<SubjectSearchRequest> for AuthorizedUsersQuery {
 
 pub(crate) async fn subject_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(request): PlainJson<SubjectSearchRequest>,
 ) -> Response {
@@ -83,10 +83,10 @@ pub(crate) async fn subject_handler(
     }
     let query = AuthorizedUsersQuery::from(request);
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the search: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     let result = match run_authorized_users(&state, &query.resource, input).await {
@@ -114,7 +114,7 @@ pub(crate) async fn subject_handler(
             }),
         )
             .into_response(),
-        stale,
+        snapshot,
     )
 }
 
@@ -171,7 +171,7 @@ impl From<ResourceSearchRequest> for UserPermissionsQuery {
 
 pub(crate) async fn resource_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(request): PlainJson<ResourceSearchRequest>,
 ) -> Response {
@@ -180,10 +180,10 @@ pub(crate) async fn resource_handler(
     }
     let query = UserPermissionsQuery::from(request);
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the search: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     let permissions = match run_user_permissions(&state, input).await {
@@ -219,7 +219,7 @@ pub(crate) async fn resource_handler(
             }),
         )
             .into_response(),
-        stale,
+        snapshot,
     )
 }
 
@@ -277,7 +277,7 @@ impl From<ActionSearchRequest> for UserPermissionsQuery {
 
 pub(crate) async fn action_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(request): PlainJson<ActionSearchRequest>,
 ) -> Response {
@@ -286,10 +286,10 @@ pub(crate) async fn action_handler(
     }
     let query = UserPermissionsQuery::from(request);
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the search: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     let permissions = match run_user_permissions(&state, input).await {
@@ -317,7 +317,7 @@ pub(crate) async fn action_handler(
             }),
         )
             .into_response(),
-        stale,
+        snapshot,
     )
 }
 
