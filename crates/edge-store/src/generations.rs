@@ -26,6 +26,10 @@ pub const SCHEMA_FILE: &str = "schema";
 /// Parses the assembled snapshot database payload. Anything that is not a
 /// JSON array of records refuses the snapshot: no serving from a partial
 /// data set (CONTRACT §8).
+///
+/// # Errors
+/// Returns [`SyncError::Snapshot`] when the payload is not a JSON array
+/// of records.
 pub fn parse_database_payload(payload: &[u8]) -> Result<Vec<SnapshotRecord>, SyncError> {
     serde_json::from_slice(payload)
         .map_err(|e| SyncError::Snapshot(format!("the snapshot database payload is malformed: {e}")))
@@ -33,6 +37,10 @@ pub fn parse_database_payload(payload: &[u8]) -> Result<Vec<SnapshotRecord>, Syn
 
 /// Writes the files a generation carries beside its database: the stream
 /// position, the Rego bundle, and the policy schema.
+///
+/// # Errors
+/// Returns [`SyncError::Snapshot`] when the schema does not serialize and
+/// [`SyncError::Io`] when a sidecar file does not write.
 pub fn write_sidecar_files(
     generation_dir: &Path,
     envelope: &SnapshotEnvelope,
@@ -54,6 +62,10 @@ pub fn write_sidecar_files(
 }
 
 /// The stream position a generation directory covers.
+///
+/// # Errors
+/// Returns [`SyncError::Io`] when the position file does not read and
+/// [`SyncError::Snapshot`] when its contents do not parse.
 pub fn read_position(generation_dir: &Path) -> Result<u64, SyncError> {
     let raw = std::fs::read_to_string(generation_dir.join(POSITION_FILE)).map_err(|e| {
         SyncError::Io(format!(
@@ -68,6 +80,10 @@ pub fn read_position(generation_dir: &Path) -> Result<u64, SyncError> {
 
 /// The volume headroom probe of the rebuild orchestrator (CONTRACT §8):
 /// the bytes free on the volume holding the database directory.
+///
+/// # Errors
+/// Returns [`SyncError::Io`] when no existing ancestor resolves or the
+/// volume does not report its free space.
 pub fn free_bytes(db_path: &Path) -> Result<u64, SyncError> {
     let probe = if db_path.is_dir() {
         db_path.to_path_buf()
@@ -96,14 +112,14 @@ pub fn free_bytes(db_path: &Path) -> Result<u64, SyncError> {
         let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: `statvfs` fills the caller-provided storage; `c_path` is a
         // valid NUL-terminated string for the duration of the call.
-        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) };
         if rc != 0 {
             return Err(SyncError::Io(format!(
                 "the volume of {} did not report its free space",
                 probe.display()
             )));
         }
-        Ok(u64::from(stat.f_bavail) * u64::from(stat.f_frsize))
+        Ok(stat.f_bavail * stat.f_frsize)
     }
     #[cfg(not(unix))]
     {
@@ -121,13 +137,15 @@ pub fn next_generation_name(counter: &std::sync::atomic::AtomicU64) -> String {
         "gen-{}-{n}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
+            .map_or(0, |d| d.as_millis())
     )
 }
 
 /// Verifies the generation directory of a swap exists before the `ACTIVE`
 /// marker names it.
+///
+/// # Errors
+/// Returns [`SyncError::Apply`] when the generation directory is missing.
 pub fn generation_ready(db_path: &Path, generation: &str) -> Result<(), SyncError> {
     let dir = generation_path(db_path, generation);
     if dir.is_dir() {
@@ -141,6 +159,7 @@ pub fn generation_ready(db_path: &Path, generation: &str) -> Result<(), SyncErro
 }
 
 /// A marker identity for stores that serve one environment and account.
+#[must_use]
 pub fn marker_of(identity: &Identity, generation: &str, position: u64) -> edge_sync::offline::ActiveMarker {
     edge_sync::offline::ActiveMarker {
         environment: identity.environment.clone(),
