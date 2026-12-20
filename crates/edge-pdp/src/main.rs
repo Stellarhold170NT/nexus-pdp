@@ -16,6 +16,8 @@ use edge_supervisor::{ChildSpec, Supervisor, SupervisorOptions};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+mod wiring;
+
 fn main() -> ExitCode {
     init_logging();
 
@@ -129,8 +131,10 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     });
 
     // Port 7001 opens first and answers /health from process start (R1),
-    // including during cold start. /health/detail fails closed until the
-    // auth layer provides the bearer verifier it owns (R5).
+    // including during cold start. /health/detail is guarded by the
+    // edge-auth bearer verifier over the configured Nexus PDP API key
+    // (R5); /health and /health/ready need no authentication (CONTRACT §6).
+    let detail_verifier = wiring::bearer_verifier(&config);
     let health_addr = SocketAddr::from(([0, 0, 0, 0], config.storage.health_port));
     let health_listener = match TcpListener::bind(health_addr).await {
         Ok(listener) => listener,
@@ -142,7 +146,10 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     let (health_close_tx, mut health_close_rx) = watch::channel(false);
     let health_state = Arc::clone(&state);
     let mut health_task = tokio::spawn(async move {
-        if let Err(err) = axum::serve(health_listener, health_router(health_state, None))
+        if let Err(err) = axum::serve(
+            health_listener,
+            health_router(health_state, Some(detail_verifier)),
+        )
             .with_graceful_shutdown(async move {
                 let _ = health_close_rx.changed().await;
             })
