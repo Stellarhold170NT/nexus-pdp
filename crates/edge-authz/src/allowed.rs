@@ -138,7 +138,7 @@ mod tests {
         let answer: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(answer, json!({"allow": true, "result": true}));
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "/v1/data/permit/root");
         assert_eq!(calls[0].1["user"]["key"], "u");
@@ -157,7 +157,7 @@ mod tests {
         opa.reply_with(json!({"result": {"allow": [
             {"allow": true, "result": true},
             {"allow": false, "result": false}
-        ]}})).await;
+        ]}}));
         let body = format!("[{CHECK},{CHECK}]");
         let response = post_json(router(state), "/allowed/bulk", &body).await;
         assert_eq!(response.status(), axum::http::StatusCode::OK);
@@ -168,7 +168,7 @@ mod tests {
             json!({"allow": [{"allow": true, "result": true}, {"allow": false, "result": false}]})
         );
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "/v1/data/permit/bulk");
         assert_eq!(calls[0].1["checks"].as_array().unwrap().len(), 2);
@@ -205,6 +205,6 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
         let bytes = axum::body::to_bytes(response.into_body(), 128).await.unwrap();
         assert!(serde_json::from_slice::<Value>(&bytes).is_err());
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 }
