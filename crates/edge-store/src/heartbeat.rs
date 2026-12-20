@@ -51,6 +51,7 @@ impl WriteStallTracker {
         self.stalled
     }
 
+    #[must_use]
     pub fn stalled(&self) -> bool {
         self.stalled
     }
@@ -97,7 +98,7 @@ impl<W: HeartbeatWrite> HeartbeatTicker<W> {
             health.report_write_result(within);
         }
         tracing::trace!(
-            took_ms = took.as_millis() as u64,
+            took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
             within_budget = within,
             "heartbeat write"
         );
@@ -129,12 +130,14 @@ mod tests {
     }
 
     impl HeartbeatWrite for Scripted {
-        async fn write(&self) -> Duration {
-            self.durations
+        fn write(&self) -> impl std::future::Future<Output = Duration> {
+            let next = self
+                .durations
                 .lock()
                 .unwrap()
                 .next()
-                .unwrap_or(Duration::from_millis(1))
+                .unwrap_or(Duration::from_millis(1));
+            std::future::ready(next)
         }
     }
 
