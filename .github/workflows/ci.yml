@@ -71,9 +71,11 @@ jobs:
       - name: install vanguard (pinned)
         run: |
           for i in 1 2 3; do
-            curl -fSL --retry 2 -o vg.tgz https://github.com/vanguard-lint/vanguard-spec/releases/download/v0.5.1/vanguard-linux-x64.tar.gz && gzip -t vg.tgz && break
+            curl -fSL --retry 2 -o vanguard https://github.com/vanguard-lint/vanguard-spec/releases/download/v0.5.2/vanguard-0.5.2-linux-amd64 && break
             sleep 10
           done
-          tar xzf vg.tgz && chmod +x vanguard
+          curl -fSL -o vanguard.sha256 https://github.com/vanguard-lint/vanguard-spec/releases/download/v0.5.2/vanguard-0.5.2-linux-amd64.sha256
+          sha256sum -c vanguard.sha256
+          chmod +x vanguard
       - name: vanguard check
-        run: ./vanguard check --strict --format text
+        run: ./vanguard check --strict --show-drift --format text
