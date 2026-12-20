@@ -1,6 +1,13 @@
 {
   "version": 1,
   "docs": {
+    "agents": {
+      "anchor": "2918b1dc300fff1e8bc923686912c505a4ab2c47",
+      "observed_at": "2026-12-20T04:12:17Z",
+      "scope_tree_hash": "sha256v2:a21df0f9318aeb351a4fe80de76b723270015e157a504519b571c3a0946c54e3",
+      "scope_file_count": 1,
+      "content_hash": "sha256:3480db6ceea71ff97ef347bd5f190ce0d707449f14c38636c438bbbd8b84053a"
+    },
     "compat-matrix": {
       "anchor": "8f59537561f4620f7c436b9b4a2deba321d5d79b",
       "observed_at": "2026-12-19T17:05:41Z",
@@ -15,6 +22,13 @@
       "scope_file_count": 2,
       "content_hash": "sha256:cb2d5f5e9c402039316a94dc89b6c7307b896eb0789f7f76c2c9924ca5e93716"
     },
+    "copybara-plan": {
+      "anchor": "2918b1dc300fff1e8bc923686912c505a4ab2c47",
+      "observed_at": "2026-12-20T04:12:26Z",
+      "scope_tree_hash": "sha256v2:bb4e948d564e10aebd007bb9b83b12b05a5d6c69b121c75cfe4541d252857edb",
+      "scope_file_count": 6,
+      "content_hash": "sha256:8b9773bfc4619a086dddff18de846eeb3254069cdd9448fb16b337a87edaec1e"
+    },
     "governance": {
       "anchor": "8f59537561f4620f7c436b9b4a2deba321d5d79b",
       "observed_at": "2026-12-19T17:05:41Z",
@@ -28,6 +42,13 @@
       "scope_tree_hash": "sha256v2:ca72b5de5fad4f9100b8f8a9b23a99dad01fbcec841a3b891d38110f63e669ec",
       "scope_file_count": 1,
       "content_hash": "sha256:cbaa7ae01b09292d1636a52445d03ba59bb588e8f9507f8bd8ac6cca1c3b807e"
+    },
+    "readme": {
+      "anchor": "2918b1dc300fff1e8bc923686912c505a4ab2c47",
+      "observed_at": "2026-12-20T04:12:34Z",
+      "scope_tree_hash": "sha256v2:2c6f6d06462ab98a323bb2757c2a21a23dd061609cc147a77152030e97b84a34",
+      "scope_file_count": 1,
+      "content_hash": "sha256:7798d58f9764f651c15eaca62ba9371fd559891771e88e0ad7757058b746301f"
     }
   }
 }
