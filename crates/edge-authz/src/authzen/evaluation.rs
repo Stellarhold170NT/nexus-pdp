@@ -70,7 +70,7 @@ impl From<crate::queries::AllowedResult> for AccessEvaluationResponse {
 /// answered like `POST /allowed`).
 pub(crate) async fn handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(request): PlainJson<AccessEvaluationRequest>,
 ) -> Response {
@@ -80,10 +80,10 @@ pub(crate) async fn handler(
 
     let query = AllowedQuery::from(request);
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the evaluation: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     match run_allowed(&state, input).await {
@@ -93,7 +93,7 @@ pub(crate) async fn handler(
                 Json(AccessEvaluationResponse::from(decision)),
             )
                 .into_response(),
-            stale,
+            snapshot,
         ),
         Err(err) => AuthZenError::from(err).into_response(),
     }
