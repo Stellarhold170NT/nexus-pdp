@@ -1028,6 +1028,7 @@ name = "edge-pdp"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "edge-auth",
  "edge-config",
  "edge-health",
  "edge-supervisor",
