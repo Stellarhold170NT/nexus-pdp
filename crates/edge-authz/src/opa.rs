@@ -59,7 +59,8 @@ pub struct OpaClient {
 }
 
 impl OpaClient {
-    pub fn new(base_url: String, bearer: Option<Secret>) -> Self {
+    pub fn new(base_url: impl Into<String>, bearer: Option<Secret>) -> Self {
+        let base_url = base_url.into();
         OpaClient {
             base_url: base_url.trim_end_matches('/').to_string(),
             bearer,
