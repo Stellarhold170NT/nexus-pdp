@@ -23,7 +23,7 @@ use crate::{finish_decision, AuthzState, StaleSnapshot};
 /// `__tenant:<key>` for tenants and `<type>:<key>` for instances.
 pub(crate) async fn user_permissions_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(query): PlainJson<UserPermissionsQuery>,
 ) -> Response {
@@ -32,15 +32,15 @@ pub(crate) async fn user_permissions_handler(
     }
 
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the query: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     match run_user_permissions(&state, input).await {
         Ok(permissions) => {
-            finish_decision((StatusCode::OK, Json(permissions)).into_response(), stale)
+            finish_decision((StatusCode::OK, Json(permissions)).into_response(), snapshot)
         }
         Err(err) => {
             tracing::error!("Failed to send request to OPA: {err}");
@@ -53,7 +53,7 @@ pub(crate) async fn user_permissions_handler(
 /// on the resource, keyed by user key.
 pub(crate) async fn authorized_users_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(query): PlainJson<AuthorizedUsersQuery>,
 ) -> Response {
@@ -62,15 +62,15 @@ pub(crate) async fn authorized_users_handler(
     }
 
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the query: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     match run_authorized_users(&state, &query.resource, input).await {
         Ok(result) => {
-            finish_decision((StatusCode::OK, Json(result)).into_response(), stale)
+            finish_decision((StatusCode::OK, Json(result)).into_response(), snapshot)
         }
         Err(err) => {
             tracing::error!("Failed to send request to OPA: {err}");
@@ -85,7 +85,7 @@ pub(crate) async fn authorized_users_handler(
 /// tenants sub-package of the user-permissions policy.
 pub(crate) async fn user_tenants_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(query): PlainJson<UserTenantsQuery>,
 ) -> Response {
@@ -94,15 +94,15 @@ pub(crate) async fn user_tenants_handler(
     }
 
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the query: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     match run_user_tenants(&state, input).await {
         Ok(tenants) => {
-            finish_decision((StatusCode::OK, Json(tenants)).into_response(), stale)
+            finish_decision((StatusCode::OK, Json(tenants)).into_response(), snapshot)
         }
         Err(err) => {
             tracing::error!("Failed to send request to OPA: {err}");
@@ -153,7 +153,7 @@ mod tests {
         opa.reply_with(json!({"result": {"permissions": {
             "__tenant:acme": {"tenant": {"key": "acme"}, "permissions": ["read"], "roles": ["viewer"]},
             "document:123": {"resource": {"key": "123", "type": "document"}, "permissions": ["edit"]}
-        }}})).await;
+        }}}));
 
         let body = r#"{"user":{"key":"u"},"tenants":["acme"],"context":{}}"#;
         let response = post_json(router(state), "/user-permissions", body).await;
@@ -163,7 +163,7 @@ mod tests {
         assert_eq!(answer["__tenant:acme"]["permissions"], json!(["read"]));
         assert_eq!(answer["document:123"]["resource"]["type"], "document");
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/user_permissions");
         assert_eq!(calls[0].1["tenants"], json!(["acme"]));
         // The context passes through verbatim; only an absent one stays
@@ -178,7 +178,7 @@ mod tests {
             "resource": "document:123",
             "tenant": "default",
             "users": {"alice": [{"user": "alice", "tenant": "default", "resource": "document:123", "role": "reader"}]}
-        }}})).await;
+        }}}));
 
         let body = r#"{"action":"read","resource":"document:123"}"#;
         let response = post_json(router(state), "/authorized_users", body).await;
@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(answer["resource"], "document:123");
         assert_eq!(answer["users"]["alice"][0]["role"], "reader");
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(
             calls[0].0,
             "/v1/data/permit/authorized_users/authorized_users"
@@ -200,7 +200,7 @@ mod tests {
     #[tokio::test]
     async fn user_tenants_answers_the_tenant_list() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": {"tenants": [{"key": "acme"}, {"key": "other", "attributes": {"tier": 1}}]}})).await;
+        opa.reply_with(json!({"result": {"tenants": [{"key": "acme"}, {"key": "other", "attributes": {"tier": 1}}]}}));
 
         let body = r#"{"user":{"key":"u"}}"#;
         let response = post_json(router(state), "/user-tenants", body).await;
@@ -212,7 +212,7 @@ mod tests {
             json!([{"key": "acme"}, {"key": "other", "attributes": {"tier": 1}}])
         );
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/user_permissions/tenants");
         assert_eq!(calls[0].1["user"]["key"], "u");
     }
@@ -220,7 +220,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_opa_answer_is_the_empty_listing_not_an_error() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({})).await;
+        opa.reply_with(json!({}));
 
         for path in ["/user-permissions", "/authorized_users", "/user-tenants"] {
             let body = match path {

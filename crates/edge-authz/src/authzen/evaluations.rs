@@ -1,5 +1,5 @@
 //! `POST /access/v1/evaluations` (CONTRACT §3.6): a batch of access
-//! decisions in AuthZen form, answered like `POST /allowed/bulk`. The two
+//! decisions in `AuthZen` form, answered like `POST /allowed/bulk`. The two
 //! Nexus checks ([A9]) run after the token: an item without `subject`,
 //! `action`, or `resource` (and no top-level value) gets 400 plain text,
 //! and an empty `evaluations` array gets 400 with the JSON body
@@ -138,7 +138,7 @@ fn convert_to_allowed_query(
 /// ([A9]); the batch itself is one OPA call.
 pub(crate) async fn handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(request): PlainJson<AccessEvaluationsRequest>,
 ) -> Response {
@@ -196,11 +196,11 @@ pub(crate) async fn handler(
     }
     if let Some(err) = failed {
         tracing::error!("Failed to serialize an evaluation: {err}");
-        return ApiError::serialization(err).into_response();
+        return ApiError::serialization(&err).into_response();
     }
     let mut input = serde_json::Map::new();
     input.insert("checks".to_string(), Value::Array(checks.clone()));
-    let input = build_opa_input(Value::Object(input), stale, state.debug);
+    let input = build_opa_input(Value::Object(input), snapshot, state.debug);
 
     match run_bulk(&state, checks, input).await {
         Ok(decisions) => {
@@ -208,7 +208,7 @@ pub(crate) async fn handler(
             finish_decision(
                 (StatusCode::OK, Json(AccessEvaluationsResponse { evaluations: results }))
                     .into_response(),
-                stale,
+                snapshot,
             )
         }
         Err(err) => AuthZenError::from(err).into_response(),
@@ -255,7 +255,7 @@ mod tests {
         let (state, opa) = fixture(Some("right")).await;
         opa.reply_with(json!({"result": {"allow": [
             {"allow": true, "result": true}, {"allow": false, "result": false}
-        ]}})).await;
+        ]}}));
 
         let body = r#"{
             "subject": {"type": "user", "id": "alice"},
@@ -273,7 +273,7 @@ mod tests {
             json!({"evaluations": [{"decision": true}, {"decision": false}]})
         );
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/bulk");
         assert_eq!(calls[0].1["checks"][0]["resource"]["key"], "1");
         assert_eq!(calls[0].1["checks"][1]["resource"]["key"], "2");
@@ -294,7 +294,7 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({"evaluations": []})
         );
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 
     #[tokio::test]
@@ -314,7 +314,7 @@ mod tests {
         assert!(text.contains("subject, resource, action"));
         assert!(text.contains("Evaluation at position 1"));
         assert!(text.contains("resource, action"));
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 
     #[tokio::test]
@@ -327,6 +327,6 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({"message": "Unauthorized"})
         );
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 }

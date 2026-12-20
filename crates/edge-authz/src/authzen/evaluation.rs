@@ -1,5 +1,5 @@
 //! `POST /access/v1/evaluation` (CONTRACT §3.6): one access decision in
-//! AuthZen form, answered like `POST /allowed`.
+//! `AuthZen` form, answered like `POST /allowed`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -70,7 +70,7 @@ impl From<crate::queries::AllowedResult> for AccessEvaluationResponse {
 /// answered like `POST /allowed`).
 pub(crate) async fn handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(request): PlainJson<AccessEvaluationRequest>,
 ) -> Response {
@@ -80,10 +80,10 @@ pub(crate) async fn handler(
 
     let query = AllowedQuery::from(request);
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the evaluation: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     match run_allowed(&state, input).await {
@@ -93,7 +93,7 @@ pub(crate) async fn handler(
                 Json(AccessEvaluationResponse::from(decision)),
             )
                 .into_response(),
-            stale,
+            snapshot,
         ),
         Err(err) => AuthZenError::from(err).into_response(),
     }
@@ -143,7 +143,7 @@ mod tests {
         let answer: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(answer, json!({"decision": true}));
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/root");
         assert_eq!(calls[0].1["user"]["key"], "alice");
         assert_eq!(calls[0].1["action"], "read");
@@ -172,6 +172,6 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({"message": "Unauthorized"})
         );
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 }

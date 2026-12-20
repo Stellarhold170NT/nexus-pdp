@@ -45,7 +45,7 @@ impl ApiError {
     }
 
     /// A decision query that could not be serialized for OPA.
-    pub(crate) fn serialization(err: serde_json::Error) -> Self {
+    pub(crate) fn serialization(err: &serde_json::Error) -> Self {
         ApiError::internal(format!("Failed to serialize the decision query: {err}"))
     }
 }

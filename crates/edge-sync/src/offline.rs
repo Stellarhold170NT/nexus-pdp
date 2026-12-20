@@ -62,6 +62,7 @@ pub struct FreshMarker {
 }
 
 impl SignupRecord {
+    #[must_use]
     pub fn path(data_dir: &Path) -> std::path::PathBuf {
         data_dir.join("identity").join("last_signup.json")
     }
@@ -69,6 +70,10 @@ impl SignupRecord {
     /// Reads the signup record; `None` when absent, an error when
     /// malformed (a malformed record must not silently authorize offline
     /// serving).
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Io`] when the record exists but cannot be
+    /// read, or when it is not a valid signup record.
     pub fn read(data_dir: &Path) -> Result<Option<SignupRecord>, SyncError> {
         let path = Self::path(data_dir);
         match std::fs::read_to_string(&path) {
@@ -85,6 +90,10 @@ impl SignupRecord {
 
     /// Writes the signup record, creating the identity directory. Used at
     /// signup and by the hourly refresh (CONTRACT §7.3).
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Io`] when the identity directory cannot be
+    /// created or the record cannot be serialized or written.
     pub fn write(&self, data_dir: &Path) -> Result<(), SyncError> {
         let path = Self::path(data_dir);
         if let Some(parent) = path.parent() {
@@ -100,6 +109,10 @@ impl SignupRecord {
 
     /// Removes the signup record after a start that reached the control
     /// plane and then failed (CONTRACT §7.3: any answer means reachable).
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Io`] when the record exists but cannot be
+    /// removed.
     pub fn remove(data_dir: &Path) -> Result<(), SyncError> {
         let path = Self::path(data_dir);
         match std::fs::remove_file(&path) {
@@ -114,13 +127,16 @@ impl SignupRecord {
 
     /// The age of the record against the container clock, or `None` when
     /// it sits too far ahead of the clock to trust (CONTRACT §7.3).
+    #[must_use]
     pub fn age(&self, now_millis: i64) -> Option<Duration> {
-        let ahead = (self.at_millis - now_millis).max(0) as u64;
-        if ahead > CLOCK_SKEW_TOLERANCE.as_millis() as u64 {
+        // Both differences are pinned at zero by `.max(0)`, so neither
+        // cast can lose the sign.
+        let ahead = (self.at_millis - now_millis).max(0).cast_unsigned();
+        if Duration::from_millis(ahead) > CLOCK_SKEW_TOLERANCE {
             None
         } else {
             Some(Duration::from_millis(
-                (now_millis - self.at_millis).max(0) as u64
+                (now_millis - self.at_millis).max(0).cast_unsigned()
             ))
         }
     }
@@ -174,6 +190,7 @@ pub struct OfflineInput<'a> {
 
 /// Evaluates the five volume conditions in order and reports the first
 /// failure as the refusal reason (CONTRACT §7.3).
+#[must_use]
 pub fn evaluate_offline_start(input: &OfflineInput<'_>) -> OfflineVerdict {
     let Some(signup) = input.signup else {
         return OfflineVerdict::Refuse {
@@ -220,7 +237,10 @@ pub fn evaluate_offline_start(input: &OfflineInput<'_>) -> OfflineVerdict {
             reason: "the FRESH marker belongs to another environment or account",
         };
     }
-    if (fresh.at_millis - input.now_millis).max(0) as u64 > CLOCK_SKEW_TOLERANCE.as_millis() as u64
+    // The difference is pinned at zero by `.max(0)`, so the cast cannot
+    // lose the sign; the comparison runs in `Duration` space.
+    if Duration::from_millis((fresh.at_millis - input.now_millis).max(0).cast_unsigned())
+        > CLOCK_SKEW_TOLERANCE
     {
         return OfflineVerdict::Refuse {
             reason: "the FRESH marker sits ahead of the container clock",
@@ -266,11 +286,18 @@ pub struct ServeCap {
 impl ServeCap {
     /// Arms the cap from the signup record's timestamp and the container
     /// clock at arming.
+    #[must_use]
     pub fn arm(at_millis: i64, now_millis: i64, max_age: Duration) -> Self {
-        let age = (now_millis - at_millis).max(0) as u64;
+        // The difference is pinned at zero by `.max(0)`, so the cast
+        // cannot lose the sign.
+        let age = (now_millis - at_millis).max(0).cast_unsigned();
         let budget = max_age.saturating_sub(Duration::from_millis(age));
+        // The cap comes from `PDP_SIGNUP_RECORD_MAX_AGE_SECS` (days), far
+        // below `i64::MAX` milliseconds; saturate on the pathological
+        // overflow instead of truncating.
+        let max_age_millis = i64::try_from(max_age.as_millis()).unwrap_or(i64::MAX);
         ServeCap {
-            wall_deadline_millis: at_millis.saturating_add(max_age.as_millis() as i64),
+            wall_deadline_millis: at_millis.saturating_add(max_age_millis),
             monotonic_deadline: std::time::Instant::now() + budget,
             max_age,
         }
@@ -279,6 +306,7 @@ impl ServeCap {
     /// `Some(StopReason::ServeCap)` when either clock passed the cap.
     /// `catching_up` lifts the cap (CONTRACT §7.4: only catching up lifts
     /// it).
+    #[must_use]
     pub fn check(&self, now_millis: i64, catching_up: bool) -> Option<StopReason> {
         if catching_up {
             return None;
@@ -290,8 +318,11 @@ impl ServeCap {
 
     /// The remaining budget before the cap, for the
     /// `serves_offline_for_secs` log field (CONTRACT §7.3).
+    #[must_use]
     pub fn remaining(&self, now_millis: i64) -> Duration {
-        let left = (self.wall_deadline_millis - now_millis).max(0) as u64;
+        // The difference is pinned at zero by `.max(0)`, so the cast
+        // cannot lose the sign.
+        let left = (self.wall_deadline_millis - now_millis).max(0).cast_unsigned();
         Duration::from_millis(left).min(self.max_age)
     }
 }
@@ -357,6 +388,10 @@ mod tests {
         }
     }
 
+    // `PDP_SIGNUP_RECORD_MAX_AGE_SECS` names the cap in seconds (7 days
+    // here); the stable `Duration` API has no larger-unit constructor to
+    // express it.
+    #[allow(clippy::duration_suboptimal_units)]
     fn input<'a>(
         signup: Option<&'a SignupRecord>,
         active: Option<&'a ActiveMarker>,
@@ -391,7 +426,7 @@ mod tests {
             } => {
                 assert_eq!(serves_offline_for_secs, 604_800 - 3_600);
             }
-            other => panic!("expected serve, got {other:?}"),
+            other @ OfflineVerdict::Refuse { .. } => panic!("expected serve, got {other:?}"),
         }
     }
 

@@ -1,4 +1,4 @@
-//! The shared AuthZen shapes: pagination (accepted, never used — a search
+//! The shared `AuthZen` shapes: pagination (accepted, never used — a search
 //! returns all results in one response and `next_token` is always empty,
 //! CONTRACT §3.6) and the error answers.
 
@@ -26,8 +26,8 @@ pub struct PageResponse {
     pub next_token: Option<String>,
 }
 
-/// An AuthZen error answer: an HTTP status and a plain-text description,
-/// not a structured AuthZen error code (CONTRACT §3.6, [A9]).
+/// An `AuthZen` error answer: an HTTP status and a plain-text description,
+/// not a structured `AuthZen` error code (CONTRACT §3.6, [A9]).
 #[derive(Debug, Clone)]
 pub(crate) struct AuthZenError {
     status: StatusCode,

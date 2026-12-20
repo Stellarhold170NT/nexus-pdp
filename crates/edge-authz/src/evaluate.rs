@@ -76,21 +76,18 @@ pub(crate) async fn run_allowed(
         .send("v1/data/permit/root", input.clone(), state.decision_timeout)
         .await;
     match body {
-        Ok(body) => match body.get("result") {
+        Ok(body) => if let Some(result) = body.get("result") {
             // The policy answered; the replaced code base deserialized the
             // result into the decision shape.
-            Some(result) => {
-                let decision: AllowedResult = serde_json::from_value(result.clone())
-                    .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-                cache_store(state, &key, &decision);
-                Ok(decision)
-            }
+            let decision: AllowedResult = serde_json::from_value(result.clone())
+                .map_err(|err| ApiError::parse_opa(err.to_string()))?;
+            cache_store(state, &key, &decision);
+            Ok(decision)
+        } else {
             // No `result`: the ABAC shape (R10) or a data query that failed
             // its deadline (R15) — the normal deny, distinguished in logs.
-            None => {
-                tracing::warn!("Failed to query OPA: no result in the answer; returning the normal deny");
-                Ok(AllowedResult::deny())
-            }
+            tracing::warn!("Failed to query OPA: no result in the answer; returning the normal deny");
+            Ok(AllowedResult::deny())
         },
         Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
         Err(err) => Err(ApiError::from(err)),
@@ -116,20 +113,17 @@ pub(crate) async fn run_bulk(
         .send("v1/data/permit/bulk", input.clone(), state.decision_timeout)
         .await;
     match body {
-        Ok(body) => match body.get("result").and_then(|result| result.get("allow")) {
-            Some(allow) => {
-                let decisions: Vec<AllowedResult> = serde_json::from_value(allow.clone())
-                    .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-                cache_store(state, &key, &decisions);
-                Ok(decisions)
-            }
-            None => {
-                tracing::warn!(
-                    "Failed to query OPA: no bulk result in the answer; denying {} checks",
-                    checks.len()
-                );
-                Ok(vec![AllowedResult::deny(); checks.len()])
-            }
+        Ok(body) => if let Some(allow) = body.get("result").and_then(|result| result.get("allow")) {
+            let decisions: Vec<AllowedResult> = serde_json::from_value(allow.clone())
+                .map_err(|err| ApiError::parse_opa(err.to_string()))?;
+            cache_store(state, &key, &decisions);
+            Ok(decisions)
+        } else {
+            tracing::warn!(
+                "Failed to query OPA: no bulk result in the answer; denying {} checks",
+                checks.len()
+            );
+            Ok(vec![AllowedResult::deny(); checks.len()])
         },
         Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
         Err(err) => Err(ApiError::from(err)),
@@ -157,18 +151,15 @@ pub(crate) async fn run_user_permissions(
     match body {
         Ok(body) => {
             let empty = HashMap::new();
-            match body.get("result").and_then(|result| result.get("permissions")) {
-                Some(permissions) => {
-                    let map: HashMap<String, UserPermissionsResult> =
-                        serde_json::from_value(permissions.clone())
-                            .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-                    cache_store(state, &key, &map);
-                    Ok(map)
-                }
-                None => {
-                    tracing::debug!("No 'permissions' field found in the OPA result");
-                    Ok(empty)
-                }
+            if let Some(permissions) = body.get("result").and_then(|result| result.get("permissions")) {
+                let map: HashMap<String, UserPermissionsResult> =
+                    serde_json::from_value(permissions.clone())
+                        .map_err(|err| ApiError::parse_opa(err.to_string()))?;
+                cache_store(state, &key, &map);
+                Ok(map)
+            } else {
+                tracing::debug!("No 'permissions' field found in the OPA result");
+                Ok(empty)
             }
         }
         Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
@@ -204,27 +195,24 @@ pub(crate) async fn run_authorized_users(
                 .get("result")
                 .and_then(|result| result.get("result"))
                 .cloned();
-            match nested {
-                Some(nested) => {
-                    let result: AuthorizedUsersResult = serde_json::from_value(nested)
-                        .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-                    cache_store(state, &key, &result);
-                    Ok(result)
-                }
-                None => {
-                    // The replaced code base's empty-result fallback names
-                    // the queried resource and tenant.
-                    tracing::debug!("No 'result' field found in the OPA result");
-                    Ok(AuthorizedUsersResult {
-                        resource: format!(
-                            "{}:{}",
-                            query_resource.r#type,
-                            query_resource.instance_key()
-                        ),
-                        tenant: query_resource.tenant_or_default().to_string(),
-                        users: HashMap::new(),
-                    })
-                }
+            if let Some(nested) = nested {
+                let result: AuthorizedUsersResult = serde_json::from_value(nested)
+                    .map_err(|err| ApiError::parse_opa(err.to_string()))?;
+                cache_store(state, &key, &result);
+                Ok(result)
+            } else {
+                // The replaced code base's empty-result fallback names
+                // the queried resource and tenant.
+                tracing::debug!("No 'result' field found in the OPA result");
+                Ok(AuthorizedUsersResult {
+                    resource: format!(
+                        "{}:{}",
+                        query_resource.r#type,
+                        query_resource.instance_key()
+                    ),
+                    tenant: query_resource.tenant_or_default().to_string(),
+                    users: HashMap::new(),
+                })
             }
         }
         Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
@@ -336,7 +324,7 @@ mod tests {
     #[tokio::test]
     async fn a_resultless_opa_answer_is_the_normal_deny() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({})).await; // the ABAC / failed-query shape
+        opa.reply_with(json!({})); // the ABAC / failed-query shape
         let decision = run_allowed(
             &state,
             json!({"user": {"key": "u"}, "action": "read", "resource": {"type": "d"}}),
@@ -344,7 +332,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(decision, AllowedResult::deny());
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "/v1/data/permit/root");
     }
@@ -352,7 +340,7 @@ mod tests {
     #[tokio::test]
     async fn a_resultless_bulk_answer_denies_every_check() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({})).await;
+        opa.reply_with(json!({}));
         let checks = vec![json!({"user": {"key": "u"}}), json!({"user": {"key": "v"}})];
         let decisions = run_bulk(
             &state,
@@ -362,7 +350,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(decisions, vec![AllowedResult::deny(), AllowedResult::deny()]);
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "/v1/data/permit/bulk");
     }
@@ -370,19 +358,19 @@ mod tests {
     #[tokio::test]
     async fn a_permissionsless_answer_is_the_empty_listing() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": {}})).await;
+        opa.reply_with(json!({"result": {}}));
         let map = run_user_permissions(&state, json!({"user": {"key": "u"}}))
             .await
             .unwrap();
         assert!(map.is_empty());
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/user_permissions");
     }
 
     #[tokio::test]
     async fn the_authorized_users_fallback_names_the_queried_resource() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": {}})).await;
+        opa.reply_with(json!({"result": {}}));
         let resource = serde_json::from_value(json!({"type": "document", "tenant": "acme"})).unwrap();
         let result = run_authorized_users(
             &state,
@@ -394,7 +382,7 @@ mod tests {
         assert_eq!(result.resource, "document:*");
         assert_eq!(result.tenant, "acme");
         assert!(result.users.is_empty());
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(
             calls[0].0,
             "/v1/data/permit/authorized_users/authorized_users"
@@ -404,21 +392,21 @@ mod tests {
     #[tokio::test]
     async fn the_user_tenants_result_accepts_a_wrapped_or_bare_list() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": {"tenants": [{"key": "acme", "attributes": {}}]}})).await;
+        opa.reply_with(json!({"result": {"tenants": [{"key": "acme", "attributes": {}}]}}));
         let tenants = run_user_tenants(&state, json!({"user": {"key": "u"}}))
             .await
             .unwrap();
         assert_eq!(tenants.len(), 1);
         assert_eq!(tenants[0].key, "acme");
-        assert_eq!(opa.calls().await[0].0, "/v1/data/permit/user_permissions/tenants");
+        assert_eq!(opa.calls()[0].0, "/v1/data/permit/user_permissions/tenants");
 
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": [{"key": "other"}]})).await;
+        opa.reply_with(json!({"result": [{"key": "other"}]}));
         let tenants = run_user_tenants(&state, json!({"user": {"key": "u"}}))
             .await
             .unwrap();
         assert_eq!(tenants.len(), 1);
         assert_eq!(tenants[0].key, "other");
-        assert_eq!(opa.calls().await[0].0, "/v1/data/permit/user_permissions/tenants");
+        assert_eq!(opa.calls()[0].0, "/v1/data/permit/user_permissions/tenants");
     }
 }

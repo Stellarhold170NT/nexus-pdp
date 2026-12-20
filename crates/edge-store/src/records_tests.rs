@@ -18,7 +18,7 @@ fn tx(position: u64, id: &str, ops: Vec<ChangeOperation>) -> ChangeTransaction {
     ChangeTransaction {
         transaction_id: TransactionId(id.to_string()),
         position,
-        timestamp_millis: 1_700_000_000_000 + position as i64,
+        timestamp_millis: 1_700_000_000_000 + position.cast_signed(),
         operations: ops,
     }
 }

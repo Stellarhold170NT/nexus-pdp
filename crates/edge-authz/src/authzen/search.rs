@@ -1,4 +1,4 @@
-//! The three AuthZen searches (CONTRACT §3.6): subject search answered
+//! The three `AuthZen` searches (CONTRACT §3.6): subject search answered
 //! like `POST /authorized_users`, resource and action search answered like
 //! `POST /user-permissions`. No pagination: every result comes back in one
 //! response and `page.next_token` is always empty.
@@ -24,8 +24,8 @@ use crate::extract::PlainJson;
 use crate::queries::{AuthorizedUsersQuery, UserPermissionsQuery};
 use crate::{finish_decision, AuthzState, StaleSnapshot};
 
-fn empty_page() -> Option<PageResponse> {
-    Some(PageResponse { next_token: None })
+fn empty_page() -> PageResponse {
+    PageResponse { next_token: None }
 }
 
 // ---------------------------------------------------------------- subject
@@ -74,7 +74,7 @@ impl From<SubjectSearchRequest> for AuthorizedUsersQuery {
 
 pub(crate) async fn subject_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(request): PlainJson<SubjectSearchRequest>,
 ) -> Response {
@@ -83,10 +83,10 @@ pub(crate) async fn subject_handler(
     }
     let query = AuthorizedUsersQuery::from(request);
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the search: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     let result = match run_authorized_users(&state, &query.resource, input).await {
@@ -109,12 +109,12 @@ pub(crate) async fn subject_handler(
             StatusCode::OK,
             Json(SubjectSearchResponse {
                 results: subjects,
-                page: empty_page(),
+                page: Some(empty_page()),
                 context: None,
             }),
         )
             .into_response(),
-        stale,
+        snapshot,
     )
 }
 
@@ -171,7 +171,7 @@ impl From<ResourceSearchRequest> for UserPermissionsQuery {
 
 pub(crate) async fn resource_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(request): PlainJson<ResourceSearchRequest>,
 ) -> Response {
@@ -180,10 +180,10 @@ pub(crate) async fn resource_handler(
     }
     let query = UserPermissionsQuery::from(request);
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the search: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     let permissions = match run_user_permissions(&state, input).await {
@@ -214,12 +214,12 @@ pub(crate) async fn resource_handler(
             StatusCode::OK,
             Json(ResourceSearchResponse {
                 results: unique_resources.into_values().collect(),
-                page: empty_page(),
+                page: Some(empty_page()),
                 context: None,
             }),
         )
             .into_response(),
-        stale,
+        snapshot,
     )
 }
 
@@ -277,7 +277,7 @@ impl From<ActionSearchRequest> for UserPermissionsQuery {
 
 pub(crate) async fn action_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(request): PlainJson<ActionSearchRequest>,
 ) -> Response {
@@ -286,10 +286,10 @@ pub(crate) async fn action_handler(
     }
     let query = UserPermissionsQuery::from(request);
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the search: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     let permissions = match run_user_permissions(&state, input).await {
@@ -312,12 +312,12 @@ pub(crate) async fn action_handler(
             StatusCode::OK,
             Json(ActionSearchResponse {
                 results,
-                page: empty_page(),
+                page: Some(empty_page()),
                 context: None,
             }),
         )
             .into_response(),
-        stale,
+        snapshot,
     )
 }
 
@@ -365,7 +365,7 @@ mod tests {
                 "alice": [{"user": "alice", "tenant": "default", "resource": "document:123", "role": "reader"}],
                 "bob": []
             }
-        }}})).await;
+        }}}));
 
         let body = r#"{
             "subject": {"type": "user"},
@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(answer["results"], json!([{"type": "user", "id": "alice"}]));
         assert_eq!(answer["page"]["next_token"], Value::Null);
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(
             calls[0].0,
             "/v1/data/permit/authorized_users/authorized_users"
@@ -395,7 +395,7 @@ mod tests {
         opa.reply_with(json!({"result": {"permissions": {
             "one": {"resource": {"key": "1", "type": "document", "attributes": {"title": "One"}}, "permissions": ["read"]},
             "two": {"resource": {"key": "2", "type": "document"}, "permissions": ["edit"]}
-        }}})).await;
+        }}}));
 
         let body = r#"{
             "subject": {"type": "user", "id": "alice"},
@@ -411,7 +411,7 @@ mod tests {
         assert!(results.iter().any(|r| r["id"] == "1"));
         assert!(results.iter().any(|r| r["id"] == "2"));
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/user_permissions");
         assert_eq!(calls[0].1["resource_types"], json!(["document"]));
         // The action never reaches the query: resource search does not
@@ -422,7 +422,7 @@ mod tests {
     #[tokio::test]
     async fn the_resource_search_carries_the_quoted_properties_tenant() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": {"permissions": {}}})).await;
+        opa.reply_with(json!({"result": {"permissions": {}}}));
 
         let body = r#"{
             "subject": {"type": "user", "id": "alice"},
@@ -434,7 +434,7 @@ mod tests {
 
         // The replaced code base stringifies the tenant value with
         // `Value::to_string()`, so the JSON string stays quoted on the wire.
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].1["tenants"], json!(["\"acme\""]));
     }
 
@@ -443,7 +443,7 @@ mod tests {
         let (state, opa) = fixture(Some("right")).await;
         opa.reply_with(json!({"result": {"permissions": {
             "document:1": {"permissions": ["read", "edit", "read"]}
-        }}})).await;
+        }}}));
 
         let body = r#"{
             "subject": {"type": "user", "id": "alice"},
@@ -458,7 +458,7 @@ mod tests {
             json!([{"name": "edit"}, {"name": "read"}])
         );
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/user_permissions");
         // The properties tenant is stringified with `Value::to_string()`,
         // so the JSON string stays quoted (old-code quirk, wire parity).
@@ -507,6 +507,6 @@ mod tests {
             let answer: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(answer["message"], "Unauthorized", "{path}");
         }
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 }

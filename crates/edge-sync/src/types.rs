@@ -63,6 +63,7 @@ pub enum ApplyOutcome {
 }
 
 impl ApplyOutcome {
+    #[must_use]
     pub fn settled(self) -> bool {
         true
     }
@@ -142,7 +143,7 @@ mod tests {
             applied: Some(9),
             oldest_retained: 20,
         };
-        assert!(e.to_string().contains("9"));
+        assert!(e.to_string().contains('9'));
         assert!(e.to_string().contains("20"));
     }
 }

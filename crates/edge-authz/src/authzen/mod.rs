@@ -1,4 +1,4 @@
-//! The AuthZen endpoints of CONTRACT §3.6: the two access-evaluation
+//! The `AuthZen` endpoints of CONTRACT §3.6: the two access-evaluation
 //! endpoints, the three searches, and the discovery document. The request
 //! and response shapes follow the replaced code base
 //! (`pdp-server/src/api/authzen`); the Nexus divergences CONTRACT pins are

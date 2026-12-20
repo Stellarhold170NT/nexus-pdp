@@ -48,6 +48,7 @@ pub struct MemorySource {
 }
 
 impl MemorySource {
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -141,7 +142,8 @@ mod tests {
     async fn fetch_past_the_end_is_empty() {
         let source = MemorySource::new();
         source.publish(tx(1));
-        assert!(source.fetch(2, 10).await.unwrap().is_empty());
+        let window = source.fetch(2, 10).await.unwrap();
+        assert!(window.is_empty(), "unexpected window: {window:?}");
         assert_eq!(source.newest().await.unwrap(), Some(1));
     }
 

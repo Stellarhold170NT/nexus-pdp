@@ -1,4 +1,4 @@
-//! The decision and AuthZen endpoints of port 7000 (CONTRACT §3, §9;
+//! The decision and `AuthZen` endpoints of port 7000 (CONTRACT §3, §9;
 //! ARCH-BLUEPRINT §3): the request path client → :7000 → OPA (loopback 8181)
 //! → query loopback :7002 → embedded database.
 //!
@@ -34,6 +34,7 @@
 // unwraps), not test assertions.
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+use std::future::Future;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -72,7 +73,7 @@ pub use crate::queries::{
 /// The request-body limit of CONTRACT §2: a body over 2 MB answers 413.
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
-/// The deadline for the list endpoints and the AuthZen searches
+/// The deadline for the list endpoints and the `AuthZen` searches
 /// (`PDP_ABAC_LIST_TIMEOUT_MS`). CONTRACT §5.3 leaves the value unpublished;
 /// the default here is a rebuild decision that the differential run against
 /// the reference settles (CONTRACT preamble); the constructor overrides it
@@ -177,16 +178,16 @@ pub struct AuthzConfig {
     /// `PDP_DEBUG`; adds `use_debugger` to OPA inputs when set.
     pub debug: bool,
     /// `OPA_TIMEOUT_MS` (CONTRACT §5.3): bounds `/allowed`, `/allowed/bulk`,
-    /// and the two AuthZen evaluation endpoints.
+    /// and the two `AuthZen` evaluation endpoints.
     pub decision_timeout: Duration,
     /// `PDP_ABAC_LIST_TIMEOUT_MS` (CONTRACT §5.3): bounds the list endpoints
-    /// and the AuthZen searches.
+    /// and the `AuthZen` searches.
     pub list_timeout: Duration,
     /// The decision cache settings; `None` disables caching.
     pub cache: Option<CacheSettings>,
 }
 
-/// The decision and AuthZen endpoints of port 7000. The health routes of
+/// The decision and `AuthZen` endpoints of port 7000. The health routes of
 /// port 7000 live in `edge-health` and are mounted alongside this router by
 /// the binary (ARCH-BLUEPRINT §5).
 pub fn public_router(state: Arc<AuthzState>) -> Router {
@@ -231,15 +232,16 @@ pub(crate) struct StaleSnapshot(pub Option<u64>);
 impl<S: Send + Sync> FromRequestParts<S> for StaleSnapshot {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(
+    fn from_request_parts(
         parts: &mut axum::http::request::Parts,
         _state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        Ok(parts
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        let snapshot = parts
             .extensions
             .get::<StaleSnapshot>()
             .copied()
-            .unwrap_or(StaleSnapshot(None)))
+            .unwrap_or(StaleSnapshot(None));
+        std::future::ready(Ok(snapshot))
     }
 }
 
@@ -319,7 +321,7 @@ mod tests {
                 serde_json::json!({"message": "Unauthorized"})
             );
         }
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 
     #[tokio::test]
@@ -340,7 +342,7 @@ mod tests {
 
         let response = call(router.clone(), "/allowed", Some("Bearer wrong"), None, "{}").await;
         assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 
     #[tokio::test]
@@ -352,13 +354,13 @@ mod tests {
         let body = format!(r#"{{"user":{{"key":"{big}"}},"action":"read","resource":{{"type":"d"}}}}"#);
         let response = call(router, "/allowed", Some(auth_header("right").as_str()), Some("application/json"), &body).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 
     #[tokio::test]
     async fn the_stale_header_rides_2xx_answers_of_authenticated_requests_only() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(serde_json::json!({"result": {"allow": true}})).await;
+        opa.reply_with(serde_json::json!({"result": {"allow": true}}));
         let router = public_router(Arc::clone(&state));
 
         let response = call(router.clone(), "/allowed", Some(auth_header("right").as_str()), Some("application/json"), CHECK).await;

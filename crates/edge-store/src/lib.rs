@@ -1,5 +1,5 @@
 //! The embedded database behind the sync path (ADR-006, CONTRACT §5.2,
-//! §8): a SurrealDB record cache with the convergent merge of the change
+//! §8): a `SurrealDB` record cache with the convergent merge of the change
 //! stream, the `ACTIVE`/`FRESH` markers of `EDGE_DB_PATH`, the generation
 //! layout a rebuild swaps in atomically, and the write-stall heartbeat of
 //! CONTRACT §6.
@@ -64,6 +64,10 @@ struct Active {
 impl EdgeStore {
     /// Opens an in-memory store: the unit-test and development shape. No
     /// markers, no generations.
+    ///
+    /// # Errors
+    /// Returns the error of the in-memory engine open or the namespace
+    /// configuration.
     pub async fn open_in_memory() -> Result<Self, SyncError> {
         let cache = RecordCache::open_in_memory().await?;
         Ok(EdgeStore {
@@ -81,36 +85,37 @@ impl EdgeStore {
     /// Opens the persistent store at `db_path` (`EDGE_DB_PATH`). The
     /// `ACTIVE` marker names the generation that serves; without one, the
     /// first generation is created empty and becomes active.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Io`] when the database root or the first
+    /// generation directory does not prepare, and the error of the engine
+    /// open or the namespace configuration.
     pub async fn open(db_path: PathBuf, identity: Identity) -> Result<Self, SyncError> {
         std::fs::create_dir_all(&db_path)
             .map_err(|e| SyncError::Io(format!("database root {}: {e}", db_path.display())))?;
         let marker = read_active(&db_path)?;
-        let (generation, covered_through) = match marker {
-            Some(marker) => {
-                let dir = generation_path(&db_path, &marker.generation);
-                let covered = generations::read_position(&dir)
-                    .map(Some)
-                    .unwrap_or_else(|_| Some(marker.position));
-                (Some(marker.generation), covered)
-            }
-            None => {
-                let generation = "gen-boot";
-                let dir = generation_path(&db_path, generation);
-                std::fs::create_dir_all(&dir).map_err(|e| {
-                    SyncError::Io(format!("generation directory {}: {e}", dir.display()))
-                })?;
-                std::fs::write(dir.join(generations::POSITION_FILE), "0").map_err(|e| {
-                    SyncError::Io(format!(
-                        "the position file in {}: {e}",
-                        dir.display()
-                    ))
-                })?;
-                write_active(
-                    &db_path,
-                    &generations::marker_of(&identity, generation, 0),
-                )?;
-                (Some(generation.to_string()), Some(0))
-            }
+        let (generation, covered_through) = if let Some(marker) = marker {
+            let dir = generation_path(&db_path, &marker.generation);
+            let covered = generations::read_position(&dir)
+                .map_or_else(|_| Some(marker.position), Some);
+            (Some(marker.generation), covered)
+        } else {
+            let generation = "gen-boot";
+            let dir = generation_path(&db_path, generation);
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                SyncError::Io(format!("generation directory {}: {e}", dir.display()))
+            })?;
+            std::fs::write(dir.join(generations::POSITION_FILE), "0").map_err(|e| {
+                SyncError::Io(format!(
+                    "the position file in {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            write_active(
+                &db_path,
+                &generations::marker_of(&identity, generation, 0),
+            )?;
+            (Some(generation.to_string()), Some(0))
         };
         let cache = RecordCache::open_at(&generation_path(
             &db_path,
@@ -130,11 +135,17 @@ impl EdgeStore {
     }
 
     /// The value of one record, or `None` when absent or tombstoned.
+    ///
+    /// # Errors
+    /// Returns the error of the record read.
     pub async fn get(&self, record: &str) -> Result<Option<serde_json::Value>, SyncError> {
         self.active.lock().await.cache.get(record).await
     }
 
     /// The records the store serves, tombstones skipped.
+    ///
+    /// # Errors
+    /// Returns the error of the record listing.
     pub async fn list(
         &self,
     ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, SyncError> {
@@ -153,6 +164,9 @@ impl EdgeStore {
 
     /// A heartbeat writer bound to the served engine (CONTRACT §6). The
     /// heartbeat lives in its own namespace beside the record data.
+    ///
+    /// # Errors
+    /// Returns the error of the heartbeat namespace activation.
     pub async fn heartbeat_writer(
         &self,
     ) -> Result<impl HeartbeatWrite + use<>, SyncError> {
@@ -162,6 +176,10 @@ impl EdgeStore {
 
     /// Removes every generation directory except the active one; a
     /// leftover directory from a crashed swap only wastes volume.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Io`] when no active generation names the
+    /// directory to keep or the cleanup walk fails.
     pub async fn cleanup(&self) -> Result<u64, SyncError> {
         let active = self.active.lock().await;
         let Some(db_path) = &self.db_path else {
@@ -191,8 +209,7 @@ impl HeartbeatWrite for EngineHeartbeat {
                 "key",
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis().to_string())
-                    .unwrap_or_default(),
+                    .map_or_else(|_| String::new(), |d| d.as_millis().to_string()),
             ))
             .await;
         if let Err(e) = wrote {
@@ -324,8 +341,7 @@ pub async fn run_fresh_ticker(
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
         match markers::tick_fresh(&db_path, &identity, is_current(), now) {
             Ok(wrote) if wrote => {
                 tracing::trace!("the FRESH marker advanced");

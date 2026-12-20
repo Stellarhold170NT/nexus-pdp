@@ -62,6 +62,10 @@ impl<V: RetentionView + ?Sized, P: WalPurge + ?Sized> Retention<V, P> {
     /// applied position and the position the served database covers; the
     /// age check walks back from it so the newest change survives even
     /// when everything else qualifies (CONTRACT §8).
+    ///
+    /// # Errors
+    /// Returns the error of the applied-position view, of the change
+    /// source, or of the purge that failed.
     pub async fn run_once(&self, now_millis: i64) -> Result<u64, SyncError> {
         let applied = self.view.applied_position().await?;
         let covered = self.view.covered_through().await?;
@@ -102,7 +106,7 @@ impl<V: RetentionView + ?Sized, P: WalPurge + ?Sized> Retention<V, P> {
     async fn age_of(&self, position: u64, now_millis: i64) -> Result<Option<Duration>, SyncError> {
         let window = self.source.fetch(position, 1).await?;
         Ok(window.first().map(|tx| {
-            let age_millis = (now_millis - tx.timestamp_millis).max(0) as u64;
+            let age_millis = (now_millis - tx.timestamp_millis).max(0).cast_unsigned();
             Duration::from_millis(age_millis)
         }))
     }
@@ -116,8 +120,7 @@ impl<V: RetentionView + ?Sized, P: WalPurge + ?Sized> Retention<V, P> {
             }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
             match self.run_once(now).await {
                 Ok(removed) if removed > 0 => {
                     tracing::debug!(removed, "retention reclaimed applied changes");
@@ -178,7 +181,7 @@ mod tests {
                 record: "actor:1".into(),
                 action: OperationAction::Set,
                 value: None,
-                version: (now - age_millis) as u64,
+                version: (now - age_millis).cast_unsigned(),
             }],
         }
     }
@@ -197,7 +200,7 @@ mod tests {
         )
     }
 
-    fn purge_for(source: Arc<MemorySource>) -> Arc<RecordingPurge> {
+    fn purge_for(source: &Arc<MemorySource>) -> Arc<RecordingPurge> {
         Arc::new(RecordingPurge {
             source: source.clone(),
             through: Mutex::new(None),
@@ -207,7 +210,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_to_reclaim_before_anything_is_applied() {
         let source = Arc::new(MemorySource::new());
-        let purge = purge_for(source.clone());
+        let purge = purge_for(&source);
         let r = retention(
             FixedView {
                 applied: None,
@@ -227,7 +230,7 @@ mod tests {
         for p in 1..=5u64 {
             source.publish(tx(p, 4 * 3600 * 1000, now));
         }
-        let purge = purge_for(source.clone());
+        let purge = purge_for(&source);
         let r = retention(
             FixedView {
                 applied: Some(4),
@@ -250,7 +253,7 @@ mod tests {
         for p in 1..=5u64 {
             source.publish(tx(p, if p <= 2 { 4 * 3600 * 1000 } else { 60 * 1000 }, now));
         }
-        let purge = purge_for(source.clone());
+        let purge = purge_for(&source);
         let r = retention(
             FixedView {
                 applied: Some(4),
@@ -271,7 +274,7 @@ mod tests {
         for p in 1..=5u64 {
             source.publish(tx(p, 4 * 3600 * 1000, now));
         }
-        let purge = purge_for(source.clone());
+        let purge = purge_for(&source);
         let r = retention(
             FixedView {
                 applied: Some(2),

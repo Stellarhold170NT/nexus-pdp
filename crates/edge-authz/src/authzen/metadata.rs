@@ -49,7 +49,7 @@ pub(crate) async fn handler(
     let (parts, _) = request.into_parts();
     let scheme = forwarded_proto(&parts.headers)
         .map(str::to_string)
-        .or_else(|| parts.uri.scheme().map(|scheme| scheme.to_string()))
+        .or_else(|| parts.uri.scheme().map(std::string::ToString::to_string))
         .unwrap_or_else(|| "http".to_string());
 
     // The authority comes from the Host header, then the request URI, then
