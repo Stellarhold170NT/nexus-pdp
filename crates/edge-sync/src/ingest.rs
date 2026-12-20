@@ -68,6 +68,10 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
     /// One bounded pass: apply as many settled transactions as the batch
     /// window allows. A hard failure stops the pass at the failed batch;
     /// positions never advance past a transaction that did not settle.
+    ///
+    /// # Errors
+    /// Returns the error of the applied-position view, of the change
+    /// source, or of a transaction application that did not settle.
     pub async fn catch_up_once(&self) -> Result<IngestSummary, SyncError> {
         let mut summary = IngestSummary::default();
         let mut from = match self.applier.applied_position().await? {
@@ -219,7 +223,7 @@ mod tests {
         ChangeTransaction {
             transaction_id: TransactionId(format!("t{position}")),
             position,
-            timestamp_millis: version as i64,
+            timestamp_millis: i64::try_from(version).expect("version fits in i64"),
             operations: vec![ChangeOperation {
                 record: record.into(),
                 action: OperationAction::Set,
