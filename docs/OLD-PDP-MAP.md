@@ -4,7 +4,6 @@ schema: document
 watches:
   paths:
     - "pdp-server/**"
-    - "watchdog/**"
     - "README.md"
   review_after: 90d
 ---
