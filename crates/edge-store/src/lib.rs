@@ -1,0 +1,341 @@
+//! The embedded database behind the sync path (ADR-006, CONTRACT §5.2,
+//! §8): a SurrealDB record cache with the convergent merge of the change
+//! stream, the `ACTIVE`/`FRESH` markers of `EDGE_DB_PATH`, the generation
+//! layout a rebuild swaps in atomically, and the write-stall heartbeat of
+//! CONTRACT §6.
+//!
+//! Only this crate builds and swaps database directories; the sync path
+//! (`edge-sync`) drives it through the traits of the change stream, the
+//! retention view, and the rebuild orchestrator; readiness reporting goes
+//! through the one state owner of `edge-health` (ADR-007).
+
+pub mod generations;
+pub mod heartbeat;
+pub mod markers;
+pub mod records;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
+use async_trait::async_trait;
+use edge_sync::coldstart::SnapshotEnvelope;
+use edge_sync::ingest::ChangeApplier;
+use edge_sync::rebuild::{GenerationBuilder, GenerationSwapper};
+use edge_sync::retention::RetentionView;
+use edge_sync::types::{ApplyOutcome, ChangeTransaction, SyncError};
+use surrealdb::Surreal;
+
+pub use generations::SnapshotRecord;
+pub use heartbeat::{
+    HeartbeatTicker, HeartbeatWrite, SLOW_WRITES_TO_STALL, WRITE_BUDGET, WriteStallTracker,
+    HEARTBEAT_INTERVAL,
+};
+pub use markers::{
+    cleanup_generations, generation_path, read_active, read_fresh, tick_fresh, write_active,
+    write_fresh, Identity, GENERATIONS_DIR,
+};
+pub use records::{
+    RecordCache, DATA_DATABASE, DATA_NAMESPACE, HEARTBEAT_DATABASE, HEARTBEAT_NAMESPACE,
+    HEARTBEAT_TABLE, IMPORT_BATCH, META_STREAM_KEY, META_TABLE, RECORD_TABLE, TX_TABLE,
+};
+
+/// The store the sync path writes and the query loopback reads: the
+/// active record cache plus the generation layout of `EDGE_DB_PATH`.
+pub struct EdgeStore {
+    /// `None` in memory mode: no markers, no generations, no persistence.
+    db_path: Option<PathBuf>,
+    identity: Option<Identity>,
+    active: tokio::sync::Mutex<Active>,
+    generation_counter: AtomicU64,
+}
+
+/// The generation that serves right now.
+struct Active {
+    cache: RecordCache,
+    generation: Option<String>,
+    covered_through: Option<u64>,
+}
+
+impl EdgeStore {
+    /// Opens an in-memory store: the unit-test and development shape. No
+    /// markers, no generations.
+    pub async fn open_in_memory() -> Result<Self, SyncError> {
+        let cache = RecordCache::open_in_memory().await?;
+        Ok(EdgeStore {
+            db_path: None,
+            identity: None,
+            active: tokio::sync::Mutex::new(Active {
+                cache,
+                generation: None,
+                covered_through: None,
+            }),
+            generation_counter: AtomicU64::new(0),
+        })
+    }
+
+    /// Opens the persistent store at `db_path` (`EDGE_DB_PATH`). The
+    /// `ACTIVE` marker names the generation that serves; without one, the
+    /// first generation is created empty and becomes active.
+    pub async fn open(db_path: PathBuf, identity: Identity) -> Result<Self, SyncError> {
+        std::fs::create_dir_all(&db_path)
+            .map_err(|e| SyncError::Io(format!("database root {}: {e}", db_path.display())))?;
+        let marker = read_active(&db_path)?;
+        let (generation, covered_through) = match marker {
+            Some(marker) => {
+                let dir = generation_path(&db_path, &marker.generation);
+                let covered = generations::read_position(&dir)
+                    .map(Some)
+                    .unwrap_or_else(|_| Some(marker.position));
+                (Some(marker.generation), covered)
+            }
+            None => {
+                let generation = "gen-boot";
+                let dir = generation_path(&db_path, generation);
+                std::fs::create_dir_all(&dir).map_err(|e| {
+                    SyncError::Io(format!("generation directory {}: {e}", dir.display()))
+                })?;
+                std::fs::write(dir.join(generations::POSITION_FILE), "0").map_err(|e| {
+                    SyncError::Io(format!(
+                        "the position file in {}: {e}",
+                        dir.display()
+                    ))
+                })?;
+                write_active(
+                    &db_path,
+                    &generations::marker_of(&identity, generation, 0),
+                )?;
+                (Some(generation.to_string()), Some(0))
+            }
+        };
+        let cache = RecordCache::open_at(&generation_path(
+            &db_path,
+            generation.as_deref().unwrap_or_default(),
+        ))
+        .await?;
+        Ok(EdgeStore {
+            db_path: Some(db_path),
+            identity: Some(identity),
+            active: tokio::sync::Mutex::new(Active {
+                cache,
+                generation,
+                covered_through,
+            }),
+            generation_counter: AtomicU64::new(0),
+        })
+    }
+
+    /// The value of one record, or `None` when absent or tombstoned.
+    pub async fn get(&self, record: &str) -> Result<Option<serde_json::Value>, SyncError> {
+        self.active.lock().await.cache.get(record).await
+    }
+
+    /// The records the store serves, tombstones skipped.
+    pub async fn list(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, SyncError> {
+        self.active.lock().await.cache.list().await
+    }
+
+    /// The generation that serves right now.
+    pub async fn generation(&self) -> Option<String> {
+        self.active.lock().await.generation.clone()
+    }
+
+    /// The stream position the served generation covers.
+    pub async fn covered_through(&self) -> Option<u64> {
+        self.active.lock().await.covered_through
+    }
+
+    /// A heartbeat writer bound to the served engine (CONTRACT §6). The
+    /// heartbeat lives in its own namespace beside the record data.
+    pub async fn heartbeat_writer(
+        &self,
+    ) -> Result<impl HeartbeatWrite + use<>, SyncError> {
+        let client = self.active.lock().await.cache.heartbeat_client().await?;
+        Ok(EngineHeartbeat { client })
+    }
+
+    /// Removes every generation directory except the active one; a
+    /// leftover directory from a crashed swap only wastes volume.
+    pub async fn cleanup(&self) -> Result<u64, SyncError> {
+        let active = self.active.lock().await;
+        let Some(db_path) = &self.db_path else {
+            return Ok(0);
+        };
+        let keep = active
+            .generation
+            .clone()
+            .ok_or_else(|| SyncError::Io("no active generation to keep".into()))?;
+        markers::cleanup_generations(db_path, &keep)
+    }
+}
+
+/// One heartbeat write against the served engine.
+struct EngineHeartbeat {
+    client: Surreal<surrealdb::engine::local::Db>,
+}
+
+impl HeartbeatWrite for EngineHeartbeat {
+    async fn write(&self) -> std::time::Duration {
+        let started = std::time::Instant::now();
+        let wrote = self
+            .client
+            .query("CREATE type::thing($table, $key) SET at = time::now();")
+            .bind(("table", records::HEARTBEAT_TABLE))
+            .bind((
+                "key",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis().to_string())
+                    .unwrap_or_default(),
+            ))
+            .await;
+        if let Err(e) = wrote {
+            // A failed heartbeat write is a slow write in the CONTRACT §6
+            // sense: the store could not write in time. The budget is the
+            // stall boundary, so an error reports over it.
+            tracing::warn!(error = %e, "the heartbeat write failed");
+        }
+        started.elapsed()
+    }
+}
+
+#[async_trait]
+impl ChangeApplier for EdgeStore {
+    async fn apply(&self, transaction: &ChangeTransaction) -> Result<ApplyOutcome, SyncError> {
+        self.active.lock().await.cache.apply(transaction).await
+    }
+
+    /// The last settled position, floored by the position the served
+    /// generation covers: a snapshot-borne generation settles everything
+    /// at or below its position, so ingest resumes after it even before
+    /// the first live transaction settles (CONTRACT §8).
+    async fn applied_position(&self) -> Result<Option<u64>, SyncError> {
+        let active = self.active.lock().await;
+        let settled = active.cache.applied().await?;
+        Ok(match (settled, active.covered_through) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        })
+    }
+}
+
+#[async_trait]
+impl RetentionView for EdgeStore {
+    async fn applied_position(&self) -> Result<Option<u64>, SyncError> {
+        ChangeApplier::applied_position(self).await
+    }
+
+    async fn covered_through(&self) -> Result<Option<u64>, SyncError> {
+        Ok(EdgeStore::covered_through(self).await)
+    }
+}
+
+#[async_trait]
+impl GenerationBuilder for EdgeStore {
+    /// Builds a generation from the snapshot: a fresh directory, a fresh
+    /// engine, the records imported with the convergent merge. Nothing is
+    /// swapped yet, so a failed build leaves serving untouched (CONTRACT
+    /// §8: no serving from a partial data set).
+    async fn build(&self, envelope: &SnapshotEnvelope) -> Result<String, SyncError> {
+        let Some(db_path) = &self.db_path else {
+            return Err(SyncError::Snapshot(
+                "a snapshot cannot build a generation in memory mode".into(),
+            ));
+        };
+        let records = generations::parse_database_payload(&envelope.database)?;
+        let generation = generations::next_generation_name(&self.generation_counter);
+        let dir = generation_path(db_path, &generation);
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            SyncError::Io(format!("generation directory {}: {e}", dir.display()))
+        })?;
+        let fresh = RecordCache::open_at(&dir).await?;
+        fresh.import(&records).await?;
+        drop(fresh);
+        generations::write_sidecar_files(&dir, envelope)?;
+        Ok(generation)
+    }
+
+    /// The bytes free on the volume holding the database directory.
+    fn free_bytes(&self) -> Result<u64, SyncError> {
+        match &self.db_path {
+            Some(db_path) => generations::free_bytes(db_path),
+            None => Err(SyncError::Snapshot(
+                "a rebuild has no volume in memory mode".into(),
+            )),
+        }
+    }
+}
+
+#[async_trait]
+impl GenerationSwapper for EdgeStore {
+    /// Swaps a built generation in atomically: the `ACTIVE` marker flips
+    /// to the new generation in one rename, the served engine reopens on
+    /// the new files, and the stale directories are cleaned up (CONTRACT
+    /// §8).
+    async fn swap(&self, generation: &str) -> Result<(), SyncError> {
+        let Some(db_path) = &self.db_path else {
+            return Err(SyncError::Snapshot(
+                "a snapshot cannot swap a generation in memory mode".into(),
+            ));
+        };
+        let identity = self
+            .identity
+            .as_ref()
+            .ok_or_else(|| SyncError::Snapshot("the store has no identity".into()))?;
+        generations::generation_ready(db_path, generation)?;
+        let position = generations::read_position(&generation_path(db_path, generation))?;
+        let cache = RecordCache::open_at(&generation_path(db_path, generation)).await?;
+        write_active(
+            db_path,
+            &generations::marker_of(identity, generation, position),
+        )?;
+        let mut active = self.active.lock().await;
+        active.cache = cache;
+        active.generation = Some(generation.to_string());
+        active.covered_through = Some(position);
+        drop(active);
+        // A leftover directory from an older generation only wastes
+        // volume; its removal never misleads serving.
+        let _ = markers::cleanup_generations(db_path, generation);
+        Ok(())
+    }
+}
+
+/// Runs the freshness ticker of CONTRACT §7.3: writes the `FRESH` marker
+/// every 30 seconds while the PDP serves and is current. The caller owns
+/// the current/ stale decision through `is_current`.
+pub async fn run_fresh_ticker(
+    db_path: PathBuf,
+    identity: Identity,
+    is_current: Arc<dyn Fn() -> bool + Send + Sync>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut shutdown = shutdown;
+    loop {
+        if *shutdown.borrow_and_update() {
+            break;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        match markers::tick_fresh(&db_path, &identity, is_current(), now) {
+            Ok(wrote) if wrote => {
+                tracing::trace!("the FRESH marker advanced");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "the FRESH marker write failed"),
+        }
+        let _ = tokio::time::timeout(
+            heartbeat::HEARTBEAT_INTERVAL,
+            shutdown.changed(),
+        )
+        .await;
+    }
+}
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod store_tests;

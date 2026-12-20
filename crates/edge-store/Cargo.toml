@@ -3,3 +3,17 @@ name = "edge-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+edge-health.workspace = true
+edge-sync.workspace = true
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+surrealdb.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
