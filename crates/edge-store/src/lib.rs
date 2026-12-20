@@ -209,7 +209,7 @@ impl HeartbeatWrite for EngineHeartbeat {
                 "key",
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map_or_else(String::new, |d| d.as_millis().to_string()),
+                    .map_or_else(|_| String::new(), |d| d.as_millis().to_string()),
             ))
             .await;
         if let Err(e) = wrote {
