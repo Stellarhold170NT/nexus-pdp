@@ -365,7 +365,7 @@ mod tests {
                 "alice": [{"user": "alice", "tenant": "default", "resource": "document:123", "role": "reader"}],
                 "bob": []
             }
-        }}})).await;
+        }}}));
 
         let body = r#"{
             "subject": {"type": "user"},
@@ -380,7 +380,7 @@ mod tests {
         assert_eq!(answer["results"], json!([{"type": "user", "id": "alice"}]));
         assert_eq!(answer["page"]["next_token"], Value::Null);
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(
             calls[0].0,
             "/v1/data/permit/authorized_users/authorized_users"
@@ -395,7 +395,7 @@ mod tests {
         opa.reply_with(json!({"result": {"permissions": {
             "one": {"resource": {"key": "1", "type": "document", "attributes": {"title": "One"}}, "permissions": ["read"]},
             "two": {"resource": {"key": "2", "type": "document"}, "permissions": ["edit"]}
-        }}})).await;
+        }}}));
 
         let body = r#"{
             "subject": {"type": "user", "id": "alice"},
@@ -411,7 +411,7 @@ mod tests {
         assert!(results.iter().any(|r| r["id"] == "1"));
         assert!(results.iter().any(|r| r["id"] == "2"));
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/user_permissions");
         assert_eq!(calls[0].1["resource_types"], json!(["document"]));
         // The action never reaches the query: resource search does not
@@ -422,7 +422,7 @@ mod tests {
     #[tokio::test]
     async fn the_resource_search_carries_the_quoted_properties_tenant() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": {"permissions": {}}})).await;
+        opa.reply_with(json!({"result": {"permissions": {}}}));
 
         let body = r#"{
             "subject": {"type": "user", "id": "alice"},
@@ -434,7 +434,7 @@ mod tests {
 
         // The replaced code base stringifies the tenant value with
         // `Value::to_string()`, so the JSON string stays quoted on the wire.
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].1["tenants"], json!(["\"acme\""]));
     }
 
@@ -443,7 +443,7 @@ mod tests {
         let (state, opa) = fixture(Some("right")).await;
         opa.reply_with(json!({"result": {"permissions": {
             "document:1": {"permissions": ["read", "edit", "read"]}
-        }}})).await;
+        }}}));
 
         let body = r#"{
             "subject": {"type": "user", "id": "alice"},
@@ -458,7 +458,7 @@ mod tests {
             json!([{"name": "edit"}, {"name": "read"}])
         );
 
-        let calls = opa.calls().await;
+        let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/user_permissions");
         // The properties tenant is stringified with `Value::to_string()`,
         // so the JSON string stays quoted (old-code quirk, wire parity).
@@ -507,6 +507,6 @@ mod tests {
             let answer: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(answer["message"], "Unauthorized", "{path}");
         }
-        opa.expect_no_calls().await;
+        opa.expect_no_calls();
     }
 }
