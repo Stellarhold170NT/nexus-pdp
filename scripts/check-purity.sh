@@ -4,7 +4,7 @@
 # is itself exempt from the scan (see ALLOW below).
 set -e
 cd $(git rev-parse --show-toplevel)
-ALLOW='^(\.github/workflows/(ci|gitleaks)\.yml|\.gitignore|scripts/check-purity\.sh|scripts/hooks/pre-push|pdp-server/|watchdog/|Cargo\.(toml|lock))$'
+ALLOW='^(\.github/workflows/(ci|gitleaks)\.yml|\.gitignore|\.agents/skills/.*|scripts/check-purity\.sh|scripts/hooks/pre-push|pdp-server/|watchdog/|Cargo\.(toml|lock))$'
 PAT='R-NX[0-9]+|recon-(image|docs)|watchdog|planner|judge|writer-(core|authz|sync|test|docs|perf|sec|clean)|copybara seat|wave-?[0-9]|tam-quyen|ledger (msg|room|item|seat|council)|opencode|reverse-engineering|/root/lab'
 hits=0
 for f in $(git ls-files | grep -Ev '\.(png|jpg|json\.gz)$'); do

@@ -27,7 +27,7 @@ Verify the three governance CLIs are installed; install any missing tool before 
    copybara skill check || copybara skill install
    ```
 
-Before claiming or editing any file, read the synced skills under `.agents/skills/` (or `~/.agents/skills/`), install the repository hooks (`git config core.hooksPath scripts/hooks`), and inspect the active work items and dependency graph.
+Before claiming or editing any file, read the repository-tracked skills under `.agents/skills/` (`ledger`, `copybara`, `vanguard-spec`, `agent-giveup-audit`, `bug-taxonomy`, `artex-pentest`, `security-bug-taxonomy`, `repo-hygiene-audit`), install the repository hooks (`git config core.hooksPath scripts/hooks`), and inspect the active work items and dependency graph.
 
 ## Read on demand
 
