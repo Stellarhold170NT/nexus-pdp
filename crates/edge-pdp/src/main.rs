@@ -142,11 +142,14 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     let (health_close_tx, mut health_close_rx) = watch::channel(false);
     let health_state = Arc::clone(&state);
     let mut health_task = tokio::spawn(async move {
-        axum::serve(health_listener, health_router(health_state, None))
+        if let Err(err) = axum::serve(health_listener, health_router(health_state, None))
             .with_graceful_shutdown(async move {
                 let _ = health_close_rx.changed().await;
             })
-            .await;
+            .await
+        {
+            tracing::error!("health server exited with error: {err}");
+        }
     });
 
     // The supervised children. The development flag skips the spawn and
@@ -203,11 +206,14 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     let (public_close_tx, mut public_close_rx) = watch::channel(false);
     let public_state = Arc::clone(&state);
     let mut public_task = tokio::spawn(async move {
-        axum::serve(public_listener, public_health_router(public_state))
+        if let Err(err) = axum::serve(public_listener, public_health_router(public_state))
             .with_graceful_shutdown(async move {
                 let _ = public_close_rx.changed().await;
             })
-            .await;
+            .await
+        {
+            tracing::error!("public server exited with error: {err}");
+        }
     });
     tracing::info!(
         public_port = config.storage.public_port,

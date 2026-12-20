@@ -87,7 +87,10 @@ impl<W: HeartbeatWrite> HeartbeatTicker<W> {
         let took = self.write.write().await;
         let within = took <= WRITE_BUDGET;
         let stalled = {
-            let mut tracker = self.tracker.lock().unwrap();
+            let mut tracker = self
+                .tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             tracker.record(within)
         };
         if let Some(health) = &self.health {
@@ -144,17 +147,19 @@ mod tests {
         assert!(!tracker.stalled());
         assert!(tracker.record(false));
         assert!(tracker.stalled());
-        assert!(tracker.record(true));
+        assert!(!tracker.record(true));
         assert!(!tracker.stalled());
     }
 
     #[test]
     fn the_stall_never_unmarks_itself_until_a_write_succeeds() {
         let mut tracker = WriteStallTracker::default();
-        for _ in 0..10 {
+        assert!(!tracker.record(false));
+        assert!(!tracker.record(false));
+        for _ in 0..8 {
             assert!(tracker.record(false));
         }
-        assert!(tracker.record(true));
+        assert!(!tracker.record(true));
         assert!(!tracker.record(true));
     }
 
@@ -193,10 +198,19 @@ mod tests {
         let health = Arc::new(HealthState::new(None));
         let ticker = HeartbeatTicker::new(
             Scripted {
-                durations: Mutex::new(vec![WRITE_BUDGET, WRITE_BUDGET + Duration::from_nanos(1), WRITE_BUDGET + Duration::from_nanos(2)].into_iter()),
+                durations: Mutex::new(
+                    vec![
+                        WRITE_BUDGET,
+                        WRITE_BUDGET + Duration::from_nanos(1),
+                        WRITE_BUDGET + Duration::from_nanos(2),
+                        WRITE_BUDGET + Duration::from_nanos(3),
+                    ]
+                    .into_iter(),
+                ),
             },
             Some(health.clone()),
         );
+        assert!(!ticker.tick_once().await);
         assert!(!ticker.tick_once().await);
         assert!(!ticker.tick_once().await);
         assert!(ticker.tick_once().await);

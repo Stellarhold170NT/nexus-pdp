@@ -89,19 +89,29 @@ pub fn free_bytes(db_path: &Path) -> Result<u64, SyncError> {
         }
         probe
     };
-    let c_path = std::ffi::CString::new(probe.to_string_lossy().as_bytes())
-        .map_err(|_| SyncError::Io(format!("the path {} is not a C string", probe.display())))?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `statvfs` fills the caller-provided storage; `c_path` is a
-    // valid NUL-terminated string for the duration of the call.
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if rc != 0 {
-        return Err(SyncError::Io(format!(
-            "the volume of {} did not report its free space",
-            probe.display()
-        )));
+    #[cfg(unix)]
+    {
+        let c_path = std::ffi::CString::new(probe.to_string_lossy().as_bytes())
+            .map_err(|_| SyncError::Io(format!("the path {} is not a C string", probe.display())))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `statvfs` fills the caller-provided storage; `c_path` is a
+        // valid NUL-terminated string for the duration of the call.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return Err(SyncError::Io(format!(
+                "the volume of {} did not report its free space",
+                probe.display()
+            )));
+        }
+        Ok(u64::from(stat.f_bavail) * u64::from(stat.f_frsize))
     }
-    Ok(u64::from(stat.f_bavail) * u64::from(stat.f_frsize))
+    #[cfg(not(unix))]
+    {
+        Err(SyncError::Io(format!(
+            "free space probe for {} is only supported on Unix volumes",
+            probe.display()
+        )))
+    }
 }
 
 /// The fresh generation name: sortable, unique per process.
@@ -140,7 +150,7 @@ pub fn marker_of(identity: &Identity, generation: &str, position: u64) -> edge_s
     }
 }
 
-fn sidecar(what: &str, dir: &Path) -> impl Fn(std::io::Error) -> SyncError + '_ {
+fn sidecar<'a>(what: &'a str, dir: &'a Path) -> impl Fn(std::io::Error) -> SyncError + 'a {
     move |e| SyncError::Io(format!("{what} in {}: {e}", dir.display()))
 }
 
@@ -191,6 +201,7 @@ mod tests {
         assert!(dir.join(SCHEMA_FILE).is_file());
     }
 
+    #[cfg(unix)]
     #[test]
     fn free_bytes_answers_for_the_volume_of_an_existing_directory() {
         let root = temp_root("free-bytes");

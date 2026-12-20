@@ -57,7 +57,7 @@ fn write_atomic(path: &Path, payload: &[u8]) -> Result<(), SyncError> {
     std::fs::create_dir_all(parent).map_err(|e| {
         SyncError::Io(format!("marker directory {}: {e}", parent.display()))
     })?;
-    let mut tmp = tempfile_name(parent);
+    let tmp = tempfile_name(parent);
     {
         let mut file = std::fs::File::create(&tmp)
             .map_err(|e| SyncError::Io(format!("temporary marker {}: {e}", tmp.display())))?;

@@ -129,12 +129,12 @@ async fn the_store_transaction_is_atomic() {
     // The apply path wraps every operation of one transaction in
     // BEGIN/COMMIT; a failure in the middle must leave no partial state.
     let store = cache().await;
-    let response = store
+    let mut response = store
         .engine
         .query(
             "BEGIN TRANSACTION; \
-             CREATE type::thing($t, $k) SET version = 9, deleted = false, key = $k; \
-             CREATE type::thing($t, $k) SET version = 10; \
+             CREATE type::record($t, $k) SET version = 9, deleted = false, key = $k; \
+             CREATE type::record($t, $k) SET version = 10; \
              COMMIT;",
         )
         .bind(("t", RECORD_TABLE))

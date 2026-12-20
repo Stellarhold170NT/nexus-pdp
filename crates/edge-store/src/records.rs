@@ -60,13 +60,35 @@ impl RecordCache {
 
     /// Opens a persistent cache over a generation directory.
     pub async fn open_at(path: &Path) -> Result<Self, SyncError> {
-        let engine = Surreal::new::<SurrealKv>(path)
-            .await
-            .map_err(engine_error(&format!(
-                "the database at {} did not open",
-                path.display()
-            )))?;
-        Self::configure(engine).await
+        let mut last_err = None;
+        for attempt in 0..20 {
+            match Surreal::new::<SurrealKv>(path).await {
+                Ok(engine) => return Self::configure(engine).await,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let is_lock_race = msg.contains("locked")
+                        || msg.contains("LOCK")
+                        || msg.contains("os error 33")
+                        || msg.contains("Resource temporarily unavailable");
+                    if is_lock_race && attempt < 19 {
+                        last_err = Some(err);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                    return Err(engine_error(&format!(
+                        "the database at {} did not open",
+                        path.display()
+                    ))(err));
+                }
+            }
+        }
+        Err(SyncError::Apply(format!(
+            "the database at {} did not open: {}",
+            path.display(),
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "lock timeout".into())
+        )))
     }
 
     async fn configure(engine: Surreal<Db>) -> Result<Self, SyncError> {
@@ -75,6 +97,14 @@ impl RecordCache {
             .use_db(DATA_DATABASE)
             .await
             .map_err(engine_error("the database namespace did not activate"))?;
+        engine
+            .query(
+                "DEFINE TABLE IF NOT EXISTS tx SCHEMALESS; \
+                 DEFINE TABLE IF NOT EXISTS record SCHEMALESS; \
+                 DEFINE TABLE IF NOT EXISTS meta SCHEMALESS;",
+            )
+            .await
+            .map_err(engine_error("the database tables did not initialize"))?;
         Ok(RecordCache {
             engine,
             apply_lock: tokio::sync::Mutex::new(()),
@@ -90,6 +120,10 @@ impl RecordCache {
             .use_db(HEARTBEAT_DATABASE)
             .await
             .map_err(engine_error("the heartbeat namespace did not activate"))?;
+        heartbeat
+            .query("DEFINE TABLE IF NOT EXISTS heartbeat SCHEMALESS;")
+            .await
+            .map_err(engine_error("the heartbeat table did not initialize"))?;
         Ok(heartbeat)
     }
 
@@ -97,7 +131,7 @@ impl RecordCache {
     pub async fn get(&self, record: &str) -> Result<Option<serde_json::Value>, SyncError> {
         let mut response = self
             .engine
-            .query("SELECT value, deleted FROM type::thing($table, $key);")
+            .query("SELECT `value`, deleted FROM type::record($table, $key);")
             .bind((BIND_TABLE, RECORD_TABLE))
             .bind((BIND_KEY, record))
             .await
@@ -105,7 +139,7 @@ impl RecordCache {
         let row: Option<RecordRow> = response
             .take(0)
             .map_err(engine_error("the record read failed"))?;
-        Ok(row.filter(|row| !row.deleted).map(|row| row.value))
+        Ok(row.filter(|row| !row.deleted).and_then(|row| row.value))
     }
 
     /// The records the cache serves, tombstones skipped; the shape a
@@ -113,7 +147,7 @@ impl RecordCache {
     pub async fn list(&self) -> Result<BTreeMap<String, serde_json::Value>, SyncError> {
         let mut response = self
             .engine
-            .query("SELECT key, value FROM record WHERE deleted = false;")
+            .query("SELECT key, `value` FROM record WHERE deleted = false;")
             .await
             .map_err(engine_error("the record listing failed"))?;
         let rows: Vec<ListedRecord> = response
@@ -127,7 +161,7 @@ impl RecordCache {
     pub async fn applied(&self) -> Result<Option<u64>, SyncError> {
         let mut response = self
             .engine
-            .query("SELECT VALUE applied FROM type::thing($table, $key);")
+            .query("SELECT VALUE applied FROM type::record($table, $key);")
             .bind((BIND_TABLE, META_TABLE))
             .bind((BIND_KEY, META_STREAM_KEY))
             .await
@@ -143,7 +177,7 @@ impl RecordCache {
     async fn settled(&self, transaction: &ChangeTransaction) -> Result<bool, SyncError> {
         let mut response = self
             .engine
-            .query("SELECT VALUE position FROM type::thing($table, $key);")
+            .query("SELECT VALUE position FROM type::record($table, $key);")
             .bind((BIND_TABLE, TX_TABLE))
             .bind((BIND_KEY, transaction.transaction_id.0.as_str()))
             .await
@@ -158,7 +192,7 @@ impl RecordCache {
     async fn stored_version(&self, record: &str) -> Result<u64, SyncError> {
         let mut response = self
             .engine
-            .query("SELECT VALUE version FROM type::thing($table, $key);")
+            .query("SELECT VALUE version FROM type::record($table, $key);")
             .bind((BIND_TABLE, RECORD_TABLE))
             .bind((BIND_KEY, record))
             .await
@@ -178,13 +212,13 @@ impl RecordCache {
     ) -> Result<ApplyOutcome, SyncError> {
         let mut response = self
             .engine
-            .query(format!(
+            .query(
                 "BEGIN TRANSACTION; \
-                 CREATE type::thing($tx_table, $tx_id) SET position = $position; \
-                 UPSERT type::thing($meta_table, $meta_key) SET applied = $position \
+                 CREATE type::record($tx_table, $tx_id) SET position = $position; \
+                 UPSERT type::record($meta_table, $meta_key) SET applied = $position \
                  WHERE applied IS NONE OR applied < $position; \
-                 COMMIT;"
-            ))
+                 COMMIT;",
+            )
             .bind((BIND_TX_TABLE, TX_TABLE))
             .bind((BIND_TX_ID, transaction.transaction_id.0.as_str()))
             .bind((BIND_POSITION, transaction.position))
@@ -192,7 +226,8 @@ impl RecordCache {
             .bind((BIND_META_KEY, META_STREAM_KEY))
             .await
             .map_err(engine_error("the settlement failed"))?;
-        raise_first(&mut response, "the settlement failed")
+        raise_first(&mut response, "the settlement failed")?;
+        Ok(ApplyOutcome::Stale)
     }
 
     /// Applies the transaction atomically with the convergent merge: each
@@ -204,14 +239,14 @@ impl RecordCache {
     ) -> Result<ApplyOutcome, SyncError> {
         let mut script = String::from("BEGIN TRANSACTION; ");
         script.push_str(
-            "CREATE type::thing($tx_table, $tx_id) SET position = $position; ",
+            "CREATE type::record($tx_table, $tx_id) SET position = $position; ",
         );
         script.push_str(
-            "UPSERT type::thing($meta_table, $meta_key) SET applied = $position \
+            "UPSERT type::record($meta_table, $meta_key) SET applied = $position \
              WHERE applied IS NONE OR applied < $position; ",
         );
         let mut bindings: Vec<(String, serde_json::Value)> = vec![
-            (BIND_TX_TABLE.into(), RECORD_TABLE.into()),
+            (BIND_TX_TABLE.into(), TX_TABLE.into()),
             (BIND_TX_ID.into(), transaction.transaction_id.0.clone().into()),
             (BIND_POSITION.into(), transaction.position.into()),
             (BIND_META_TABLE.into(), META_TABLE.into()),
@@ -230,23 +265,22 @@ impl RecordCache {
             ));
             let statement = match op.action {
                 OperationAction::Set => format!(
-                    "UPSERT type::thing($record_table, ${key}) \
-                     SET version = ${version}, value = ${value}, deleted = false, key = ${key} \
+                    "UPSERT type::record($record_table, ${key}) \
+                     SET version = ${version}, `value` = ${value}, deleted = false, key = ${key} \
                      WHERE version IS NONE OR version < ${version}; "
                 ),
                 OperationAction::Delete => format!(
-                    "UPSERT type::thing($record_table, ${key}) \
-                     SET version = ${version}, value = NONE, deleted = true, key = ${key} \
+                    "UPSERT type::record($record_table, ${key}) \
+                     SET version = ${version}, `value` = NONE, deleted = true, key = ${key} \
                      WHERE version IS NONE OR version < ${version}; "
                 ),
             };
             script.push_str(&statement);
         }
         script.push_str("COMMIT;");
-        let mut response = bind_all(self.engine.query(&script), bindings)
-            .await
-            .map_err(engine_error("the transaction failed"))?;
-        raise_first(&mut response, "the transaction failed")
+        let mut response = bind_all(self.engine.query(&script), bindings).await?;
+        raise_first(&mut response, "the transaction failed")?;
+        Ok(ApplyOutcome::Applied)
     }
 
     /// Imports snapshot records with the same convergent merge; the
@@ -268,23 +302,21 @@ impl RecordCache {
                 ));
                 let statement = if record.deleted {
                     format!(
-                        "UPSERT type::thing($record_table, ${key}) \
-                         SET version = ${version}, value = NONE, deleted = true, key = ${key} \
+                        "UPSERT type::record($record_table, ${key}) \
+                         SET version = ${version}, `value` = NONE, deleted = true, key = ${key} \
                          WHERE version IS NONE OR version < ${version}; "
                     )
                 } else {
                     format!(
-                        "UPSERT type::thing($record_table, ${key}) \
-                         SET version = ${version}, value = ${value}, deleted = false, key = ${key} \
+                        "UPSERT type::record($record_table, ${key}) \
+                         SET version = ${version}, `value` = ${value}, deleted = false, key = ${key} \
                          WHERE version IS NONE OR version < ${version}; "
                     )
                 };
                 script.push_str(&statement);
             }
             script.push_str("COMMIT;");
-            let mut response = bind_all(self.engine.query(&script), bindings)
-                .await
-                .map_err(engine_error("the snapshot import failed"))?;
+            let mut response = bind_all(self.engine.query(&script), bindings).await?;
             raise_first(&mut response, "the snapshot import failed")?;
         }
         Ok(())
@@ -296,7 +328,7 @@ impl RecordCache {
         let heartbeat = self.heartbeat_client().await?;
         let started = std::time::Instant::now();
         heartbeat
-            .query("CREATE type::thing($table, $key) SET at = time::now();")
+            .query("CREATE type::record($table, $key) SET at = time::now();")
             .bind((BIND_TABLE, HEARTBEAT_TABLE))
             .bind((
                 BIND_KEY,
@@ -319,7 +351,7 @@ async fn bind_all(
 ) -> Result<IndexedResults, SyncError> {
     let mut query = query;
     for (name, value) in bindings {
-        query = query.bind((name.as_str(), value));
+        query = query.bind((name, value));
     }
     query
         .await
@@ -339,7 +371,7 @@ fn raise_first(response: &mut IndexedResults, what: &str) -> Result<(), SyncErro
 /// One row of the `record` table as the reads see it.
 #[derive(Debug, SurrealValue)]
 struct RecordRow {
-    value: serde_json::Value,
+    value: Option<serde_json::Value>,
     deleted: bool,
 }
 
@@ -402,3 +434,7 @@ impl ChangeApplier for RecordCache {
         self.applied().await
     }
 }
+
+#[cfg(test)]
+#[path = "records_tests.rs"]
+mod records_tests;

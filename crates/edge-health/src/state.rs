@@ -276,7 +276,7 @@ impl HealthState {
     /// (a serving rebuild, an offline start) through
     /// [`HealthState::begin_stale_episode`].
     pub fn set_component(&self, component: Component, status: ComponentStatus) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(slot) = inner.components.iter_mut().find(|(c, _)| *c == component) else {
             return;
         };
@@ -298,14 +298,14 @@ impl HealthState {
     /// Reports that the PDP has served at least one decision; the
     /// staleness tolerance of CONTRACT §6 applies from this point on.
     pub fn mark_served(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.served_once = true;
     }
 
     /// Starts the stale episode at the first loss of the control plane
     /// (CONTRACT §7.1); later calls inside the same episode change nothing.
     pub fn begin_stale_episode(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if inner.stale_started.is_none() {
             start_episode(&mut inner);
         }
@@ -313,20 +313,20 @@ impl HealthState {
 
     /// Ends the stale episode; the PDP is current again.
     pub fn end_stale_episode(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.stale_started = None;
         inner.stale_on = None;
     }
 
     /// Marks the shutdown transition of ADR-008.
     pub fn set_shutting_down(&self) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.shutting_down = true;
     }
 
     /// Reports a supervised child's restart count and last exit code.
     pub fn set_child_detail(&self, component: Component, detail: ChildDetail) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match inner.children.iter_mut().find(|(c, _)| *c == component) {
             Some(slot) => slot.1 = detail,
             None => inner.children.push((component, detail)),
@@ -335,13 +335,13 @@ impl HealthState {
 
     /// Reports the change-stream position versus the oldest retained change.
     pub fn set_stream_position(&self, position: StreamPosition) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.stream = Some(position);
     }
 
     /// Reports whether decision logs are shipping to the control plane.
     pub fn set_decision_log_shipping(&self, shipping: bool) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.decision_log_shipping = shipping;
     }
 
@@ -350,7 +350,7 @@ impl HealthState {
     /// consecutive slow writes mark `ingest` down; one success returns it
     /// to up.
     pub fn report_write_result(&self, completed_within_budget: bool) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let stall = &mut inner.write_stall;
         if completed_within_budget {
             stall.consecutive_slow = 0;
@@ -365,7 +365,7 @@ impl HealthState {
 
     /// Reports the rebuild-orchestrator detail of CONTRACT §6.
     pub fn set_cold_rebuild(&self, detail: ColdRebuild) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.cold_rebuild = detail;
     }
 
@@ -374,7 +374,7 @@ impl HealthState {
     /// value for `X-Permit-Stale-Seconds` and `input.stale_seconds`
     /// (CONTRACT §7.1); the value is not recomputed mid-request.
     pub fn snapshot_stale_seconds(&self) -> Option<u64> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         inner
             .stale_started
             .map(|started| started.elapsed().as_secs())
@@ -451,13 +451,13 @@ impl HealthState {
 
     /// The readiness verdict both ports mirror (R4).
     pub fn readiness(&self) -> Readiness {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.evaluate(&inner)
     }
 
     /// The `/health` and `/health/ready` body.
     pub fn health_report(&self) -> HealthReport {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let verdict = self.evaluate(&inner);
         HealthReport {
             state: verdict.state,
@@ -475,7 +475,7 @@ impl HealthState {
 
     /// The `/health/detail` body.
     pub fn detail_report(&self) -> DetailReport {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let verdict = self.evaluate(&inner);
         let stale_seconds = inner.stale_started.map(|s| s.elapsed().as_secs());
         let ingest_up = !inner.write_stall.stalled();

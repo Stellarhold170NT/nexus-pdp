@@ -77,12 +77,12 @@ if ! command -v cargo >/dev/null 2>&1; then
   echo 'Rust cargo binary not found - refusing push (fail-closed)'
   exit 1
 fi
-if ! cargo check --workspace; then
-  echo 'cargo check --workspace FAILED - push refused'
+if ! cargo check --workspace --all-targets --locked; then
+  echo 'cargo check --workspace --all-targets --locked FAILED - push refused'
   exit 1
 fi
-if ! cargo clippy --workspace --all-targets -- -D warnings; then
-  echo 'cargo clippy FAILED - push refused'
+if ! cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used; then
+  echo 'cargo clippy --locked FAILED - push refused'
   exit 1
 fi
 

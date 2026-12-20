@@ -54,28 +54,28 @@ impl MemorySource {
 
     /// Publishes one transaction; positions must arrive in order.
     pub fn publish(&self, tx: ChangeTransaction) {
-        let mut transactions = self.transactions.lock().unwrap();
+        let mut transactions = self.transactions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(last) = transactions.last() {
             debug_assert!(tx.position > last.position, "positions must advance");
         }
         transactions.push(tx);
-        *self.last_live.lock().unwrap() = Some(Instant::now());
+        *self.last_live.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
     }
 
     /// Drops everything below `through` and reports the new oldest
     /// retained position; used by the retention tests.
     pub fn purge_through(&self, through: u64) {
-        let mut transactions = self.transactions.lock().unwrap();
+        let mut transactions = self.transactions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         transactions.retain(|tx| tx.position > through);
         let oldest = transactions.first().map_or(through + 1, |tx| tx.position);
-        *self.oldest_retained.lock().unwrap() = oldest;
+        *self.oldest_retained.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = oldest;
     }
 }
 
 #[async_trait]
 impl ChangeSource for MemorySource {
     async fn fetch(&self, from: u64, limit: u32) -> Result<Vec<ChangeTransaction>, SyncError> {
-        let transactions = self.transactions.lock().unwrap();
+        let transactions = self.transactions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(transactions
             .iter()
             .filter(|tx| tx.position >= from)
@@ -85,24 +85,24 @@ impl ChangeSource for MemorySource {
     }
 
     async fn oldest_retained(&self) -> Result<u64, SyncError> {
-        Ok(*self.oldest_retained.lock().unwrap())
+        Ok(*self.oldest_retained.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     async fn newest(&self) -> Result<Option<u64>, SyncError> {
         Ok(self
             .transactions
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .last()
             .map(|tx| tx.position))
     }
 
     fn mark_live(&self) {
-        *self.last_live.lock().unwrap() = Some(Instant::now());
+        *self.last_live.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
     }
 
     fn last_live(&self) -> Option<Instant> {
-        *self.last_live.lock().unwrap()
+        *self.last_live.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

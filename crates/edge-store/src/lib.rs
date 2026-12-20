@@ -9,10 +9,14 @@
 //! retention view, and the rebuild orchestrator; readiness reporting goes
 //! through the one state owner of `edge-health` (ADR-007).
 
+#![cfg_attr(test, allow(clippy::unwrap_used))]
+
 pub mod generations;
 pub mod heartbeat;
 pub mod markers;
 pub mod records;
+#[cfg(test)]
+mod test_support;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +30,7 @@ use edge_sync::retention::RetentionView;
 use edge_sync::types::{ApplyOutcome, ChangeTransaction, SyncError};
 use surrealdb::Surreal;
 
-pub use generations::SnapshotRecord;
+pub use records::SnapshotRecord;
 pub use heartbeat::{
     HeartbeatTicker, HeartbeatWrite, SLOW_WRITES_TO_STALL, WRITE_BUDGET, WriteStallTracker,
     HEARTBEAT_INTERVAL,
@@ -181,7 +185,7 @@ impl HeartbeatWrite for EngineHeartbeat {
         let started = std::time::Instant::now();
         let wrote = self
             .client
-            .query("CREATE type::thing($table, $key) SET at = time::now();")
+            .query("CREATE type::record($table, $key) SET at = time::now();")
             .bind(("table", records::HEARTBEAT_TABLE))
             .bind((
                 "key",
@@ -196,6 +200,7 @@ impl HeartbeatWrite for EngineHeartbeat {
             // sense: the store could not write in time. The budget is the
             // stall boundary, so an error reports over it.
             tracing::warn!(error = %e, "the heartbeat write failed");
+            return heartbeat::WRITE_BUDGET + std::time::Duration::from_secs(1);
         }
         started.elapsed()
     }

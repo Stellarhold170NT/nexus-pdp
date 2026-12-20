@@ -226,7 +226,7 @@ impl GenerationBuilder for MemoryGenerations {
         let generation = format!("gen-{n}");
         self.built
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((generation.clone(), envelope.position));
         Ok(generation)
     }
@@ -239,7 +239,10 @@ impl GenerationBuilder for MemoryGenerations {
 #[async_trait]
 impl GenerationSwapper for MemoryGenerations {
     async fn swap(&self, generation: &str) -> Result<(), SyncError> {
-        let built = self.built.lock().unwrap();
+        let built = self
+            .built
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !built.iter().any(|(name, _)| name == generation) {
             return Err(SyncError::Apply(format!(
                 "generation {generation} was never built"
@@ -256,7 +259,10 @@ pub struct RecordingReporter(pub std::sync::Mutex<Option<RebuildDetail>>);
 
 impl RebuildReporter for RecordingReporter {
     fn report(&self, detail: RebuildDetail) {
-        *self.0.lock().unwrap() = Some(detail);
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(detail);
     }
 }
 

@@ -131,7 +131,7 @@ async fn build_and_swap_serve_the_new_generation_and_drop_the_old() {
     // The swap cleaned the superseded generation away.
     let leftover = store.cleanup().await.unwrap();
     assert_eq!(leftover, 0);
-    assert!(generation_path(&root, &before).is_none() || before == generation);
+    assert!(!generation_path(&root, &before).exists() || before == generation);
 }
 
 #[tokio::test]
@@ -189,6 +189,7 @@ async fn a_failed_build_leaves_the_served_generation_untouched() {
     assert!(EdgeStore::build(&store, &bad).await.is_err());
     assert_eq!(store.generation().await.unwrap(), before);
     // The orchestrator reads the headroom from the store's volume.
+    #[cfg(unix)]
     assert!(EdgeStore::free_bytes(&store).is_ok());
 }
 

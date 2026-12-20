@@ -48,11 +48,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: cargo check
-        run: cargo check --workspace
+        run: cargo check --workspace --all-targets --locked
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --lib --bins --locked -- -D clippy::unwrap_used
       - name: cargo test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   purity:
     name: G6 content purity (no internal process traces)

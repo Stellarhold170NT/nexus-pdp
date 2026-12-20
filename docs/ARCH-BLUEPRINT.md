@@ -27,7 +27,7 @@ One cargo workspace: nine library crates, one binary crate, one conformance memb
 | `edge-forward` | `/cloud`, `/facts`, `/v2/facts` proxy | CONTRACT §4 |
 | `edge-health` | health surface on 7000 and 7001 | CONTRACT §6, §7 |
 | `edge-query` | query loopback 7002, bundle loopback 7003 | CONTRACT §1 |
-| `edge-store` | embedded SurrealDB on RocksDB | CONTRACT §5.2, §8 |
+| `edge-store` | embedded SurrealDB on SurrealKv | CONTRACT §5.2, §8 |
 | `edge-sync` | change ingest, gap detector, rebuild, offline boot | CONTRACT §7, §8 |
 | `edge-pdp` | binary `edge-pdp`; wiring, startup and shutdown order | CONTRACT §6, §7.4 |
 
