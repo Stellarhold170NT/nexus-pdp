@@ -181,7 +181,7 @@ mod tests {
                 record: "actor:1".into(),
                 action: OperationAction::Set,
                 value: None,
-                version: (now - age_millis) as u64,
+                version: (now - age_millis).cast_unsigned(),
             }],
         }
     }
@@ -200,7 +200,7 @@ mod tests {
         )
     }
 
-    fn purge_for(source: Arc<MemorySource>) -> Arc<RecordingPurge> {
+    fn purge_for(source: &Arc<MemorySource>) -> Arc<RecordingPurge> {
         Arc::new(RecordingPurge {
             source: source.clone(),
             through: Mutex::new(None),
@@ -210,7 +210,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_to_reclaim_before_anything_is_applied() {
         let source = Arc::new(MemorySource::new());
-        let purge = purge_for(source.clone());
+        let purge = purge_for(&source);
         let r = retention(
             FixedView {
                 applied: None,
@@ -230,7 +230,7 @@ mod tests {
         for p in 1..=5u64 {
             source.publish(tx(p, 4 * 3600 * 1000, now));
         }
-        let purge = purge_for(source.clone());
+        let purge = purge_for(&source);
         let r = retention(
             FixedView {
                 applied: Some(4),
@@ -253,7 +253,7 @@ mod tests {
         for p in 1..=5u64 {
             source.publish(tx(p, if p <= 2 { 4 * 3600 * 1000 } else { 60 * 1000 }, now));
         }
-        let purge = purge_for(source.clone());
+        let purge = purge_for(&source);
         let r = retention(
             FixedView {
                 applied: Some(4),
@@ -274,7 +274,7 @@ mod tests {
         for p in 1..=5u64 {
             source.publish(tx(p, 4 * 3600 * 1000, now));
         }
-        let purge = purge_for(source.clone());
+        let purge = purge_for(&source);
         let r = retention(
             FixedView {
                 applied: Some(2),
