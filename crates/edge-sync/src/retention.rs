@@ -62,6 +62,10 @@ impl<V: RetentionView + ?Sized, P: WalPurge + ?Sized> Retention<V, P> {
     /// applied position and the position the served database covers; the
     /// age check walks back from it so the newest change survives even
     /// when everything else qualifies (CONTRACT §8).
+    ///
+    /// # Errors
+    /// Returns the error of the applied-position view, of the change
+    /// source, or of the purge that failed.
     pub async fn run_once(&self, now_millis: i64) -> Result<u64, SyncError> {
         let applied = self.view.applied_position().await?;
         let covered = self.view.covered_through().await?;
@@ -102,7 +106,7 @@ impl<V: RetentionView + ?Sized, P: WalPurge + ?Sized> Retention<V, P> {
     async fn age_of(&self, position: u64, now_millis: i64) -> Result<Option<Duration>, SyncError> {
         let window = self.source.fetch(position, 1).await?;
         Ok(window.first().map(|tx| {
-            let age_millis = (now_millis - tx.timestamp_millis).max(0) as u64;
+            let age_millis = (now_millis - tx.timestamp_millis).max(0).cast_unsigned();
             Duration::from_millis(age_millis)
         }))
     }
@@ -116,8 +120,7 @@ impl<V: RetentionView + ?Sized, P: WalPurge + ?Sized> Retention<V, P> {
             }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+                .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
             match self.run_once(now).await {
                 Ok(removed) if removed > 0 => {
                     tracing::debug!(removed, "retention reclaimed applied changes");
