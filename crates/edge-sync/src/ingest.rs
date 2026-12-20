@@ -1,0 +1,331 @@
+//! Change ingest (CONTRACT §8): pulls transactions from the change source
+//! and applies them through the store with convergent merge, bounded by
+//! `EDGE_PARALLELISM` (CONTRACT §5.3). The PDP never applies a write of its
+//! own; everything it serves arrives through this path (ADR-006).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio::sync::Semaphore;
+
+use crate::source::ChangeSource;
+use crate::types::{ApplyOutcome, ChangeTransaction, SyncError};
+
+/// The write side of the sync path. `edge-store` implements it; the
+/// convergent-merge rules of CONTRACT §8 (strictly newer wins, atomic
+/// transactions, replays have no effect) are enforced in that one place.
+#[async_trait]
+pub trait ChangeApplier: Send + Sync {
+    /// Applies one transaction. Never fails on `Stale` or `Replayed`;
+    /// those are settled outcomes, not errors.
+    async fn apply(&self, tx: &ChangeTransaction) -> Result<ApplyOutcome, SyncError>;
+
+    /// The position of the last settled transaction, or `None` before the
+    /// first one. A reconnect resumes from here without re-fetching
+    /// (CONTRACT §8).
+    async fn applied_position(&self) -> Result<Option<u64>, SyncError>;
+}
+
+/// How much work one pass of [`Ingestor::catch_up_once`] settled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IngestSummary {
+    pub applied: u64,
+    pub stale: u64,
+    pub replayed: u64,
+    /// The last settled position after the pass, if any.
+    pub position: Option<u64>,
+}
+
+/// The ingest pipeline: source → apply → settled position.
+pub struct Ingestor<A: ChangeApplier + ?Sized, S: ChangeSource + ?Sized> {
+    applier: Arc<A>,
+    source: Arc<S>,
+    parallelism: usize,
+    poll_interval: Duration,
+    batch_limit: u32,
+}
+
+impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> Ingestor<A, S> {
+    /// `parallelism` is the `EDGE_PARALLELISM` bound of CONTRACT §5.3
+    /// (default 4); the floor of 1 keeps the pipeline usable if a
+    /// misconfiguration slips past validation.
+    pub fn new(
+        applier: Arc<A>,
+        source: Arc<S>,
+        parallelism: usize,
+        poll_interval: Duration,
+    ) -> Self {
+        Ingestor {
+            applier,
+            source,
+            parallelism: parallelism.max(1),
+            poll_interval,
+            batch_limit: 256,
+        }
+    }
+
+    /// One bounded pass: apply as many settled transactions as the batch
+    /// window allows. A hard failure stops the pass at the failed batch;
+    /// positions never advance past a transaction that did not settle.
+    pub async fn catch_up_once(&self) -> Result<IngestSummary, SyncError> {
+        let mut summary = IngestSummary::default();
+        let mut from = match self.applier.applied_position().await? {
+            Some(position) => position + 1,
+            None => 1,
+        };
+        loop {
+            let batch = self.source.fetch(from, self.batch_limit).await?;
+            if batch.is_empty() {
+                break;
+            }
+            let outcomes = self.apply_batch(&batch).await?;
+            for (tx, outcome) in batch.iter().zip(&outcomes) {
+                match outcome {
+                    ApplyOutcome::Applied => summary.applied += 1,
+                    ApplyOutcome::Stale => summary.stale += 1,
+                    ApplyOutcome::Replayed => summary.replayed += 1,
+                }
+                summary.position = Some(tx.position);
+            }
+            from = summary.position.map_or(from, |p| p + 1);
+            if batch.len() < self.batch_limit as usize {
+                break;
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Applies one batch concurrently; the semaphore bounds in-flight
+    /// transactions. The convergent merge makes the application
+    /// order-independent (CONTRACT §8), so out-of-order completion inside
+    /// a batch is safe; a hard error aborts the whole batch.
+    async fn apply_batch(
+        &self,
+        batch: &[ChangeTransaction],
+    ) -> Result<Vec<ApplyOutcome>, SyncError> {
+        let semaphore = Arc::new(Semaphore::new(self.parallelism));
+        let mut handles = Vec::with_capacity(batch.len());
+        for tx in batch {
+            let permit =
+                semaphore.clone().acquire_owned().await.map_err(|_| {
+                    SyncError::Apply("ingest semaphore closed while applying".into())
+                })?;
+            let applier = self.applier.clone();
+            let tx = tx.clone();
+            handles.push(tokio::spawn(async move {
+                let outcome = applier.apply(&tx).await;
+                drop(permit);
+                (tx.position, outcome)
+            }));
+        }
+        let mut outcomes = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let (position, outcome) = handle
+                .await
+                .map_err(|join| SyncError::Apply(format!("ingest task failed: {join}")))?;
+            outcomes
+                .push(outcome.map_err(|e| SyncError::Apply(format!("position {position}: {e}")))?);
+        }
+        Ok(outcomes)
+    }
+
+    /// Runs until `shutdown` closes, catching up once per poll interval.
+    /// Reports every pass at debug level; the health reporting and the
+    /// stale-episode transitions belong to the caller that owns the
+    /// shared state (ADR-007).
+    pub async fn run(self: Arc<Self>, shutdown: tokio::sync::watch::Receiver<bool>) {
+        let mut shutdown = shutdown;
+        loop {
+            if *shutdown.borrow_and_update() {
+                break;
+            }
+            match self.catch_up_once().await {
+                Ok(summary) if summary.position.is_some() => {
+                    tracing::debug!(
+                        applied = summary.applied,
+                        stale = summary.stale,
+                        replayed = summary.replayed,
+                        position = ?summary.position,
+                        "ingest pass settled transactions"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "ingest pass failed; retrying");
+                }
+            }
+            // Sleep for the interval, or wake early on shutdown.
+            let _ = tokio::time::timeout(self.poll_interval, shutdown.changed()).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::MemorySource;
+    use crate::types::{ChangeOperation, OperationAction, TransactionId};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    /// A store stand-in that applies the convergent merge per record:
+    /// a write lands only if strictly newer than the stored version.
+    #[derive(Default)]
+    struct RecordingStore {
+        records: Mutex<BTreeMap<String, u64>>,
+        position: Mutex<Option<u64>>,
+        seen: Mutex<Vec<u64>>,
+    }
+
+    #[async_trait]
+    impl ChangeApplier for RecordingStore {
+        async fn apply(&self, tx: &ChangeTransaction) -> Result<ApplyOutcome, SyncError> {
+            let mut seen = self.seen.lock().unwrap();
+            if seen.contains(&tx.position) {
+                return Ok(ApplyOutcome::Replayed);
+            }
+            let mut records = self.records.lock().unwrap();
+            let mut any_applied = false;
+            for op in &tx.operations {
+                let stored = records.get(&op.record).copied().unwrap_or(0);
+                match op.action {
+                    OperationAction::Set if op.version > stored => {
+                        records.insert(op.record.clone(), op.version);
+                        any_applied = true;
+                    }
+                    OperationAction::Delete if op.version > stored => {
+                        records.remove(&op.record);
+                        any_applied = true;
+                    }
+                    _ => {}
+                }
+            }
+            seen.push(tx.position);
+            *self.position.lock().unwrap() = Some(tx.position);
+            Ok(if any_applied {
+                ApplyOutcome::Applied
+            } else {
+                ApplyOutcome::Stale
+            })
+        }
+
+        async fn applied_position(&self) -> Result<Option<u64>, SyncError> {
+            Ok(*self.position.lock().unwrap())
+        }
+    }
+
+    fn tx(position: u64, version: u64, record: &str) -> ChangeTransaction {
+        ChangeTransaction {
+            transaction_id: TransactionId(format!("t{position}")),
+            position,
+            timestamp_millis: version as i64,
+            operations: vec![ChangeOperation {
+                record: record.into(),
+                action: OperationAction::Set,
+                value: Some(serde_json::json!({"v": version})),
+                version,
+            }],
+        }
+    }
+
+    fn ingestor(
+        store: Arc<RecordingStore>,
+        source: Arc<MemorySource>,
+    ) -> Ingestor<RecordingStore, MemorySource> {
+        Ingestor::new(store, source, 4, Duration::from_millis(10))
+    }
+
+    #[tokio::test]
+    async fn applies_the_whole_window_in_order() {
+        let store = Arc::new(RecordingStore::default());
+        let source = Arc::new(MemorySource::new());
+        for p in 1..=5u64 {
+            source.publish(tx(p, 1_000 + p, "actor:1"));
+        }
+        let summary = ingestor(store.clone(), source.clone())
+            .catch_up_once()
+            .await
+            .unwrap();
+        assert_eq!(summary.applied, 5);
+        assert_eq!(summary.position, Some(5));
+        assert_eq!(store.applied_position().await.unwrap(), Some(5));
+    }
+
+    #[tokio::test]
+    async fn resumes_from_the_applied_position() {
+        let store = Arc::new(RecordingStore::default());
+        let source = Arc::new(MemorySource::new());
+        for p in 1..=3u64 {
+            source.publish(tx(p, 1_000 + p, "actor:1"));
+        }
+        ingestor(store.clone(), source.clone())
+            .catch_up_once()
+            .await
+            .unwrap();
+        source.publish(tx(4, 1_004, "actor:1"));
+        let summary = ingestor(store.clone(), source.clone())
+            .catch_up_once()
+            .await
+            .unwrap();
+        assert_eq!(summary.applied, 1);
+        assert_eq!(summary.position, Some(4));
+    }
+
+    #[tokio::test]
+    async fn replays_settle_without_effect() {
+        let store = Arc::new(RecordingStore::default());
+        let source = Arc::new(MemorySource::new());
+        for p in 1..=3u64 {
+            source.publish(tx(p, 1_000 + p, "actor:1"));
+        }
+        ingestor(store.clone(), source.clone())
+            .catch_up_once()
+            .await
+            .unwrap();
+        // Wind the store's position bookkeeping back to 1 while positions
+        // 1 and 2 are already settled: the stream replays 2, which must
+        // settle as Replayed, and 3, whose record version is already
+        // stored, which must settle as Stale. Neither has an effect.
+        *store.position.lock().unwrap() = Some(1);
+        store.seen.lock().unwrap().truncate(2);
+        let records_before = store.records.lock().unwrap().clone();
+        let summary = ingestor(store.clone(), source.clone())
+            .catch_up_once()
+            .await
+            .unwrap();
+        assert_eq!(summary.replayed, 1);
+        assert_eq!(summary.stale, 1);
+        assert_eq!(summary.applied, 0);
+        assert_eq!(summary.position, Some(3));
+        assert_eq!(*store.records.lock().unwrap(), records_before);
+    }
+
+    #[tokio::test]
+    async fn convergent_merge_drops_older_versions() {
+        let store = Arc::new(RecordingStore::default());
+        let source = Arc::new(MemorySource::new());
+        // Position 2 carries an older record version than position 1; the
+        // convergent merge must keep the newer value.
+        source.publish(tx(1, 2_000, "actor:1"));
+        source.publish(tx(2, 1_000, "actor:1"));
+        let summary = ingestor(store.clone(), source.clone())
+            .catch_up_once()
+            .await
+            .unwrap();
+        assert_eq!(summary.applied, 1);
+        assert_eq!(summary.stale, 1);
+        assert_eq!(
+            *store.records.lock().unwrap().get("actor:1").unwrap(),
+            2_000
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_stream_is_a_quiet_pass() {
+        let store = Arc::new(RecordingStore::default());
+        let source = Arc::new(MemorySource::new());
+        let summary = ingestor(store, source).catch_up_once().await.unwrap();
+        assert_eq!(summary, IngestSummary::default());
+    }
+}

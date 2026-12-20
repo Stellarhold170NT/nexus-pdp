@@ -1,0 +1,38 @@
+//! The sync path (CONTRACT §1, §7, §8): the NATS leaf link, the durable
+//! local change stream, change ingest with convergent merge, the gap
+//! detector, the rebuild orchestrator, cold start, retention, and the
+//! offline boot rules.
+//!
+//! The crate owns the path from the control plane to the embedded
+//! database; `edge-store` executes the writes (ADR-006), and readiness
+//! reporting goes through the one state owner of `edge-health` (ADR-007).
+//! The path and the request path meet only at the embedded database; sync
+//! never blocks a decision (CONTRACT §1).
+
+pub mod coldstart;
+pub mod detector;
+pub mod ingest;
+pub mod offline;
+pub mod rebuild;
+pub mod retention;
+pub mod source;
+pub mod types;
+
+pub use coldstart::{
+    assemble, parse_envelope, payload_sha256, verify_payload, SnapshotChunk, SnapshotEnvelope,
+};
+pub use detector::{detect, Gap, GapDetector};
+pub use ingest::{ChangeApplier, IngestSummary, Ingestor};
+pub use offline::{
+    evaluate_offline_start, ActiveMarker, FreshMarker, OfflineInput, OfflineVerdict,
+    ReconnectBackoff, ServeCap, SignupRecord, StopReason, HEAL_INACTIVITY, HEAL_WARM_WINDOW,
+};
+pub use rebuild::{
+    required_free_bytes, GenerationBuilder, GenerationSwapper, RebuildDetail, RebuildOrchestrator,
+    RebuildOutcome, RebuildReporter,
+};
+pub use retention::{Retention, RetentionView, WalPurge};
+pub use source::{ChangeSource, MemorySource};
+pub use types::{
+    ApplyOutcome, ChangeOperation, ChangeTransaction, OperationAction, SyncError, TransactionId,
+};
