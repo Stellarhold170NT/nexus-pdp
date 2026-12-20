@@ -45,6 +45,7 @@ pub struct DecisionCache {
 }
 
 impl DecisionCache {
+    #[must_use]
     pub fn new(settings: CacheSettings) -> Self {
         DecisionCache {
             settings,
@@ -98,7 +99,7 @@ impl DecisionCache {
 
 /// The cache key of one decision: a kind tag plus a hash of the exact OPA
 /// input (query, `stale_seconds`, `use_debugger`), so an entry computed
-/// under one staleness condition never serves another. `std`'s SipHash with
+/// under one staleness condition never serves another. `std`'s `SipHash` with
 /// fixed keys is deterministic across restarts; the entry bound keeps a
 /// collision's blast radius at one stale decision.
 pub(crate) fn cache_key(kind: &str, payload: &serde_json::Value) -> String {
@@ -114,7 +115,7 @@ mod tests {
     use serde_json::json;
 
     fn value(n: u64) -> serde_json::Value {
-        serde_json::json!({ "allow": n % 2 == 0 })
+        serde_json::json!({ "allow": n.is_multiple_of(2) })
     }
 
     #[test]
