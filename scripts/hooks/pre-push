@@ -1,0 +1,33 @@
+#!/bin/sh
+# pre-push quality gates. Install: cp scripts/hooks/pre-push .git/hooks/pre-push
+# G1 - secret scan, fail-closed. G4 - every pushed commit carries a trace trailer.
+set -e
+ROOT=$(git rev-parse --show-toplevel)
+GITLEAKS=""
+for c in /root/lab/gitleaks /usr/local/bin/gitleaks /usr/bin/gitleaks; do
+  if [ -x "$c" ]; then GITLEAKS="$c"; break; fi
+done
+if [ -z "$GITLEAKS" ]; then
+  echo 'G1 gitleaks binary not found - refusing push (fail-closed)'
+  exit 1
+fi
+if ! "$GITLEAKS" detect --source "$ROOT" --config "$ROOT/.gitleaks.toml" --redact --exit-code 1 --no-banner; then
+  echo 'G1 secret scan FAILED - push refused'
+  exit 1
+fi
+ZERO=0000000000000000000000000000000000000000
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$local_sha" = "$ZERO" ]; then continue; fi
+  if [ "$remote_sha" = "$ZERO" ]; then
+    shas=$(git rev-list $local_sha)
+  else
+    shas=$(git rev-list $remote_sha..$local_sha)
+  fi
+  for sha in $shas; do
+    if ! git log -1 --format=%B "$sha" | grep -q 'Ledger-Item:'; then
+      echo "G4 commit $sha missing trace trailer - push refused"
+      exit 1
+    fi
+  done
+done
+echo 'pre-push gates passed (G1 secrets, G4 trace)'

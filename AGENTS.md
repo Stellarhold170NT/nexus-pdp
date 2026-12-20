@@ -15,7 +15,7 @@ Normative contracts live under `docs/`; freshness is enforced by the `.vanguard/
 ## Invariants
 
 - Never hand-edit `.vanguard/vanguard.lock`; attestations are produced only by `vanguard observe` after a real review, and each invocation needs an explicit approval for that exact run. Prior approval never carries over.
-- Never commit secrets, private endpoints, or internal operational logs. `gitleaks` runs fail-closed locally (pre-push) and in CI.
+- Never commit secrets, private endpoints, or internal operational logs. `gitleaks` runs fail-closed locally (pre-push) and in CI. Install the hook once per clone: cp scripts/hooks/pre-push .git/hooks/pre-push (it enforces the secret scan and the trace trailer on every push).
 - Every commit carries a traceability trailer linking it to a work item (`Ledger-Item: item-id`); the CI `trace` job enforces it from the governance baseline onward.
 - Documentation changes accompany behavior changes in the same commit; the vanguard watches will flag drift otherwise.
 - Internal-process vocabulary (worker roles, work-item codes, phase nicknames, orchestration commands) must never appear in tracked files. The CI `purity` job enforces this.
