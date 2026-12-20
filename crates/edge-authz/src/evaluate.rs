@@ -76,21 +76,18 @@ pub(crate) async fn run_allowed(
         .send("v1/data/permit/root", input.clone(), state.decision_timeout)
         .await;
     match body {
-        Ok(body) => match body.get("result") {
+        Ok(body) => if let Some(result) = body.get("result") {
             // The policy answered; the replaced code base deserialized the
             // result into the decision shape.
-            Some(result) => {
-                let decision: AllowedResult = serde_json::from_value(result.clone())
-                    .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-                cache_store(state, &key, &decision);
-                Ok(decision)
-            }
+            let decision: AllowedResult = serde_json::from_value(result.clone())
+                .map_err(|err| ApiError::parse_opa(err.to_string()))?;
+            cache_store(state, &key, &decision);
+            Ok(decision)
+        } else {
             // No `result`: the ABAC shape (R10) or a data query that failed
             // its deadline (R15) — the normal deny, distinguished in logs.
-            None => {
-                tracing::warn!("Failed to query OPA: no result in the answer; returning the normal deny");
-                Ok(AllowedResult::deny())
-            }
+            tracing::warn!("Failed to query OPA: no result in the answer; returning the normal deny");
+            Ok(AllowedResult::deny())
         },
         Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
         Err(err) => Err(ApiError::from(err)),
@@ -116,20 +113,17 @@ pub(crate) async fn run_bulk(
         .send("v1/data/permit/bulk", input.clone(), state.decision_timeout)
         .await;
     match body {
-        Ok(body) => match body.get("result").and_then(|result| result.get("allow")) {
-            Some(allow) => {
-                let decisions: Vec<AllowedResult> = serde_json::from_value(allow.clone())
-                    .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-                cache_store(state, &key, &decisions);
-                Ok(decisions)
-            }
-            None => {
-                tracing::warn!(
-                    "Failed to query OPA: no bulk result in the answer; denying {} checks",
-                    checks.len()
-                );
-                Ok(vec![AllowedResult::deny(); checks.len()])
-            }
+        Ok(body) => if let Some(allow) = body.get("result").and_then(|result| result.get("allow")) {
+            let decisions: Vec<AllowedResult> = serde_json::from_value(allow.clone())
+                .map_err(|err| ApiError::parse_opa(err.to_string()))?;
+            cache_store(state, &key, &decisions);
+            Ok(decisions)
+        } else {
+            tracing::warn!(
+                "Failed to query OPA: no bulk result in the answer; denying {} checks",
+                checks.len()
+            );
+            Ok(vec![AllowedResult::deny(); checks.len()])
         },
         Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
         Err(err) => Err(ApiError::from(err)),
@@ -157,18 +151,15 @@ pub(crate) async fn run_user_permissions(
     match body {
         Ok(body) => {
             let empty = HashMap::new();
-            match body.get("result").and_then(|result| result.get("permissions")) {
-                Some(permissions) => {
-                    let map: HashMap<String, UserPermissionsResult> =
-                        serde_json::from_value(permissions.clone())
-                            .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-                    cache_store(state, &key, &map);
-                    Ok(map)
-                }
-                None => {
-                    tracing::debug!("No 'permissions' field found in the OPA result");
-                    Ok(empty)
-                }
+            if let Some(permissions) = body.get("result").and_then(|result| result.get("permissions")) {
+                let map: HashMap<String, UserPermissionsResult> =
+                    serde_json::from_value(permissions.clone())
+                        .map_err(|err| ApiError::parse_opa(err.to_string()))?;
+                cache_store(state, &key, &map);
+                Ok(map)
+            } else {
+                tracing::debug!("No 'permissions' field found in the OPA result");
+                Ok(empty)
             }
         }
         Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
