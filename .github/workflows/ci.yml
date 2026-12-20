@@ -75,7 +75,7 @@ jobs:
             sleep 10
           done
           curl -fSL -o vanguard.sha256 https://github.com/vanguard-lint/vanguard-spec/releases/download/v0.5.2/vanguard-0.5.2-linux-amd64.sha256
-          sha256sum -c vanguard.sha256
+          sha256sum vanguard | grep -q 54c8f5a24bff46cb376e428097a83815b7dbce59a7b27d34dfa585bd3a1d9864
           chmod +x vanguard
       - name: vanguard check
         run: ./vanguard check --strict --show-drift --format text
