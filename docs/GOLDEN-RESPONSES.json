@@ -2,9 +2,9 @@
   "schema": 1,
   "captured_at": "2026-12-19T17:35:00Z",
   "captured_by": "static analysis of the reference container image",
-  "scope": "permitio/nexus-pdp:0.8.4 baseline footprint + boot attempts",
+  "scope": "the reference container image 0.8.4 baseline footprint + boot attempts",
   "image": {
-    "name": "permitio/nexus-pdp",
+    "name": "the reference container image",
     "tag": "0.8.4",
     "image_id": "sha256:097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45",
     "size_bytes": 262144000,
@@ -321,7 +321,7 @@
   "boot_attempts": [
     {
       "variant_id": "v1-raw-permit-key",
-      "command": "docker run --name nx-real --privileged --user root -p 17000:7000 -p 17001:7001 -e PDP_API_KEY=$(cat $PERMIT_KEY_FILE) -e EDGE_LOG_FORMAT=json -e RUST_LOG=info permitio/nexus-pdp:0.8.4",
+      "command": "docker run --name nx-real --privileged --user root -p 17000:7000 -p 17001:7001 -e PDP_API_KEY=$(cat $PERMIT_KEY_FILE) -e EDGE_LOG_FORMAT=json -e RUST_LOG=info $REFERENCE_IMAGE",
       "exit_code": 1,
       "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY is not valid base64: Invalid padding",
       "interpretation": "$PERMIT_KEY_FILE is a Permit environment API key (raw `permit_key_...`); PDP_API_KEY must be the base64 BootstrapCredsBundle from the dashboard's 'Copy Nexus PDP API Key'."
@@ -335,7 +335,7 @@
     },
     {
       "variant_id": "v3-project-key-exchange",
-      "command": "docker run --privileged --user root -e PDP_PROJECT_API_KEY=$(cat $PERMIT_KEY_FILE) -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io permitio/nexus-pdp:0.8.4",
+      "command": "docker run --privileged --user root -e PDP_PROJECT_API_KEY=$(cat $PERMIT_KEY_FILE) -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io $REFERENCE_IMAGE",
       "exit_code": 1,
       "last_log_line": "configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead",
       "interpretation": "$PERMIT_KEY_FILE is an environment API key, not a project/org key. Permit API was reached (HTTP 400 reply) so the network path is open."
@@ -356,7 +356,7 @@
     },
     {
       "variant_id": "v6-offline-base64-wrap",
-      "command": "docker run --name nx-real --privileged -p 17000:7000 -p 17001:7001 --env-file /tmp/pdp-key.env -e PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true -e PDP_SIGNUP_RECORD_MAX_AGE_SECS=604800 permitio/nexus-pdp:0.8.4",
+      "command": "docker run --name nx-real --privileged -p 17000:7000 -p 17001:7001 --env-file /tmp/pdp-key.env -e PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true -e PDP_SIGNUP_RECORD_MAX_AGE_SECS=604800 $REFERENCE_IMAGE",
       "env_file_contents": "PDP_API_KEY=$(python3 -c 'import base64,json; print(base64.b64encode(json.dumps({\"environment_api_key\": open(\"$PERMIT_KEY_FILE\").read().strip()}).encode()).decode())')",
       "exit_code": 1,
       "exit_duration_ms": 40,
@@ -383,28 +383,28 @@
     },
     {
       "variant_id": "v7-dev-fake-project-key",
-      "command": "docker run --rm --privileged --network=host -e PDP_PROJECT_API_KEY=<raw $PERMIT_KEY_FILE> -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io permitio/nexus-pdp:0.8.4 --dev-fake-data-plane",
+      "command": "docker run --rm --privileged --network=host -e PDP_PROJECT_API_KEY=<raw $PERMIT_KEY_FILE> -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io $REFERENCE_IMAGE --dev-fake-data-plane",
       "exit_code": 1,
       "last_log_line": "configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead",
       "interpretation": "Reached Permit API (HTTP 400 from key-exchange); proves --dev-fake-data-plane does NOT skip identity establishment."
     },
     {
       "variant_id": "v8-jwt-2-segments",
-      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of {account_pub,bootstrap_user_jwt='<2-segments>',bootstrap_user_seed, nats_url}> permitio/nexus-pdp:0.8.4",
+      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of {account_pub,bootstrap_user_jwt='<2-segments>',bootstrap_user_seed, nats_url}> $REFERENCE_IMAGE",
       "exit_code": 1,
       "last_log_line": "configuration error: resolve identity: PDP_API_KEY bundle's bootstrap_user_jwt is unusable: expected 3 dot-separated JWT segments, found 2",
       "interpretation": "Bundle decoder accepted base64 + JSON; the JWT validator requires exactly 3 segments."
     },
     {
       "variant_id": "v9-jwt-name-no-prefix",
-      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of {account_pub,bootstrap_user_jwt name='x', bootstrap_user_seed, nats_url}> permitio/nexus-pdp:0.8.4",
+      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of {account_pub,bootstrap_user_jwt name='x', bootstrap_user_seed, nats_url}> $REFERENCE_IMAGE",
       "exit_code": 1,
       "last_log_line": "configuration error: resolve identity: PDP_API_KEY bundle's bootstrap_user_jwt is unusable: JWT 'name' claim \"x\" does not have the expected 'bootstrap-' prefix",
       "interpretation": "JWT payload.name must start with 'bootstrap-'."
     },
     {
       "variant_id": "v10-valid-shape-bundle-dev-fake",
-      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of full valid-shape bundle: account_pub='0'*64, bootstrap_user_jwt=<3-segment with name='bootstrap-deadbeef'>, bootstrap_user_seed=<58-char SU... nkey>, nats_url='nats://hub.example.com:4222'> permitio/nexus-pdp:0.8.4 --dev-fake-data-plane",
+      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of full valid-shape bundle: account_pub='0'*64, bootstrap_user_jwt=<3-segment with name='bootstrap-deadbeef'>, bootstrap_user_seed=<58-char SU... nkey>, nats_url='nats://hub.example.com:4222'> $REFERENCE_IMAGE --dev-fake-data-plane",
       "exit_code": 1,
       "last_log_line": "configuration error: establish identity: the hub is unreachable: opal.signup round trip failed: DNS error: failed to lookup address information: No address associated with hostname; not booting offline: only the real data plane boots offline",
       "interpretation": "Bundle schema fully passes validation; signup now dials bundle.nats_url (hub.example.com) for identity. Confirms required schema: account_pub + bootstrap_user_jwt (3-segment, name='bootstrap-<hex>') + bootstrap_user_seed (58-char SU... NKEY) + nats_url."
@@ -452,7 +452,7 @@
   },
   "previous_run_captured_at": "2026-12-19T16:54:00Z",
   "cli_help": {
-    "command": "docker run --rm --privileged permitio/nexus-pdp:0.8.4 --help",
+    "command": "docker run --rm --privileged $REFERENCE_IMAGE --help",
     "output": "Run the Edge PDP\n\nUsage: edge-pdp run [OPTIONS]\n\nOptions:\n      --dev-fake-data-plane\n          Development only: fake the hub-dependent data-plane pipeline components healthy (and skip spawning\n          the supervised children) so the binary can reach readiness without a NATS hub / cloud responder.\n          Never use in production.\n\n          Deliberately argv-only, no `env(...)` binding: an env var can be set by a chart typo or a stray\n          operator override without anyone touching the container's command line. Requiring an explicit\n          `--dev-fake-data-plane` argument makes enabling this a deployment change, not a value a config\n          map can flip silently.\n\n  -h, --help\n          Print help (see a summary with '-h')\n"
   },
   "schema_discovery_note": {

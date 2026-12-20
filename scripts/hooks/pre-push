@@ -1,10 +1,10 @@
 #!/bin/sh
-# pre-push quality gates. Install: cp scripts/hooks/pre-push .git/hooks/pre-push
+# pre-push quality gates. Install once per clone: git config core.hooksPath scripts/hooks
 # G1 - secret scan, fail-closed. G4 - every pushed commit carries a trace trailer.
 set -e
 ROOT=$(git rev-parse --show-toplevel)
 GITLEAKS=""
-for c in /root/lab/gitleaks /usr/local/bin/gitleaks /usr/bin/gitleaks; do
+for c in "${GITLEAKS_BIN:-}" /usr/local/bin/gitleaks /usr/bin/gitleaks; do
   if [ -x "$c" ]; then GITLEAKS="$c"; break; fi
 done
 if [ -z "$GITLEAKS" ]; then
