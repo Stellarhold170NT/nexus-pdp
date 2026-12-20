@@ -981,6 +981,10 @@ dependencies = [
 [[package]]
 name = "edge-auth"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "subtle",
+]
 
 [[package]]
 name = "edge-authz"
