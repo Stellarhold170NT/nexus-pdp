@@ -9,9 +9,9 @@ watches:
 
 # Old PDP map: permitio/PDP -> Nexus PDP
 
-Repo: `/root/lab/src/PDP` (clone of `permitio/PDP`, the container PDP image `permitio/pdp-v2`). Target: `permitio/nexus-pdp:0.8.4`, contract in [CONTRACT.md](CONTRACT.md).
+Repo: the upstream working copy (clone of `permitio/PDP`, the container PDP image `permitio/pdp-v2`). Target: `permitio/nexus-pdp:0.8.4`, contract in [CONTRACT.md](CONTRACT.md).
 
-This map reads the real code. Every code claim cites `file:line` inside `/root/lab/src/PDP`; doc claims cite [S1]-[S4] (Sources).
+This map reads the real code. Every code claim cites `file:line` inside the upstream working copy; doc claims cite [S1]-[S4] (Sources).
 
 ## Language, entrypoint, process model
 

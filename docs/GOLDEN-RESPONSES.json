@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "captured_at": "2026-12-19T17:35:00Z",
-  "captured_by": "reverse-engineering of the reference image (run-2)",
+  "captured_by": "static analysis of the reference container image",
   "scope": "permitio/nexus-pdp:0.8.4 baseline footprint + boot attempts",
   "image": {
     "name": "permitio/nexus-pdp",
@@ -42,7 +42,7 @@
   },
   "binaries": {
     "edge-pdp": {
-      "path": "/root/lab/recon/usr/local/bin/edge-pdp",
+      "path": "image:usr/local/bin/edge-pdp",
       "size_bytes": 129884000,
       "format": "ELF64 little-endian x86-64",
       "sha256": "564acb0e2a983e1446101bce9d00c591fe092ae60b0da81b90c1725ee3e66d00",
@@ -50,25 +50,25 @@
       "revision_in_binary": "25c4dfcf905b02044a3788f71df00ddab855de0a",
       "rustc_version": "1.98.1 (48a229cea 2026-09-01)",
       "clang_version": "22.1.0-rc2",
-      "verification": "strings -n 4 /root/lab/recon/usr/local/bin/edge-pdp | grep -E '0\\.8\\.4\\+[0-9a-f]+'"
+      "verification": "strings -n 4 image:usr/local/bin/edge-pdp | grep -E '0\\.8\\.4\\+[0-9a-f]+'"
     },
     "opa": {
-      "path": "/root/lab/recon/usr/local/bin/opa",
+      "path": "image:usr/local/bin/opa",
       "size_bytes": 76649092,
       "sha256": "80da53ea6a7cc0bca3e7b9b1e058799b17d1206a6dcd139145744f17abdff4e5",
       "version_output": "Version: 1.14.1\nBuild Commit: c7582cc7f2b483eb8b7f995f2e084ae46b037889\nBuild Timestamp: 2026-11-23T16:16:30Z\nBuild Hostname: \nGo Version: go1.26.11",
-      "verification": "/root/lab/recon/usr/local/bin/opa version"
+      "verification": "image:usr/local/bin/opa version"
     },
     "nats-server": {
-      "path": "/root/lab/recon/usr/local/bin/nats-server",
+      "path": "image:usr/local/bin/nats-server",
       "size_bytes": 19117749,
       "sha256": "c1a56aca1f0210120dd816a345a7da7561ad0adee9bcac59e1be5d7d111031f2",
       "version_output": "nats-server: v2.15.3",
-      "verification": "/root/lab/recon/usr/local/bin/nats-server --version"
+      "verification": "image:usr/local/bin/nats-server --version"
     }
   },
   "routes_found_in_binary": {
-    "_command": "strings -n 4 /root/lab/recon/usr/local/bin/edge-pdp | grep -E '^/' | sort -u",
+    "_command": "strings -n 4 image:usr/local/bin/edge-pdp | grep -E '^/' | sort -u",
     "present": [
       "/allowed",
       "/user-permissions",
@@ -107,7 +107,7 @@
     ]
   },
   "env_vars_found_in_binary": {
-    "_command": "strings -n 4 /root/lab/recon/usr/local/bin/edge-pdp | grep -oE '(PDP|EDGE)_[A-Z_]+' | sort -u",
+    "_command": "strings -n 4 image:usr/local/bin/edge-pdp | grep -oE '(PDP|EDGE)_[A-Z_]+' | sort -u",
     "count_unique": 111,
     "subsets": {
       "credentials": [
@@ -321,28 +321,28 @@
   "boot_attempts": [
     {
       "variant_id": "v1-raw-permit-key",
-      "command": "docker run --name nx-real --privileged --user root -p 17000:7000 -p 17001:7001 -e PDP_API_KEY=$(cat /root/lab/.permit-key) -e EDGE_LOG_FORMAT=json -e RUST_LOG=info permitio/nexus-pdp:0.8.4",
+      "command": "docker run --name nx-real --privileged --user root -p 17000:7000 -p 17001:7001 -e PDP_API_KEY=$(cat $PERMIT_KEY_FILE) -e EDGE_LOG_FORMAT=json -e RUST_LOG=info permitio/nexus-pdp:0.8.4",
       "exit_code": 1,
       "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY is not valid base64: Invalid padding",
-      "interpretation": "/root/lab/.permit-key is a Permit environment API key (raw `permit_key_...`); PDP_API_KEY must be the base64 BootstrapCredsBundle from the dashboard's 'Copy Nexus PDP API Key'."
+      "interpretation": "$PERMIT_KEY_FILE is a Permit environment API key (raw `permit_key_...`); PDP_API_KEY must be the base64 BootstrapCredsBundle from the dashboard's 'Copy Nexus PDP API Key'."
     },
     {
       "variant_id": "v2-base64-wrapped-permit-key",
-      "command": "python3 -c 'import base64; print(base64.b64encode(open(\"/root/lab/.permit-key\",\"rb\").read().strip()).decode())' | xargs -I {} docker run -e PDP_API_KEY={} ...",
+      "command": "python3 -c 'import base64; print(base64.b64encode(open(\"$PERMIT_KEY_FILE\",\"rb\").read().strip()).decode())' | xargs -I {} docker run -e PDP_API_KEY={} ...",
       "exit_code": 1,
       "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: expected value at line 1 column 1",
       "interpretation": "base64(API_key) is not the BootstrapCredsBundle shape."
     },
     {
       "variant_id": "v3-project-key-exchange",
-      "command": "docker run --privileged --user root -e PDP_PROJECT_API_KEY=$(cat /root/lab/.permit-key) -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io permitio/nexus-pdp:0.8.4",
+      "command": "docker run --privileged --user root -e PDP_PROJECT_API_KEY=$(cat $PERMIT_KEY_FILE) -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io permitio/nexus-pdp:0.8.4",
       "exit_code": 1,
       "last_log_line": "configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead",
-      "interpretation": "/root/lab/.permit-key is an environment API key, not a project/org key. Permit API was reached (HTTP 400 reply) so the network path is open."
+      "interpretation": "$PERMIT_KEY_FILE is an environment API key, not a project/org key. Permit API was reached (HTTP 400 reply) so the network path is open."
     },
     {
       "variant_id": "v4-offline-mode-raw-key",
-      "command": "docker run -e PDP_API_KEY=$(cat /root/lab/.permit-key) -e PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true ...",
+      "command": "docker run -e PDP_API_KEY=$(cat $PERMIT_KEY_FILE) -e PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true ...",
       "exit_code": 1,
       "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY is not valid base64: Invalid padding",
       "interpretation": "Offline mode does not relax the PDP_API_KEY base64-format check."
@@ -357,7 +357,7 @@
     {
       "variant_id": "v6-offline-base64-wrap",
       "command": "docker run --name nx-real --privileged -p 17000:7000 -p 17001:7001 --env-file /tmp/pdp-key.env -e PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true -e PDP_SIGNUP_RECORD_MAX_AGE_SECS=604800 permitio/nexus-pdp:0.8.4",
-      "env_file_contents": "PDP_API_KEY=$(python3 -c 'import base64,json; print(base64.b64encode(json.dumps({\"environment_api_key\": open(\"/root/lab/.permit-key\").read().strip()}).encode()).decode())')",
+      "env_file_contents": "PDP_API_KEY=$(python3 -c 'import base64,json; print(base64.b64encode(json.dumps({\"environment_api_key\": open(\"$PERMIT_KEY_FILE\").read().strip()}).encode()).decode())')",
       "exit_code": 1,
       "exit_duration_ms": 40,
       "probed_endpoints_during_window": [
@@ -383,7 +383,7 @@
     },
     {
       "variant_id": "v7-dev-fake-project-key",
-      "command": "docker run --rm --privileged --network=host -e PDP_PROJECT_API_KEY=<raw /root/lab/.permit-key> -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io permitio/nexus-pdp:0.8.4 --dev-fake-data-plane",
+      "command": "docker run --rm --privileged --network=host -e PDP_PROJECT_API_KEY=<raw $PERMIT_KEY_FILE> -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io permitio/nexus-pdp:0.8.4 --dev-fake-data-plane",
       "exit_code": 1,
       "last_log_line": "configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead",
       "interpretation": "Reached Permit API (HTTP 400 from key-exchange); proves --dev-fake-data-plane does NOT skip identity establishment."
@@ -447,7 +447,7 @@
       "auth_header": "Bearer permit_key_nXvt...srTQ (raw env key, value redacted)",
       "status_code": 200,
       "response_body": "{\"organization_id\":\"1c42cdd96a4e4e5d83ab1db54a7766c8\",\"project_id\":\"a9f519fcf184493e918b9e096b14ec61\",\"environment_id\":\"80e43af3de984ffcb662f61dd531ca52\"}",
-      "interpretation": "Confirms raw /root/lab/.permit-key is a Permit environment API key (not an Edge PDP key). The Edge PDP API requires a bootstrap bundle with `account_pub`/`user_jwt`/`nats_url` minted via the Permit UI Edge PDP panel (the edge hits GET /v2/pdps/edge-key on key exchange)."
+      "interpretation": "Confirms raw $PERMIT_KEY_FILE is a Permit environment API key (not an Edge PDP key). The Edge PDP API requires a bootstrap bundle with `account_pub`/`user_jwt`/`nats_url` minted via the Permit UI Edge PDP panel (the edge hits GET /v2/pdps/edge-key on key exchange)."
     }
   },
   "previous_run_captured_at": "2026-12-19T16:54:00Z",

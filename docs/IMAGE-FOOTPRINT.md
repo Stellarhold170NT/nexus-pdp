@@ -11,10 +11,10 @@ watches:
 
 # IMAGE-FOOTPRINT — permitio/nexus-pdp:0.8.4
 
-Attested by: reverse-engineering of the reference image
+Attested by: static analysis of the reference container image
 Captured: 2026-12-19
 Source artifact: `permitio/nexus-pdp:0.8.4` (sha256 `097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45`, 250 MB)
-Verified binaries: `/root/lab/recon/usr/local/bin/{edge-pdp,opa,nats-server}` (extracted from the same image)
+Verified binaries: `image:usr/local/bin/{edge-pdp,opa,nats-server}` (extracted from the same image)
 
 This document is the baseline the rebuild is diffed against. Every claim is backed by a command and its output (see `GOLDEN-RESPONSES.json` for the raw captures).
 
@@ -66,7 +66,7 @@ SHA-256 of each binary is recorded in `GOLDEN-RESPONSES.json`.
 
 ## 3. Routes discovered in the binary
 
-Found via `strings -n 4 /root/lab/recon/usr/local/bin/edge-pdp | grep -E '^/' | sort -u`. Counts are occurrences in the binary string table (a proxy for how heavily the route is wired into code paths).
+Found via `strings -n 4 image:usr/local/bin/edge-pdp | grep -E '^/' | sort -u`. Counts are occurrences in the binary string table (a proxy for how heavily the route is wired into code paths).
 
 | Route | Count | Public/Internal | Bearer required | Source of parity claim |
 |---|---:|---|---|---|
@@ -140,11 +140,11 @@ The binary string table contains path markers and library symbols that confirm t
 
 ### 6.1 What we tried
 
-We pulled `permitio/nexus-pdp:0.8.4` into the dind sandbox and tried several boot variants. None booted because the only API key in the lab (`/root/lab/.permit-key`) is a Permit **environment** API key (it starts with `permit_key_…`), not the **Nexus PDP** API key the image expects (a base64 `BootstrapCredsBundle` issued by the Permit dashboard via the *Copy Nexus PDP API Key* action). The reverse-engineering team additionally discovered the bundle's exact schema by binary error probing (see §6.6).
+We pulled `permitio/nexus-pdp:0.8.4` into the dind sandbox and tried several boot variants. None booted because the only API key in the lab (`$PERMIT_KEY_FILE`) is a Permit **environment** API key (it starts with `permit_key_…`), not the **Nexus PDP** API key the image expects (a base64 `BootstrapCredsBundle` issued by the Permit dashboard via the *Copy Nexus PDP API Key* action). Binary error probing additionally discovered the bundle's exact schema by binary error probing (see §6.6).
 
 | # | Variant | First failure log line |
 |---|---|---|
-| 1 | `PDP_API_KEY=<raw /root/lab/.permit-key>` | `PDP_API_KEY is not valid base64: Invalid padding` |
+| 1 | `PDP_API_KEY=<raw $PERMIT_KEY_FILE>` | `PDP_API_KEY is not valid base64: Invalid padding` |
 | 2 | `PDP_API_KEY=base64(<raw>)` | `PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: expected value at line 1 column 1` |
 | 3 | `PDP_PROJECT_API_KEY=<raw>` + `PDP_ACTIVE_ENV=default` + `PDP_BACKEND_URL=https://api.permit.io` | `PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead` |
 | 4 | `PDP_API_KEY=<raw>` + `PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true` | (same as #1 — offline mode does not relax the base64 check) |
@@ -161,7 +161,7 @@ Variant 3 / 7 prove the Permit API is reachable (HTTP 400 from key exchange); va
 
 ### 6.6 Reverse-engineering summary of the bundle schema
 
-By probing error messages incrementally, the reverse-engineering team discovered the exact `BootstrapCredsBundle` JSON shape the binary validates against. The required fields are (in this order — each error names the first missing field):
+By probing error messages incrementally, incremental binary probing discovered the exact `BootstrapCredsBundle` JSON shape the binary validates against. The required fields are (in this order — each error names the first missing field):
 
 ```json
 {
@@ -291,7 +291,7 @@ These strings are emitted on every successful boot and serve as parity checks (f
 1. **No golden responses**: need a valid Nexus PDP API key (BootstrapCredsBundle minted via Permit UI Edge PDP panel) to exercise `/health`, `/healthy`, `/ready`, `POST /allowed`, `/access/v1/evaluation`. The performance benchmarks and differential testing depend on this. Alternatively, run the rebuild + a local fake-hub (NATS + Permit `/v2/pdps/edge-key` responder) under `--dev-fake-data-plane` to collect golden responses for parity verification; the offline path is **only** reachable with a prior `last_signup.json` on the volume.
 2. **Image digest drift**: tag `0.8.4` resolves to `sha256:097fe78e…` today; rebuild must lock the digest, not the tag.
 3. **/local/* and /sdk are intentionally absent** — confirm with feature-parity docs and lock the parity delta into the rebuild's accept/reject contract.
-4. **`--dev-fake-data-plane` reach-Ready gap**: spinning up a local NATS leaf hub + a Permit-API responder stub is required to reach Ready in dev mode without a real Permit project. The reverse-engineering team has documented the bundle schema (see §6.6) so the core crate implementer can build a stub harness without re-probing.
+4. **`--dev-fake-data-plane` reach-Ready gap**: spinning up a local NATS leaf hub + a Permit-API responder stub is required to reach Ready in dev mode without a real Permit project. This document records the bundle schema (see §6.6) so the core crate implementer can build a stub harness without re-probing.
 
 ## 8. Contributor audit trail
 

@@ -317,7 +317,7 @@ Set Kubernetes `terminationGracePeriodSeconds` to at least `EDGE_DRAIN_TIMEOUT_S
 
 ### 5.6 Image-baked environment (not in the docs pages)
 
-The 0.8.4 image sets `EDGE_DATA_DIR`, `EDGE_DB_PATH`, `EDGE_NATS_BIN`, `EDGE_OPA_BIN`, `EDGE_HEALTH_PORT`, `EDGE_PUBLIC_PORT`, `EDGE_LOG_FORMAT=json`. Evidence owner: reverse-engineering of the reference image, `docs/IMAGE-FOOTPRINT.md`. The three variables `EDGE_NATS_BIN`, `EDGE_OPA_BIN`, `EDGE_LOG_FORMAT` appear in no page cited here.
+The 0.8.4 image sets `EDGE_DATA_DIR`, `EDGE_DB_PATH`, `EDGE_NATS_BIN`, `EDGE_OPA_BIN`, `EDGE_HEALTH_PORT`, `EDGE_PUBLIC_PORT`, `EDGE_LOG_FORMAT=json`. Evidence owner: static analysis of the reference container image, `docs/IMAGE-FOOTPRINT.md`. The three variables `EDGE_NATS_BIN`, `EDGE_OPA_BIN`, `EDGE_LOG_FORMAT` appear in no page cited here.
 
 ### 5.7 Storage engine sizing (no environment control) [A4]
 

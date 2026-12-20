@@ -9,3 +9,12 @@ dist/
 coverage/
 .gitleaks-
 opencode.json
+
+# lab infra secrets and runtime
+.llm-key
+.permit-key
+.secrets/
+keep_nexus.pid
+keep_nexus.log
+.dead/
+.agents/
