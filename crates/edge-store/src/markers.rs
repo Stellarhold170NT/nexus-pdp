@@ -34,16 +34,19 @@ impl Identity {
 }
 
 /// The path of one generation directory under the database root.
+#[must_use]
 pub fn generation_path(db_path: &Path, generation: &str) -> PathBuf {
     db_path.join(GENERATIONS_DIR).join(generation)
 }
 
 /// The `ACTIVE` marker path in the database root.
+#[must_use]
 pub fn active_path(db_path: &Path) -> PathBuf {
     db_path.join("ACTIVE")
 }
 
 /// The `FRESH` marker path in the database root.
+#[must_use]
 pub fn fresh_path(db_path: &Path) -> PathBuf {
     db_path.join("FRESH")
 }
@@ -84,6 +87,10 @@ fn tempfile_name(parent: &Path) -> PathBuf {
 }
 
 /// Writes the `ACTIVE` marker atomically (CONTRACT §7.3).
+///
+/// # Errors
+/// Returns [`SyncError::Io`] when the marker does not serialize or the
+/// atomic write fails.
 pub fn write_active(db_path: &Path, marker: &ActiveMarker) -> Result<(), SyncError> {
     let raw = serde_json::to_vec_pretty(marker)
         .map_err(|e| SyncError::Io(format!("active marker: {e}")))?;
@@ -93,6 +100,10 @@ pub fn write_active(db_path: &Path, marker: &ActiveMarker) -> Result<(), SyncErr
 /// Reads the `ACTIVE` marker; `None` when the database root has none yet
 /// (first boot), an error when one exists but is malformed (a malformed
 /// marker must not silently authorize anything).
+///
+/// # Errors
+/// Returns [`SyncError::Io`] when a marker exists but is malformed or
+/// unreadable.
 pub fn read_active(db_path: &Path) -> Result<Option<ActiveMarker>, SyncError> {
     match std::fs::read_to_string(active_path(db_path)) {
         Ok(raw) => serde_json::from_str(&raw)
@@ -108,6 +119,10 @@ pub fn read_active(db_path: &Path) -> Result<Option<ActiveMarker>, SyncError> {
 
 /// Writes the `FRESH` marker atomically; the ticker below drives it every
 /// 30 seconds while the PDP serves and is current (CONTRACT §7.3).
+///
+/// # Errors
+/// Returns [`SyncError::Io`] when the marker does not serialize or the
+/// atomic write fails.
 pub fn write_fresh(db_path: &Path, identity: &Identity, now_millis: i64) -> Result<(), SyncError> {
     let marker = FreshMarker {
         environment: identity.environment.clone(),
@@ -120,6 +135,10 @@ pub fn write_fresh(db_path: &Path, identity: &Identity, now_millis: i64) -> Resu
 }
 
 /// Reads the `FRESH` marker; `None` when absent.
+///
+/// # Errors
+/// Returns [`SyncError::Io`] when a marker exists but is malformed or
+/// unreadable.
 pub fn read_fresh(db_path: &Path) -> Result<Option<FreshMarker>, SyncError> {
     match std::fs::read_to_string(fresh_path(db_path)) {
         Ok(raw) => serde_json::from_str(&raw)
@@ -136,6 +155,9 @@ pub fn read_fresh(db_path: &Path) -> Result<Option<FreshMarker>, SyncError> {
 /// Removes every generation directory except the active one. Best effort:
 /// a leftover directory from a crashed swap only wastes volume, it never
 /// misleads serving, because the `ACTIVE` marker alone names what serves.
+///
+/// # Errors
+/// Returns [`SyncError::Io`] when the generation directory does not scan.
 pub fn cleanup_generations(db_path: &Path, keep: &str) -> Result<u64, SyncError> {
     let gens = db_path.join(GENERATIONS_DIR);
     let mut removed = 0;
@@ -176,6 +198,10 @@ pub fn cleanup_generations(db_path: &Path, keep: &str) -> Result<u64, SyncError>
 /// PDP is current, leaves it untouched inside a stale episode (a marker
 /// timestamp of a stale PDP must not extend the offline budget of
 /// CONTRACT §7.3).
+///
+/// # Errors
+/// Returns the error of the [`write_fresh`] call when the marker write
+/// fails.
 pub fn tick_fresh(
     db_path: &Path,
     identity: &Identity,
