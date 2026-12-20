@@ -1,5 +1,5 @@
 //! `POST /access/v1/evaluation` (CONTRACT §3.6): one access decision in
-//! AuthZen form, answered like `POST /allowed`.
+//! `AuthZen` form, answered like `POST /allowed`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
