@@ -23,7 +23,7 @@ use crate::{finish_decision, AuthzState, StaleSnapshot};
 /// `__tenant:<key>` for tenants and `<type>:<key>` for instances.
 pub(crate) async fn user_permissions_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(query): PlainJson<UserPermissionsQuery>,
 ) -> Response {
@@ -32,15 +32,15 @@ pub(crate) async fn user_permissions_handler(
     }
 
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the query: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     match run_user_permissions(&state, input).await {
         Ok(permissions) => {
-            finish_decision((StatusCode::OK, Json(permissions)).into_response(), stale)
+            finish_decision((StatusCode::OK, Json(permissions)).into_response(), snapshot)
         }
         Err(err) => {
             tracing::error!("Failed to send request to OPA: {err}");
@@ -53,7 +53,7 @@ pub(crate) async fn user_permissions_handler(
 /// on the resource, keyed by user key.
 pub(crate) async fn authorized_users_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(query): PlainJson<AuthorizedUsersQuery>,
 ) -> Response {
@@ -62,15 +62,15 @@ pub(crate) async fn authorized_users_handler(
     }
 
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the query: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     match run_authorized_users(&state, &query.resource, input).await {
         Ok(result) => {
-            finish_decision((StatusCode::OK, Json(result)).into_response(), stale)
+            finish_decision((StatusCode::OK, Json(result)).into_response(), snapshot)
         }
         Err(err) => {
             tracing::error!("Failed to send request to OPA: {err}");
@@ -85,7 +85,7 @@ pub(crate) async fn authorized_users_handler(
 /// tenants sub-package of the user-permissions policy.
 pub(crate) async fn user_tenants_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(query): PlainJson<UserTenantsQuery>,
 ) -> Response {
@@ -94,15 +94,15 @@ pub(crate) async fn user_tenants_handler(
     }
 
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the query: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     match run_user_tenants(&state, input).await {
         Ok(tenants) => {
-            finish_decision((StatusCode::OK, Json(tenants)).into_response(), stale)
+            finish_decision((StatusCode::OK, Json(tenants)).into_response(), snapshot)
         }
         Err(err) => {
             tracing::error!("Failed to send request to OPA: {err}");
