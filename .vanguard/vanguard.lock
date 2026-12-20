@@ -58,11 +58,11 @@
       "content_hash": "sha256:a0d832bb4777963d4483bf1da9e85641a51a90a00a433a67ab0768cc35789a98"
     },
     "old-pdp-map": {
-      "anchor": "b489794b6971591c4aac19290dfd30f00b5d5d48",
-      "observed_at": "2026-12-20T05:01:11Z",
-      "scope_tree_hash": "sha256v2:48f936f30d51e5b49c4dcc38cb0ea27af4904e185c38c712d5193fb533397048",
+      "anchor": "ea2f9a6b4687f3cb802399e1f35fb1ffa02da9b0",
+      "observed_at": "2026-12-20T05:02:00Z",
+      "scope_tree_hash": "sha256v2:90a38d5fb45e5159f0151b1cab539b3de10c243f3b60690dd968a784e39cade4",
       "scope_file_count": 1,
-      "content_hash": "sha256:ba7b764c1c2bafe08a500197372da394858195614b59d1514329b37a040f8e48"
+      "content_hash": "sha256:ab769301f581b847c29f4110066834c1101db8a575616704fe8d2a8f26e8d209"
     },
     "readme": {
       "anchor": "2918b1dc300fff1e8bc923686912c505a4ab2c47",
