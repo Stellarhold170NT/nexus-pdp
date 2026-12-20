@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 50
+          fetch-depth: 0
       - name: every commit since the governance baseline carries a Ledger-Item trailer
         run: |
           BASE=$(git log --format='%h %s' | grep -m1 'direct gitleaks scan' | cut -d' ' -f1)
@@ -49,6 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo check
         run: cargo check --workspace
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace
 

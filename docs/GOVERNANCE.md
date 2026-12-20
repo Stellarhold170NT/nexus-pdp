@@ -16,12 +16,13 @@ This repository enforces fail-closed quality gates on every push. A change that 
 
 | Gate | Tool | Scope | Failure mode |
 |------|------|-------|--------------|
-| G1 Secrets | gitleaks + `.gitleaks.toml` | full history + worktree | block |
+| G1 Secrets | gitleaks + `.gitleaks.toml` | full history + worktree (hook + CI) | block |
 | G2 Hygiene | hook + CI | no logs, dumps, scratch files | block |
-| G3 Doc staleness | vanguard check | contracts vs implementation drift | warn until the first full re-attestation cycle completes, then block |
-| G4 Traceability | commit trailer `Ledger-Item: R-NXxx` | every commit maps to a tracked task | block (from the initial scaffold) |
+| G3 Doc staleness | vanguard check (`--strict`) | contracts vs implementation drift (hook + CI) | block |
+| G4 Traceability | commit trailer `Ledger-Item` | every commit maps to a tracked task (hook + CI) | block |
 | G5 Process isolation | hook + CI | internal task-state paths never enter the repo | block |
-| G6 Purity | CI pattern scan | internal process vocabulary stays out of tracked files | block |
+| G6 Purity | `scripts/check-purity.sh` | internal process vocabulary stays out of tracked files (hook + CI) | block |
+| Build & Lint | `cargo check` + `cargo clippy -D warnings` (hook + CI); `cargo test` (CI + review gate) | workspace compilation, lints, and tests | block |
 
 ## Rules
 

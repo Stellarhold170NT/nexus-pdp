@@ -89,9 +89,11 @@ alone — the codebase is the harness, and this file is its manual.
 | Gate | Where it lives | Refuses |
 | --- | --- | --- |
 | G1 secrets | push hook + CI | any leaked credential (fail-closed scan) |
-| G3 freshness | CI (blocking) | a stale or unattested document under `docs/` |
-| G4 trace | push hook | a pushed commit without the work-item trailer (scoped to what the push adds — a branch's first push walks from the merge base with `main`) |
-| G6 vocabulary | push hook + CI, one shared script | internal role shorthand in tracked files |
+| G2/G5 hygiene | push hook + CI | forbidden internal-process paths (`.ledger`, `logs/`, `*.log`, `*.out`) |
+| G3 freshness | push hook + CI (blocking) | a stale or unattested document under `docs/` |
+| G4 trace | push hook + CI | a pushed commit without the work-item trailer |
+| G6 vocabulary | push hook + CI, one shared script | internal role shorthand in tracked files outside `.agents/skills/` |
+| Build & lint | push hook (`cargo check` + `clippy -D warnings`) + CI (adds `cargo test`) | compile errors, denied clippy lints (e.g. `unwrap_used`), and failing tests |
 
 Single-source rule: a gate's logic lives in exactly one file. The push
 hook and CI both invoke the same script; nobody maintains a second copy.

@@ -1,11 +1,16 @@
 #!/bin/sh
 # pre-push quality gates. Install once per clone: git config core.hooksPath scripts/hooks
-# G1 - secret scan, fail-closed. G4 - every pushed commit carries a trace trailer.
+# Enforces G1 (secrets), G2/G5 (hygiene), G3 (vanguard freshness), G4 (trace trailer),
+# G6 (content purity), and fast Rust compile/clippy checks before any push leaves local.
+# Heavy `cargo test --workspace` runs in CI and the review gate to keep pushes fast.
 set -e
 ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+
+# G1 — secret scan, fail-closed
 GITLEAKS=""
-for c in "${GITLEAKS_BIN:-}" /usr/local/bin/gitleaks /usr/bin/gitleaks; do
-  if [ -x "$c" ]; then GITLEAKS="$c"; break; fi
+for c in "${GITLEAKS_BIN:-}" "$(command -v gitleaks 2>/dev/null || true)" /usr/local/bin/gitleaks /usr/bin/gitleaks; do
+  if [ -n "$c" ] && [ -x "$c" ]; then GITLEAKS="$c"; break; fi
 done
 if [ -z "$GITLEAKS" ]; then
   echo 'G1 gitleaks binary not found - refusing push (fail-closed)'
@@ -15,22 +20,64 @@ if ! "$GITLEAKS" detect --source "$ROOT" --config "$ROOT/.gitleaks.toml" --redac
   echo 'G1 secret scan FAILED - push refused'
   exit 1
 fi
+
+# G2/G5 — repository hygiene (forbidden paths & junk files, mirrors ci.yml)
+if git ls-files | grep -E '(^|/)(\.ledger|logs/|MISSION\.md|LESSONS\.md|nohup\.out)$'; then
+  echo 'G2/G5 forbidden internal-process paths present - push refused'
+  exit 1
+fi
+if git ls-files | grep -E '\.(log|out)$'; then
+  echo 'G2/G5 junk .log/.out files present - push refused'
+  exit 1
+fi
+
+# G4 — every pushed commit carries a trace trailer
 ZERO=0000000000000000000000000000000000000000
 while read -r local_ref local_sha remote_ref remote_sha; do
   if [ "$local_sha" = "$ZERO" ]; then continue; fi
   if [ "$remote_sha" = "$ZERO" ]; then
-    base=$(git merge-base $local_sha refs/heads/main 2>/dev/null || true)
-    shas=$(git rev-list ${base:-$local_sha}..$local_sha)
+    base=$(git merge-base "$local_sha" refs/heads/main 2>/dev/null || true)
+    shas=$(git rev-list "${base:-$local_sha}..$local_sha")
   else
-    shas=$(git rev-list $remote_sha..$local_sha)
+    shas=$(git rev-list "$remote_sha..$local_sha")
   fi
   for sha in $shas; do
-    if ! git log -1 --format=%B "$sha" | grep -q 'Ledger-Item:'; then
-      echo "G4 commit $sha missing trace trailer - push refused"
+    if ! git log -1 --format='%(trailers:key=Ledger-Item,valueonly)' "$sha" | grep -q 'R-NX'; then
+      echo "G4 commit $sha missing Ledger-Item: R-NX* trailer - push refused"
       exit 1
     fi
   done
 done
-"$ROOT/scripts/check-purity.sh" || { echo 'G6 purity FAILED - push refused'; exit 1; }
-echo 'pre-push gates passed (G1 secrets, G4 trace, G6 purity)'
 
+# G6 — content purity (single source of truth)
+"$ROOT/scripts/check-purity.sh" || { echo 'G6 purity FAILED - push refused'; exit 1; }
+
+# G3 — documentation freshness (vanguard, fail-closed)
+VANGUARD=""
+for c in "${VANGUARD_BIN:-}" "$(command -v vanguard 2>/dev/null || true)" /usr/local/bin/vanguard /usr/bin/vanguard; do
+  if [ -n "$c" ] && [ -x "$c" ]; then VANGUARD="$c"; break; fi
+done
+if [ -z "$VANGUARD" ]; then
+  echo 'G3 vanguard binary not found - refusing push (fail-closed)'
+  exit 1
+fi
+if ! "$VANGUARD" check --strict --show-drift --format text; then
+  echo 'G3 documentation freshness FAILED - update/observe stale docs before pushing'
+  exit 1
+fi
+
+# Fast Rust compile & lint gate (cargo test runs in CI and the review gate)
+if ! command -v cargo >/dev/null 2>&1; then
+  echo 'Rust cargo binary not found - refusing push (fail-closed)'
+  exit 1
+fi
+if ! cargo check --workspace; then
+  echo 'cargo check --workspace FAILED - push refused'
+  exit 1
+fi
+if ! cargo clippy --workspace --all-targets -- -D warnings; then
+  echo 'cargo clippy FAILED - push refused'
+  exit 1
+fi
+
+echo 'pre-push gates passed (G1 secrets, G2/G5 hygiene, G3 freshness, G4 trace, G6 purity, cargo check + clippy)'
