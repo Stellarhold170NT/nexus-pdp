@@ -24,6 +24,9 @@ Run the coordination ledger in separation-of-powers mode so no single role holds
 | **Implementation squads** | Build isolated crate slices in dedicated git worktrees | Claim unblocked items, edit only assigned `owned_paths`, run local `clippy` + `test`, post evidence |
 | **Review gate** | Independent verification in a clean gate worktree | Checkout branch, run `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, issue approve/veto verdict; never authors product code |
 | **Parity verifier** | Differential and conformance verification | Build `copybara/corpus/` + `copybara/adapters/` + `tests/`, run `copybara compare` against the reference image |
+| **Quality & bug-hunt squad** | Deep fault discovery across layers (build, DB, concurrency, lifecycle, error handling) | Read-only audit + reproduction tests; opens defect items with `file:line` and failing commands; never fixes its own findings |
+| **Security & pentest squad** | Adversarial security testing across authn/authz, proxy/SSRF, injection, race, crypto, supply chain | Read-only recon & exploit proofs; grades findings S0–S4 (`docs/GOVERNANCE.md`); independently re-verifies fixes (`REAL_OPEN` / `REAL_FIXED` / `FALSE_POSITIVE`) |
+| **Hygiene & anti-sloppiness auditor** | Audits for incomplete work, unwired dead code, weak tests, swallowed errors, doc-code drift, bloat | Read-only sweep over git diff, traces, and artifacts; blocks closure if unverified claims, stubs, or unused dependencies remain |
 | **Coordinator** | Keeps worktrees healthy, merges approved branches, pushes, refreshes attestations | Merge only after an explicit review-gate approval; never edits `crates/` directly on `main` |
 
 Room closure requires quorum approval from **Scope steward + Review gate** and cannot occur until every active work item (including final parity verification) reaches `done`.
@@ -54,13 +57,17 @@ Encode the following DAG in the coordination ledger. No squad may claim or start
 | **S2b** | `edge-forward` implementation + unit tests | `[S1]` | Review-gate verdict + green CI |
 | **S3** | `edge-pdp` binary wiring of all 9 library crates | `[S1, S2a, S2b]` | Binary boots cleanly; integration smoke test green; review-gate verdict |
 | **S4** | `copybara/corpus/*.json` + `copybara/adapters/{golden,rebuild}.sh` | `[S3]` | Corpus covers all reference `yes` rows + 4 error paths; adapters emit valid wire JSON |
-| **S5** | Full `copybara compare` + `tests/` conformance suite | `[S3, S4]` | 100% parity pass on `docs/GOLDEN-RESPONSES.json` + `cargo test --workspace` green + quorum closure vote |
+| **S5** | Full `copybara compare` + `tests/` conformance suite | `[S3, S4]` | 100% parity pass on `docs/GOLDEN-RESPONSES.json` + `cargo test --workspace` green |
+| **S6a** | Bug-hunt & QA sweep (DB, concurrency, lifecycle, edge cases, test strength) | `[S3, S5]` | Read-only report with `file:line` + repro commands; all S0/S1 defects fixed and re-verified |
+| **S6b** | Security & pentest sweep (bearer auth, authz bypass, proxy SSRF, race, deps) | `[S3, S5]` | Evidence-backed findings graded S0–S4; zero open S0/S1 after independent re-verification |
+| **S6c** | Repo hygiene, anti-sloppiness & footprint audit (dead code, swallowed errors, bloat vs `docs/IMAGE-FOOTPRINT.md`) | `[S3, S5]` | Zero unwired crates, zero unverified claims, zero `TODO`/stub leftovers, footprint within budget |
+| **S7** | Final release readiness & room closure | `[S5, S6a, S6b, S6c]` | 6/6 CI green, `vanguard check --strict` exit `0`, zero open S0/S1 findings, quorum closure vote |
 
-`S2a` and `S2b` run in parallel once `S1` lands. `S5` is the mandatory final gate before closing the project.
+`S2a` and `S2b` run in parallel once `S1` lands. `S6a`, `S6b`, and `S6c` run in parallel as independent **read-only** adversarial squads once `S5` passes — any S0/S1 finding spawns a dedicated fix item owned by the relevant implementation squad, followed by independent re-verification before `S7` can close.
 
 ## 4. Session reset and anti-drift rules
 
-- **Short turns, external memory:** Do not keep one orchestrator session running across dozens of compactions. On every fresh session start, read the coordination ledger first and inspect which `S1`–`S5` items are currently unblocked.
-- **Spawn only for unblocked work:** Launch implementation squads strictly for items whose `blocked_by` list is 100% `done`.
-- **Meta-work cap:** Do not add new process documentation while any `S1`–`S5` product item is open. If two consecutive commits touch only docs or tooling without closing a product blocker, halt meta-work and resume the highest-priority unblocked stage.
+- **Short turns, external memory:** Do not keep one orchestrator session running across dozens of compactions. On every fresh session start, read the coordination ledger first and inspect which `S1`–`S7` items are currently unblocked.
+- **Spawn only for unblocked work:** Launch implementation or audit squads strictly for items whose `blocked_by` list is 100% `done`.
+- **Meta-work cap:** Do not add new process documentation while any `S1`–`S7` product or verification item is open. If two consecutive commits touch only docs or tooling without closing a product blocker, halt meta-work and resume the highest-priority unblocked stage.
 - **No direct hot-patching on `main`:** If a merge breaks `main`, revert the merge commit cleanly and return the failure output to the owning squad's branch.
