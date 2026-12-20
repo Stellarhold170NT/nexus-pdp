@@ -53,7 +53,11 @@ pub fn resolve_forward(
         ("cloud", r) => format!("v1/{r}"),
         ("facts", r) => format!("v2/facts/{project}/{environment}/{r}"),
         ("v2", r) => match r.strip_prefix("facts/") {
-            Some(inner) => format!("v2/facts/{project}/{environment}/{inner}"),
+            Some(inner) => {
+                let after_project = inner.split_once('/').map(|(_, rest)| rest).unwrap_or("");
+                let path = after_project.split_once('/').map(|(_, rest)| rest).unwrap_or("");
+                format!("v2/facts/{project}/{environment}/{path}")
+            }
             None if r == "facts" => format!("v2/facts/{project}/{environment}/"),
             None => return Err(RouteError::NotForwarded),
         },
@@ -139,6 +143,30 @@ mod tests {
     fn v2_facts_exact_forwards_to_facts_root() {
         assert_eq!(
             resolve("GET", "/v2/facts"),
+            Ok("https://api.permit.io/v2/facts/acme/prod/".to_string())
+        );
+    }
+
+    #[test]
+    fn v2_facts_trailing_slash_forwards_to_facts_root() {
+        assert_eq!(
+            resolve("GET", "/v2/facts/"),
+            Ok("https://api.permit.io/v2/facts/acme/prod/".to_string())
+        );
+    }
+
+    #[test]
+    fn v2_facts_project_only_substitutes_to_facts_root() {
+        assert_eq!(
+            resolve("GET", "/v2/facts/other"),
+            Ok("https://api.permit.io/v2/facts/acme/prod/".to_string())
+        );
+    }
+
+    #[test]
+    fn v2_facts_project_and_environment_without_path_forwards_to_facts_root() {
+        assert_eq!(
+            resolve("GET", "/v2/facts/other/env2"),
             Ok("https://api.permit.io/v2/facts/acme/prod/".to_string())
         );
     }
