@@ -90,7 +90,7 @@ alone — the codebase is the harness, and this file is its manual.
 | --- | --- | --- |
 | G1 secrets | push hook + CI | any leaked credential (fail-closed scan) |
 | G2/G5 hygiene | push hook + CI | forbidden internal-process paths (`.ledger`, `logs/`, `*.log`, `*.out`) |
-| G3 freshness | push hook + CI (blocking) | a stale or unattested document under `docs/` |
+| G3 freshness | push hook (`main` only) + CI (blocking) | a stale or unattested document under `docs/` (feature branches batch commits and attest once on merge to `main`) |
 | G4 trace | push hook + CI | a pushed commit without the work-item trailer |
 | G6 vocabulary | push hook + CI, one shared script | internal role shorthand in tracked files outside `.agents/skills/` |
 | Build & lint | push hook (`cargo check` + `clippy -D warnings`) + CI (adds `cargo test`) | compile errors, denied clippy lints (e.g. `unwrap_used`), and failing tests |
