@@ -24,3 +24,13 @@ tokio = { version = "1", features = [
 ] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+edge-auth = { path = "crates/edge-auth" }
+edge-authz = { path = "crates/edge-authz" }
+edge-config = { path = "crates/edge-config" }
+edge-forward = { path = "crates/edge-forward" }
+edge-health = { path = "crates/edge-health" }
+edge-pdp = { path = "crates/edge-pdp" }
+edge-query = { path = "crates/edge-query" }
+edge-store = { path = "crates/edge-store" }
+edge-supervisor = { path = "crates/edge-supervisor" }
+edge-sync = { path = "crates/edge-sync" }
