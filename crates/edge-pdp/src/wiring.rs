@@ -62,6 +62,14 @@ mod tests {
         let mut vars = edge_config::EnvMap::default();
         if let Some(key) = api_key {
             vars.0.insert("PDP_API_KEY".to_string(), key.to_string());
+        } else {
+            // The config still needs a credential to load; a project key
+            // leaves the Nexus PDP API key unset, which is exactly the
+            // no-configured-key situation the guarded surfaces must fail
+            // closed on.
+            vars.0
+                .insert("PDP_PROJECT_API_KEY".to_string(), "project-key".to_string());
+            vars.0.insert("PDP_ACTIVE_ENV".to_string(), "env".to_string());
         }
         Config::load(&mut vars, || Some(8 * 1024 * 1024 * 1024)).unwrap()
     }
