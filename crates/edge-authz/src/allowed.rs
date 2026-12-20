@@ -21,7 +21,7 @@ use axum::response::IntoResponse;
 /// resultless query answers the normal deny.
 pub(crate) async fn allowed_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(query): PlainJson<AllowedQuery>,
 ) -> Response {
@@ -30,10 +30,10 @@ pub(crate) async fn allowed_handler(
     }
 
     let input = match serde_json::to_value(&query) {
-        Ok(value) => build_opa_input(value, stale, state.debug),
+        Ok(value) => build_opa_input(value, snapshot, state.debug),
         Err(err) => {
             tracing::error!("Failed to serialize the check: {err}");
-            return ApiError::serialization(err).into_response();
+            return ApiError::serialization(&err).into_response();
         }
     };
     let decision = match run_allowed(&state, input).await {
@@ -43,14 +43,14 @@ pub(crate) async fn allowed_handler(
             return err.into_response();
         }
     };
-    finish_decision((axum::http::StatusCode::OK, Json(decision)).into_response(), stale)
+    finish_decision((axum::http::StatusCode::OK, Json(decision)).into_response(), snapshot)
 }
 
 /// `POST /allowed/bulk` (CONTRACT §3.2): the body is a JSON array of check
 /// objects; the answer carries one decision per item in request order.
 pub(crate) async fn allowed_bulk_handler(
     State(state): State<Arc<AuthzState>>,
-    stale: StaleSnapshot,
+    snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
     PlainJson(queries): PlainJson<Vec<AllowedQuery>>,
 ) -> Response {
@@ -66,13 +66,13 @@ pub(crate) async fn allowed_bulk_handler(
             Ok(value) => checks.push(value),
             Err(err) => {
                 tracing::error!("Failed to serialize a bulk check: {err}");
-                return ApiError::serialization(err).into_response();
+                return ApiError::serialization(&err).into_response();
             }
         }
     }
     let mut input = serde_json::Map::new();
     input.insert("checks".to_string(), Value::Array(checks.clone()));
-    let input = build_opa_input(Value::Object(input), stale, state.debug);
+    let input = build_opa_input(Value::Object(input), snapshot, state.debug);
 
     let decisions = match run_bulk(&state, checks, input).await {
         Ok(decisions) => decisions,
@@ -87,7 +87,7 @@ pub(crate) async fn allowed_bulk_handler(
             Json(BulkAuthorizationResult { allow: decisions }),
         )
             .into_response(),
-        stale,
+        snapshot,
     )
 }
 
@@ -204,7 +204,7 @@ mod tests {
         let response = post_json(router(state), "/allowed/bulk", &body).await;
         assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
         let bytes = axum::body::to_bytes(response.into_body(), 128).await.unwrap();
-        assert!(!serde_json::from_slice::<Value>(&bytes).is_ok());
+        assert!(serde_json::from_slice::<Value>(&bytes).is_err());
         opa.expect_no_calls().await;
     }
 }
