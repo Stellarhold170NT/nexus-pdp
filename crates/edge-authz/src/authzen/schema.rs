@@ -1,4 +1,4 @@
-//! The AuthZen protocol shapes and their conversions into the OPA query
+//! The `AuthZen` protocol shapes and their conversions into the OPA query
 //! types (the replaced code base's `api/authzen/schema.rs`).
 
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,7 @@ pub struct SubjectSearchSubject {
     pub properties: Option<HashMap<String, serde_json::Value>>,
 }
 
-/// The resource of an AuthZen request.
+/// The resource of an `AuthZen` request.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct AuthZenResource {
     /// Type of the resource
@@ -47,7 +47,7 @@ pub struct AuthZenResource {
     pub properties: Option<HashMap<String, serde_json::Value>>,
 }
 
-/// The action of an AuthZen request.
+/// The action of an `AuthZen` request.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct AuthZenAction {
     /// Name of the action
