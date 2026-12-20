@@ -63,6 +63,7 @@ pub enum ApplyOutcome {
 }
 
 impl ApplyOutcome {
+    #[must_use]
     pub fn settled(self) -> bool {
         true
     }
