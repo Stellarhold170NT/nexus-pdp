@@ -73,6 +73,7 @@ impl ApiError {
 
 #[cfg(test)]
 mod tests {
+    use super::ApiError;
     use super::ApiError::{
         BadRequest, PayloadTooLarge, Unauthorized, UnprocessableEntity, UnsupportedMediaType,
     };
