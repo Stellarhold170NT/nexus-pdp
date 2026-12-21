@@ -65,10 +65,10 @@
       "content_hash": "sha256:a05a3a75bbc5fdb94871ca0a4081bf8248f2b0a7260151fbe28d9d371bc960fb"
     },
     "image-footprint": {
-      "anchor": "1dcf5e0325bb958bad9bb7fdecf29cb627aba95b",
-      "observed_at": "2026-12-21T07:01:26Z",
-      "scope_tree_hash": "sha256v2:391a40270f7a32ef67430dc6f9bcb740e2e3d1d14e02bdcdff0ee8c1e9f8c4ac",
-      "scope_file_count": 68,
+      "anchor": "d66c7ad57f92836d8de6f343defeb409df7e8941",
+      "observed_at": "2026-12-21T09:27:48Z",
+      "scope_tree_hash": "sha256v2:95121fc71fdc5a6db6159c45d4f93f5197d238d1066ad3ed553cf43aada81441",
+      "scope_file_count": 73,
       "content_hash": "sha256:a0d832bb4777963d4483bf1da9e85641a51a90a00a433a67ab0768cc35789a98"
     },
     "loop-engineering": {
