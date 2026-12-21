@@ -1035,6 +1035,8 @@ dependencies = [
  "edge-query",
  "edge-store",
  "edge-supervisor",
+ "edge-sync",
+ "libc",
  "serde_json",
  "tokio",
  "tower",

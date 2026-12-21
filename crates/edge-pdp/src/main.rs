@@ -21,6 +21,7 @@ use edge_supervisor::{ChildSpec, Supervisor, SupervisorOptions};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+mod storage;
 mod wiring;
 
 fn main() -> ExitCode {
@@ -150,11 +151,37 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         }
     };
 
+    // The embedded database opens before the supervised children: it is
+    // the persisted layer every other component stands on, and a failed
+    // open is fatal — the store refuses to serve a partial data set
+    // (CONTRACT §8), so the process shuts the health port back down and
+    // exits with code 1 instead of serving without its database.
+    let (store, mut heartbeat) = match storage::boot_store(&config, &state, signal_rx.clone()).await
+    {
+        Ok((store, heartbeat)) => (store, heartbeat),
+        Err(err) => {
+            tracing::error!(
+                db_path = %config.storage.db_path.display(),
+                "the embedded database failed to open: {err}"
+            );
+            state.set_shutting_down();
+            let _ = health_close_tx.send(true);
+            if tokio::time::timeout(Duration::from_secs(5), &mut health_task)
+                .await
+                .is_err()
+            {
+                health_task.abort();
+            }
+            return ExitCode::from(1);
+        }
+    };
+
     // The supervised children. The development flag skips the spawn and
     // stands in the hub-dependent pipeline components so the wiring runs
     // without a control plane (IMAGE-FOOTPRINT §6.7); the embedded-db,
     // query-loopback, and bundle-server components are never faked and come
-    // up only when their implementations run.
+    // up only when their implementations run — the embedded database below
+    // is real in both modes.
     let mut supervisor = if options.dev_fake_data_plane {
         Supervisor::fake_healthy(&state);
         for component in [
@@ -177,19 +204,21 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     };
 
     // Port 7000 opens only once every gating component this binary wires —
-    // the supervised children — reports up; before that, connections are
-    // refused. The sync-path components join the gate when their wiring
-    // lands, at which point the gate is the full readiness verdict (R2).
-    // A termination signal during cold start follows the same shutdown
-    // order without ever opening the port, and a start whose children
-    // never come up exits with code 1 at the startup readiness deadline
-    // (CONTRACT §7.3).
+    // the supervised children and the embedded database — reports up;
+    // before that, connections are refused. The remaining sync-path
+    // components join the gate when their wiring lands, at which point the
+    // gate is the full readiness verdict (R2). A termination signal during
+    // cold start follows the same shutdown order without ever opening the
+    // port, and a start whose gate never opens exits with code 1 at the
+    // startup readiness deadline (CONTRACT §7.3).
     let readiness_deadline = boot_readiness_deadline(&config);
     match wait_for_cold_start(&state, signal_rx.clone(), readiness_deadline).await {
         ColdStart::Terminated => {
             return cold_start_shutdown(
                 &state,
                 &mut supervisor,
+                store,
+                &mut heartbeat,
                 health_close_tx,
                 &mut health_task,
                 ExitCode::SUCCESS,
@@ -199,11 +228,13 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         ColdStart::DeadlineElapsed => {
             tracing::error!(
                 deadline_secs = readiness_deadline.as_secs(),
-                "the startup readiness deadline elapsed without the supervised children reporting up"
+                "the startup readiness deadline elapsed without the cold-start gate opening"
             );
             return cold_start_shutdown(
                 &state,
                 &mut supervisor,
+                store,
+                &mut heartbeat,
                 health_close_tx,
                 &mut health_task,
                 ExitCode::from(1),
@@ -213,8 +244,17 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         ColdStart::Ready => {}
     }
 
-    serve_public(state, &config, signal_rx, &mut supervisor, health_close_tx, &mut health_task)
-        .await
+    serve_public(
+        state,
+        &config,
+        signal_rx,
+        store,
+        &mut heartbeat,
+        &mut supervisor,
+        health_close_tx,
+        &mut health_task,
+    )
+    .await
 }
 
 /// Binds the health port 7001 and serves it until the close signal fires.
@@ -245,11 +285,15 @@ async fn spawn_health_server(
 
 /// Serves the decision surface on port 7000 until the termination signal,
 /// then runs the ADR-008 shutdown order: stop accepting on 7000, drain,
-/// close 7000, terminate the children within the budget, close 7001 last.
+/// close 7000, terminate the children within the budget, stop the store
+/// heartbeat and close the embedded database, close 7001 last.
+#[allow(clippy::too_many_arguments)]
 async fn serve_public(
     state: Arc<HealthState>,
     config: &Config,
     signal_rx: watch::Receiver<bool>,
+    store: edge_store::EdgeStore,
+    heartbeat: &mut tokio::task::JoinHandle<()>,
     supervisor: &mut Option<Supervisor>,
     health_close_tx: watch::Sender<bool>,
     health_task: &mut tokio::task::JoinHandle<()>,
@@ -262,6 +306,8 @@ async fn serve_public(
             return cold_start_shutdown(
                 &state,
                 supervisor,
+                store,
+                heartbeat,
                 health_close_tx,
                 health_task,
                 ExitCode::from(1),
@@ -307,6 +353,7 @@ async fn serve_public(
     if let Some(supervisor) = supervisor.as_mut() {
         supervisor.terminate().await;
     }
+    shutdown_storage(store, heartbeat).await;
     let _ = health_close_tx.send(true);
     if tokio::time::timeout(Duration::from_secs(5), &mut *health_task)
         .await
@@ -318,9 +365,23 @@ async fn serve_public(
     ExitCode::SUCCESS
 }
 
+/// Closes the storage layer inside the ADR-008 shutdown order: the
+/// heartbeat task stops first so no write races the engine close, then the
+/// store drops and its engine flushes and closes.
+async fn shutdown_storage(
+    store: edge_store::EdgeStore,
+    heartbeat: &mut tokio::task::JoinHandle<()>,
+) {
+    heartbeat.abort();
+    let _ = heartbeat.await;
+    drop(store);
+}
+
 async fn cold_start_shutdown(
     state: &HealthState,
     supervisor: &mut Option<Supervisor>,
+    store: edge_store::EdgeStore,
+    heartbeat: &mut tokio::task::JoinHandle<()>,
     health_close_tx: watch::Sender<bool>,
     health_task: &mut tokio::task::JoinHandle<()>,
     exit: ExitCode,
@@ -329,6 +390,7 @@ async fn cold_start_shutdown(
     if let Some(supervisor) = supervisor.as_mut() {
         supervisor.terminate().await;
     }
+    shutdown_storage(store, heartbeat).await;
     let _ = health_close_tx.send(true);
     if tokio::time::timeout(Duration::from_secs(5), &mut *health_task)
         .await
@@ -353,9 +415,14 @@ fn boot_readiness_deadline(config: &Config) -> Duration {
 }
 
 /// The gating components the cold-start gate waits for: the supervised
-/// children this binary wires. The sync-path components join the gate as
-/// their wiring lands; /ready keeps mirroring the full readiness verdict.
-const COLD_START_GATE: [Component; 2] = [Component::Opa, Component::NatsLeaf];
+/// children this binary wires and the embedded database this binary opens.
+/// The remaining sync-path components join the gate as their wiring lands;
+/// /ready keeps mirroring the full readiness verdict.
+const COLD_START_GATE: [Component; 3] = [
+    Component::Opa,
+    Component::NatsLeaf,
+    Component::EmbeddedDb,
+];
 
 /// How the cold start ended.
 enum ColdStart {
@@ -566,10 +633,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_cold_start_gate_opens_when_the_supervised_children_report_up() {
+    async fn the_cold_start_gate_opens_when_the_children_and_the_store_report_up() {
         let state = HealthState::new(None);
         state.set_component(Component::Opa, ComponentStatus::Up);
         state.set_component(Component::NatsLeaf, ComponentStatus::Up);
+        state.set_component(Component::EmbeddedDb, ComponentStatus::Up);
         assert!(wait_for_children_up(&state, Duration::from_secs(5)).await);
     }
 
@@ -577,6 +645,14 @@ mod tests {
     async fn the_cold_start_gate_stays_closed_until_every_supervised_child_is_up() {
         let state = HealthState::new(None);
         state.set_component(Component::Opa, ComponentStatus::Up);
+        assert!(!wait_for_children_up(&state, Duration::from_millis(50)).await);
+    }
+
+    #[tokio::test]
+    async fn the_cold_start_gate_stays_closed_while_the_store_is_down() {
+        let state = HealthState::new(None);
+        state.set_component(Component::Opa, ComponentStatus::Up);
+        state.set_component(Component::NatsLeaf, ComponentStatus::Up);
         assert!(!wait_for_children_up(&state, Duration::from_millis(50)).await);
     }
 
