@@ -196,13 +196,18 @@ impl Resource {
     }
 }
 
-/// The body of `POST /allowed` (CONTRACT §3.1).
+/// The body of `POST /allowed` (CONTRACT §3.1). The field set and order
+/// follow the captured request shape: the user object, the action, the
+/// optional tenant, and the resource object.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct AllowedQuery {
     /// User making the request
     pub user: User,
     /// The action the user wants to perform
     pub action: String,
+    /// The tenant the check runs against
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
     /// The resource the user wants to access
     pub resource: Resource,
     /// Additional context for permission evaluation
@@ -360,6 +365,7 @@ mod tests {
         AllowedQuery {
             user: User { key: "u".to_string(), first_name: None, last_name: None, email: None, attributes: HashMap::new() },
             action: "read".to_string(),
+            tenant: None,
             resource: Resource {
                 r#type: "document".to_string(),
                 key: Some("123".to_string()),
@@ -391,6 +397,36 @@ mod tests {
         let query = query();
         let bytes = serde_json::to_vec(&query).unwrap();
         assert_eq!(serde_json::from_slice::<AllowedQuery>(&bytes).unwrap(), query);
+    }
+
+    #[test]
+    fn the_optional_tenant_rides_the_wire_only_when_set() {
+        // The captured request shape carries an optional top-level tenant
+        // between the action and the resource.
+        let with_tenant: AllowedQuery = serde_json::from_value(json!({
+            "user": {"key": "u"},
+            "action": "read",
+            "tenant": "t-1",
+            "resource": {"type": "document", "key": "123"}
+        }))
+        .unwrap();
+        assert_eq!(with_tenant.tenant.as_deref(), Some("t-1"));
+        assert_eq!(
+            serde_json::to_value(&with_tenant).unwrap(),
+            json!({
+                "user": {"key": "u"},
+                "action": "read",
+                "tenant": "t-1",
+                "resource": {"type": "document", "key": "123"},
+            })
+        );
+
+        let without_tenant = query();
+        assert!(without_tenant.tenant.is_none());
+        assert!(serde_json::to_value(&without_tenant)
+            .unwrap()
+            .get("tenant")
+            .is_none());
     }
 
     #[test]
