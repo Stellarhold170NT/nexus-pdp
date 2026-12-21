@@ -70,7 +70,9 @@ const FACTS_GRAPH_DDL: &str = "DEFINE TABLE IF NOT EXISTS actor SCHEMAFULL; \
 /// The embedded database the sync path writes and the query loopback
 /// reads.
 pub struct RecordCache {
-    engine: Surreal<Db>,
+    /// The embedded engine the cache serves through; the relation
+    /// storage of the facts graph reads and writes through it too.
+    pub(crate) engine: Surreal<Db>,
     /// Serializes the apply path: the settled check, the version
     /// classification, and the atomic write must observe one state.
     apply_lock: tokio::sync::Mutex<()>,
@@ -145,6 +147,8 @@ impl RecordCache {
             .query(FACTS_GRAPH_DDL)
             .await
             .map_err(engine_error("the facts tables did not initialize"))?;
+        // The relation tables boot the same additive way beside them.
+        super::relations::boot(&engine).await?;
         Ok(RecordCache {
             engine,
             apply_lock: tokio::sync::Mutex::new(()),
