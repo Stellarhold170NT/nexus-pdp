@@ -541,7 +541,7 @@ mod tests {
     #[test]
     fn the_readiness_deadline_defaults_to_the_documented_120_seconds() {
         let deadline = boot_readiness_deadline(&config(&[]));
-        assert_eq!(deadline, Duration::from_secs(120));
+        assert_eq!(deadline, Duration::from_mins(2));
     }
 
     #[test]

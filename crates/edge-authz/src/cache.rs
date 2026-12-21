@@ -27,7 +27,7 @@ impl Default for CacheSettings {
         // The replaced code base's defaults: 1 hour TTL, 128 MiB capacity —
         // the rebuild bounds entries instead of bytes.
         CacheSettings {
-            ttl: Duration::from_secs(3_600),
+            ttl: Duration::from_hours(1),
             max_entries: 1_024,
         }
     }

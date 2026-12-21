@@ -12,7 +12,7 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -50,8 +50,7 @@ fn temp_root(name: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     std::env::temp_dir().join(format!("edge-pdp-{name}-{}-{nanos}-{n}", std::process::id()))
 }
 
@@ -138,37 +137,34 @@ async fn terminate(child: &mut Child, name: &str) {
     #[cfg(unix)]
     {
         // SAFETY: sending SIGTERM to our own child process id.
+        let pid = i32::try_from(child.id()).expect("child pid fits in an i32");
         unsafe {
-            libc::kill(child.id() as i32, libc::SIGTERM);
+            libc::kill(pid, libc::SIGTERM);
         }
     }
     #[cfg(not(unix))]
     child.kill().expect("terminate the binary");
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        match child.try_wait().expect("wait on the binary") {
-            Some(status) => {
-                assert!(
-                    status.success(),
-                    "{name}: the binary exited with {status} on the shutdown path"
-                );
-                return;
-            }
-            None => {
-                assert!(
-                    Instant::now() < deadline,
-                    "{name}: the binary did not exit within the shutdown budget"
-                );
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        if let Some(status) = child.try_wait().expect("wait on the binary") {
+            assert!(
+                status.success(),
+                "{name}: the binary exited with {status} on the shutdown path"
+            );
+            return;
         }
+        assert!(
+            Instant::now() < deadline,
+            "{name}: the binary did not exit within the shutdown budget"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
 /// Settles one actor fact and asserts the store reads it back; the store
 /// drops (engine closed) before the caller boots the binary again.
-async fn settle_probe_fact(db_path: &PathBuf, identity: &Identity) {
-    let store = EdgeStore::open(db_path.clone(), identity.clone())
+async fn settle_probe_fact(db_path: &Path, identity: &Identity) {
+    let store = EdgeStore::open(db_path.to_path_buf(), identity.clone())
         .await
         .expect("the test store opens on the persisted directory");
     store
@@ -190,7 +186,7 @@ async fn settle_probe_fact(db_path: &PathBuf, identity: &Identity) {
 
 /// The fresh boot lays out the persisted store: the `ACTIVE` marker, the
 /// first generation directory, and its position file.
-fn assert_fresh_layout(db_path: &PathBuf) {
+fn assert_fresh_layout(db_path: &Path) {
     assert!(db_path.join("ACTIVE").is_file(), "the ACTIVE marker exists");
     assert!(
         db_path.join("gens").join("gen-boot").is_dir(),
