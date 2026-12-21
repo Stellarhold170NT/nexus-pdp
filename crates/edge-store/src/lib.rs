@@ -16,6 +16,7 @@ pub mod heartbeat;
 pub mod markers;
 mod record_key;
 pub mod records;
+pub mod relations;
 #[cfg(test)]
 mod test_support;
 
@@ -43,6 +44,9 @@ pub use markers::{
 pub use records::{
     RecordCache, DATA_DATABASE, DATA_NAMESPACE, HEARTBEAT_DATABASE, HEARTBEAT_NAMESPACE,
     HEARTBEAT_TABLE, IMPORT_BATCH, META_STREAM_KEY, META_TABLE, RECORD_TABLE, TX_TABLE,
+};
+pub use relations::{
+    RelationEdge, RelationEndpoint, RelationKind, RelationSettlement, RELATED_TABLE, ASSIGNED_TABLE,
 };
 
 /// The store the sync path writes and the query loopback reads: the
@@ -151,6 +155,49 @@ impl EdgeStore {
         &self,
     ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, SyncError> {
         self.active.lock().await.cache.list().await
+    }
+
+    /// Writes one relation edge as alive: the assigned edge from an actor
+    /// to an instance or the related edge between two instances, at the
+    /// composite edge id, tombstone cleared when this settlement is newer.
+    ///
+    /// # Errors
+    /// Returns the error of the relation write.
+    pub async fn set_relation(
+        &self,
+        settlement: &RelationSettlement,
+    ) -> Result<(), SyncError> {
+        self.active.lock().await.cache.set_relation(settlement).await
+    }
+
+    /// Marks one relation edge deleted: the tombstone moves in place on
+    /// the composite edge id and keeps blocking older settlements.
+    ///
+    /// # Errors
+    /// Returns the error of the relation delete.
+    pub async fn delete_relation(
+        &self,
+        settlement: &RelationSettlement,
+    ) -> Result<(), SyncError> {
+        self.active
+            .lock()
+            .await
+            .cache
+            .delete_relation(settlement)
+            .await
+    }
+
+    /// The stored state of one relation edge, tombstones included, or
+    /// `None` when no row sits at the composite edge id.
+    ///
+    /// # Errors
+    /// Returns the error of the relation read.
+    pub async fn relation(
+        &self,
+        kind: RelationKind,
+        edge_id: &[String],
+    ) -> Result<Option<RelationEdge>, SyncError> {
+        self.active.lock().await.cache.relation(kind, edge_id).await
     }
 
     /// The generation that serves right now.
