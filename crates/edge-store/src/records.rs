@@ -37,10 +37,33 @@ pub const META_TABLE: &str = "meta";
 pub const META_STREAM_KEY: &str = "stream";
 /// The table the heartbeat rows land in.
 pub const HEARTBEAT_TABLE: &str = "heartbeat";
+/// The facts table holding one row per authorization actor.
+pub const ACTOR_TABLE: &str = "actor";
+/// The facts table holding one row per resource instance.
+pub const INSTANCE_TABLE: &str = "instance";
 
 /// How many snapshot records one import transaction applies; bounded so a
 /// snapshot import never builds one unbounded store transaction.
 pub const IMPORT_BATCH: usize = 512;
+
+/// The actor and instance facts tables the cache boots additively beside
+/// the sync tables: the SCHEMAFULL shape with the flexible attribute bag
+/// and the convergence columns (`is_deleted`, the nanosecond change
+/// version, the settling transaction ULID) the embedded migrations of the
+/// reference binary define. Every statement is `IF NOT EXISTS` and
+/// defines only new tables, so an existing database — the sync tables and
+/// any facts data already on disk — keeps its tables, its fields and its
+/// rows: the boot adds schema, it never drops or rewrites.
+const FACTS_GRAPH_DDL: &str = "DEFINE TABLE IF NOT EXISTS actor SCHEMAFULL; \
+    DEFINE FIELD IF NOT EXISTS is_deleted ON TABLE actor TYPE bool DEFAULT false; \
+    DEFINE FIELD IF NOT EXISTS last_changed_ns ON TABLE actor TYPE int; \
+    DEFINE FIELD IF NOT EXISTS last_tx_ulid ON TABLE actor TYPE string; \
+    DEFINE FIELD IF NOT EXISTS attributes ON TABLE actor TYPE option<object> FLEXIBLE; \
+    DEFINE TABLE IF NOT EXISTS instance SCHEMAFULL; \
+    DEFINE FIELD IF NOT EXISTS is_deleted ON TABLE instance TYPE bool DEFAULT false; \
+    DEFINE FIELD IF NOT EXISTS last_changed_ns ON TABLE instance TYPE int; \
+    DEFINE FIELD IF NOT EXISTS last_tx_ulid ON TABLE instance TYPE string; \
+    DEFINE FIELD IF NOT EXISTS attributes ON TABLE instance TYPE option<object> FLEXIBLE;";
 
 /// The embedded database the sync path writes and the query loopback
 /// reads.
@@ -113,6 +136,13 @@ impl RecordCache {
             )
             .await
             .map_err(engine_error("the database tables did not initialize"))?;
+        // The facts tables boot after the sync tables and only add to the
+        // schema: a database from an older build opens unchanged, and the
+        // sync path keeps writing the SCHEMALESS `record` table.
+        engine
+            .query(FACTS_GRAPH_DDL)
+            .await
+            .map_err(engine_error("the facts tables did not initialize"))?;
         Ok(RecordCache {
             engine,
             apply_lock: tokio::sync::Mutex::new(()),
@@ -137,6 +167,22 @@ impl RecordCache {
             .await
             .map_err(engine_error("the heartbeat table did not initialize"))?;
         Ok(heartbeat)
+    }
+
+    /// A handle bound to the record-data namespace, where the sync tables
+    /// and the facts tables live; the schema reads and the facts queries
+    /// of the diagnostics go through it.
+    ///
+    /// # Errors
+    /// Returns the error of the namespace activation.
+    pub async fn facts_client(&self) -> Result<Surreal<Db>, SyncError> {
+        let facts = self.engine.clone();
+        facts
+            .use_ns(DATA_NAMESPACE)
+            .use_db(DATA_DATABASE)
+            .await
+            .map_err(engine_error("the database namespace did not activate"))?;
+        Ok(facts)
     }
 
     /// The value of one record, or `None` when absent or tombstoned.
@@ -496,3 +542,8 @@ impl ChangeApplier for RecordCache {
 #[cfg(test)]
 #[path = "records_tests.rs"]
 mod records_tests;
+
+#[cfg(test)]
+#[path = "schema_tests.rs"]
+mod schema_tests;
+
