@@ -280,6 +280,9 @@ impl RecordCache {
             (BIND_META_KEY.into(), META_STREAM_KEY.into()),
             (BIND_RECORD_TABLE.into(), RECORD_TABLE.into()),
         ];
+        // The tiebreak is bound once per transaction; the statements need
+        // the bind name, the value is the transaction ULID bound above.
+        let tx_id = BIND_TX_ID;
         for (index, op) in transaction.operations.iter().enumerate() {
             let key = format!("k{index}");
             let version = format!("v{index}");
