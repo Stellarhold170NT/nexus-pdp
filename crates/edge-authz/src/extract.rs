@@ -1,8 +1,10 @@
-//! Body extraction with the Nexus error semantics of CONTRACT §2: the body
-//! is parsed before the token, and the four body failures answer plain text
-//! with the status the contract pins — 413 over the 2 MB limit, 415 for a
-//! missing `Content-Type: application/json`, 400 for invalid JSON, 422 for
-//! a missing or wrong-typed required field.
+//! Body extraction with the Nexus error semantics of CONTRACT §2: the four
+//! body failures answer plain text with the status the contract pins — 413
+//! over the 2 MB limit, 415 for a missing `Content-Type: application/json`,
+//! 400 for invalid JSON, 422 for a missing or wrong-typed required field —
+//! for requests that carry a bearer token; a request with no bearer token
+//! is rejected by the [`crate::bearer::BearerPresent`] gate before this
+//! extractor runs.
 
 use axum::extract::{FromRequest, Request};
 use axum::extract::rejection::JsonRejection;

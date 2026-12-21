@@ -8,7 +8,7 @@ use axum::response::Response;
 use axum::Json;
 use serde_json::Value;
 
-use crate::bearer::require_bearer;
+use crate::bearer::{require_bearer, BearerPresent};
 use crate::error::ApiError;
 use crate::evaluate::{build_opa_input, run_allowed, run_bulk};
 use crate::extract::PlainJson;
@@ -16,13 +16,16 @@ use crate::queries::{AllowedQuery, BulkAuthorizationResult};
 use crate::{finish_decision, AuthzState, StaleSnapshot};
 use axum::response::IntoResponse;
 
-/// `POST /allowed` (CONTRACT §3.1): the body is parsed before the token,
-/// the check runs with the whole-decision deadline, and a failed or
-/// resultless query answers the normal deny.
+/// `POST /allowed` (CONTRACT §3.1): a request with no bearer token answers
+/// the 401 JSON body before any body parsing ([`BearerPresent`] runs ahead
+/// of the body extractor), a presented token is verified after the body
+/// failures keep their §2 statuses, the check runs with the whole-decision
+/// deadline, and a failed or resultless query answers the normal deny.
 pub(crate) async fn allowed_handler(
     State(state): State<Arc<AuthzState>>,
     snapshot: StaleSnapshot,
     headers: axum::http::HeaderMap,
+    _bearer_present: BearerPresent,
     PlainJson(query): PlainJson<AllowedQuery>,
 ) -> Response {
     if let Err(response) = require_bearer(&state, &headers) {
@@ -127,6 +130,20 @@ mod tests {
             .unwrap()
     }
 
+    async fn post_without_bearer(router: Router, body: &str) -> Response {
+        router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/allowed")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
     const CHECK: &str = r#"{"user":{"key":"u"},"action":"read","resource":{"type":"document"}}"#;
 
     #[tokio::test]
@@ -149,6 +166,52 @@ mod tests {
         assert!(calls[0].1.get("sdk").is_none());
         assert!(calls[0].1.get("use_debugger").is_none());
         assert!(calls[0].1.get("stale_seconds").is_none());
+        assert!(calls[0].1.get("tenant").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_top_level_tenant_rides_the_opa_input() {
+        let (state, opa) = fixture(Some("right")).await;
+        let body = r#"{"tenant":"t-1","user":{"key":"u"},"action":"read","resource":{"type":"document"}}"#;
+        let response = post_json(router(state), "/allowed", body).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let calls = opa.calls();
+        assert_eq!(calls[0].1["tenant"], "t-1");
+    }
+
+    #[tokio::test]
+    async fn a_missing_bearer_answers_401_before_the_body_is_parsed() {
+        // No bearer at all: the 401 wins over every body failure — a body
+        // that is not valid JSON would answer 400 and a missing content
+        // type 415 if the body were touched first.
+        let (state, opa) = fixture(Some("right")).await;
+        let response = post_without_bearer(router(state), "{not json").await;
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"message": "Unauthorized"})
+        );
+        opa.expect_no_calls();
+    }
+
+    #[tokio::test]
+    async fn a_request_without_any_authorization_header_answers_401_before_the_content_type() {
+        // The body is dropped without a Content-Type header at all, so the
+        // 415 the body extractor would answer is never reached.
+        let (state, opa) = fixture(Some("right")).await;
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/allowed")
+                    .body(Body::from(CHECK))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+        opa.expect_no_calls();
     }
 
     #[tokio::test]
