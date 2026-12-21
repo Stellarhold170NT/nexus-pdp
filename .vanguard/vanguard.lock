@@ -23,11 +23,11 @@
       "content_hash": "sha256:f86145090382e9a2c71cb0c0d4c1b38ae9ffb88e0e651871fc37b2820d302dc1"
     },
     "compat-matrix": {
-      "anchor": "1ac8ef2270bbb499991e413c911c3c8491ea06ce",
-      "observed_at": "2026-12-21T07:01:15Z",
-      "scope_tree_hash": "sha256v2:94b2158847f1a1a7e2be49a6b0aa6b4619be0dbb2f208b953be1c660ed39dc1d",
-      "scope_file_count": 120,
-      "content_hash": "sha256:5c1394a4c802b69a91d16c236ec12c85c8b2c79442f71beddde66bfdff7c550f"
+      "anchor": "53f429320c1fb5b8b11b89340a3e9985837cb5ce",
+      "observed_at": "2026-12-21T09:27:21Z",
+      "scope_tree_hash": "sha256v2:196ffaa47f6ceddd49c2fca2f361852480ad8379084cf3c8cebc9f98cab24e5d",
+      "scope_file_count": 130,
+      "content_hash": "sha256:9e339ef3d52f64a70ab0e847c4e4ba7e683da284e582470b8113b05f80435a5a"
     },
     "contract": {
       "anchor": "f7ad021d07af0b67a7b347df781b9a7d83ab2fa9",
