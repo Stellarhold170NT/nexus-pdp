@@ -115,7 +115,14 @@ try:
 except Exception:
     pass
 
-body_sha16 = hashlib.sha256(resp_body).hexdigest()[:16]
+normalized_body = resp_body
+if path.startswith("/.well-known/"):
+    origin = urlparse(base_url)
+    normalized_body = resp_body.replace(
+        (origin.scheme + "://" + origin.netloc).encode("utf-8"),
+        b"BASE_URL_PLACEHOLDER",
+    )
+body_sha16 = hashlib.sha256(normalized_body).hexdigest()[:16]
 
 emit(
     {
