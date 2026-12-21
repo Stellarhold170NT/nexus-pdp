@@ -1,0 +1,9 @@
+{
+  "method": "POST",
+  "path": "/allowed_url",
+  "header_names": ["Authorization", "Content-Type"],
+  "body": {
+    "user": "user-synth-001",
+    "url": "/synthetic/path-001"
+  }
+}
