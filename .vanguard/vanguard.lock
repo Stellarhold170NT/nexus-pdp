@@ -16,11 +16,11 @@
       "content_hash": "sha256:3480db6ceea71ff97ef347bd5f190ce0d707449f14c38636c438bbbd8b84053a"
     },
     "arch-blueprint": {
-      "anchor": "1b2141a2d9bd6cd3fb7eb1c50f7a4c53f1488e97",
-      "observed_at": "2026-12-21T07:01:08Z",
-      "scope_tree_hash": "sha256v2:266163d7efabbe7910de101966b5e03e8e62117d43c03e831ed8fe74cbe79c54",
-      "scope_file_count": 68,
-      "content_hash": "sha256:e5c3a331fe966a4e65c408cb91b5d335e3128f98e740c91bcac0e55fc8dad2b9"
+      "anchor": "70946271139a3fa212d7953ab807cec2cbea68ea",
+      "observed_at": "2026-12-21T08:27:02Z",
+      "scope_tree_hash": "sha256v2:b23c6ecb3fc919abedacfcb4d1eb4fb970c08d2e04680f20019eca4b1d8ebb91",
+      "scope_file_count": 71,
+      "content_hash": "sha256:a99357e5ff60f2c196fc1e5b61c427238376d8aa47bb70970b8f340012c28bd6"
     },
     "compat-matrix": {
       "anchor": "1ac8ef2270bbb499991e413c911c3c8491ea06ce",
