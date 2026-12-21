@@ -2,10 +2,10 @@
   "version": 1,
   "docs": {
     "adr-decisions": {
-      "anchor": "91f1b18bd48296e1fffa9bb90c84944b88ad787b",
-      "observed_at": "2026-12-20T20:24:18Z",
-      "scope_tree_hash": "sha256v2:6329aca0614b0686c5a8b1b93100c46842fecad298802740e2d3907ce0817acd",
-      "scope_file_count": 67,
+      "anchor": "3d9ee8d0bf8bbb7908391fb50cecb7185e6cf46f",
+      "observed_at": "2026-12-21T00:07:28Z",
+      "scope_tree_hash": "sha256v2:c72c64b6377c27ad9386a999d8e9d15d065eb668d89420c5ca103435e7174caf",
+      "scope_file_count": 68,
       "content_hash": "sha256:cf82053e9bc44c8193a38e909603b3e34842a5c23badd9ac0219879c102e3f59"
     },
     "agents": {
@@ -16,24 +16,24 @@
       "content_hash": "sha256:3480db6ceea71ff97ef347bd5f190ce0d707449f14c38636c438bbbd8b84053a"
     },
     "arch-blueprint": {
-      "anchor": "91f1b18bd48296e1fffa9bb90c84944b88ad787b",
-      "observed_at": "2026-12-20T20:24:24Z",
-      "scope_tree_hash": "sha256v2:6329aca0614b0686c5a8b1b93100c46842fecad298802740e2d3907ce0817acd",
-      "scope_file_count": 67,
+      "anchor": "3d9ee8d0bf8bbb7908391fb50cecb7185e6cf46f",
+      "observed_at": "2026-12-21T00:07:35Z",
+      "scope_tree_hash": "sha256v2:c72c64b6377c27ad9386a999d8e9d15d065eb668d89420c5ca103435e7174caf",
+      "scope_file_count": 68,
       "content_hash": "sha256:305c72b2e628a1481e2ac54f807c3585ebe48862e7b9a2a8574cc8a89890cc7c"
     },
     "compat-matrix": {
-      "anchor": "91f1b18bd48296e1fffa9bb90c84944b88ad787b",
-      "observed_at": "2026-12-20T20:24:30Z",
-      "scope_tree_hash": "sha256v2:c5371da434547e7649a2a5511d639fe326fd492b0f21ace64ae141f951666ff6",
-      "scope_file_count": 73,
+      "anchor": "3d9ee8d0bf8bbb7908391fb50cecb7185e6cf46f",
+      "observed_at": "2026-12-21T00:07:40Z",
+      "scope_tree_hash": "sha256v2:507f40f9ac914990eef6bfc12c575b43333a5e64decfe33106e4b90b6ea7ce9d",
+      "scope_file_count": 74,
       "content_hash": "sha256:f627185208105437c032b14d46b71b9a63484fc5a326281bb332d615d4010101"
     },
     "contract": {
-      "anchor": "91f1b18bd48296e1fffa9bb90c84944b88ad787b",
-      "observed_at": "2026-12-20T20:24:35Z",
-      "scope_tree_hash": "sha256v2:6329aca0614b0686c5a8b1b93100c46842fecad298802740e2d3907ce0817acd",
-      "scope_file_count": 67,
+      "anchor": "3d9ee8d0bf8bbb7908391fb50cecb7185e6cf46f",
+      "observed_at": "2026-12-21T00:07:45Z",
+      "scope_tree_hash": "sha256v2:c72c64b6377c27ad9386a999d8e9d15d065eb668d89420c5ca103435e7174caf",
+      "scope_file_count": 68,
       "content_hash": "sha256:72343bb20aba9bc4e655b0876cac900b1b1bc58f08dd65be9283ebe45f09d150"
     },
     "copybara-plan": {
@@ -44,10 +44,10 @@
       "content_hash": "sha256:8b9773bfc4619a086dddff18de846eeb3254069cdd9448fb16b337a87edaec1e"
     },
     "execution-plan": {
-      "anchor": "91f1b18bd48296e1fffa9bb90c84944b88ad787b",
-      "observed_at": "2026-12-20T20:24:41Z",
-      "scope_tree_hash": "sha256v2:459e1f4f838e5524e5dc14b9a10ec9e82fd52078067e1427b0db8da044f393b4",
-      "scope_file_count": 74,
+      "anchor": "3d9ee8d0bf8bbb7908391fb50cecb7185e6cf46f",
+      "observed_at": "2026-12-21T00:07:51Z",
+      "scope_tree_hash": "sha256v2:83aec7b47fae39974600d8545a7bf5602484060d1d23eb664393917454b02c1c",
+      "scope_file_count": 75,
       "content_hash": "sha256:345e3cbad4afb136a51ee761478ae18895bfb0476fecdd8540205ac94ae33283"
     },
     "governance": {
@@ -65,10 +65,10 @@
       "content_hash": "sha256:ba6e009d5198552e5b650662a0b65c7b87d360e650e5df53c1d3b9d766fdd162"
     },
     "image-footprint": {
-      "anchor": "91f1b18bd48296e1fffa9bb90c84944b88ad787b",
-      "observed_at": "2026-12-20T20:24:47Z",
-      "scope_tree_hash": "sha256v2:7d6a9612069b4c60307bb3ccf847ea44a18467f15f98e96496d34198ab7f241f",
-      "scope_file_count": 67,
+      "anchor": "3d9ee8d0bf8bbb7908391fb50cecb7185e6cf46f",
+      "observed_at": "2026-12-21T00:07:57Z",
+      "scope_tree_hash": "sha256v2:040936dd30d6ac675a9462bd07cfc7203dc8fd4ef9cf43f6230fec29d96f6c52",
+      "scope_file_count": 68,
       "content_hash": "sha256:a0d832bb4777963d4483bf1da9e85641a51a90a00a433a67ab0768cc35789a98"
     },
     "loop-engineering": {
