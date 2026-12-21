@@ -1,0 +1,10 @@
+{
+  "method": "OPTIONS",
+  "path": "/allowed",
+  "header_names": [
+    "Authorization",
+    "Origin",
+    "Access-Control-Request-Method"
+  ],
+  "body": null
+}
