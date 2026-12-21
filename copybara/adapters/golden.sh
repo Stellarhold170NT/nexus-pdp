@@ -9,4 +9,4 @@ set -uo pipefail
 ADAPTER_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_common.sh
 . "$ADAPTER_HERE/_common.sh"
-adapter_main golden
+adapter_main golden "$@"
