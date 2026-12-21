@@ -1,0 +1,20 @@
+{
+  "method": "POST",
+  "path": "/access/v1/search/subject",
+  "header_names": ["Authorization", "Content-Type"],
+  "body": {
+    "subject": {
+      "type": "user"
+    },
+    "action": {
+      "name": "read"
+    },
+    "resource": {
+      "type": "document",
+      "id": "resource-synth-001",
+      "properties": {
+        "tenant": "tenant-synth-001"
+      }
+    }
+  }
+}

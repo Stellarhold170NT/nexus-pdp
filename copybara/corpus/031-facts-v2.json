@@ -1,0 +1,8 @@
+{
+  "method": "GET",
+  "path": "/v2/facts/test/test",
+  "header_names": [
+    "Authorization"
+  ],
+  "body": null
+}

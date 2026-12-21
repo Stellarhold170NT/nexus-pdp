@@ -1,0 +1,10 @@
+{
+  "method": "POST",
+  "path": "/authorized_users",
+  "header_names": ["Authorization", "Content-Type"],
+  "body": {
+    "tenant": "tenant-synth-001",
+    "resource": "resource-synth-001",
+    "action": "read"
+  }
+}

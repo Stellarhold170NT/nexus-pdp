@@ -1,0 +1,8 @@
+{
+  "method": "POST",
+  "path": "/user-tenants",
+  "header_names": ["Authorization", "Content-Type"],
+  "body": {
+    "user": "user-synth-001"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "method": "GET",
+  "path": "/cloud/",
+  "header_names": [
+    "Authorization"
+  ],
+  "body": null
+}

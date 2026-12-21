@@ -1,0 +1,6 @@
+{
+  "method": "POST",
+  "path": "/allowed",
+  "header_names": ["Authorization", "Content-Type"],
+  "body": "not-json{{"
+}

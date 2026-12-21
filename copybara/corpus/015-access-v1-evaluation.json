@@ -1,0 +1,25 @@
+{
+  "method": "POST",
+  "path": "/access/v1/evaluation",
+  "header_names": ["Authorization", "Content-Type"],
+  "body": {
+    "subject": {
+      "type": "user",
+      "id": "user-synth-001",
+      "properties": {
+        "email": "user-synth-001@synthetic.invalid"
+      }
+    },
+    "action": {
+      "name": "read"
+    },
+    "resource": {
+      "type": "document",
+      "id": "resource-synth-001",
+      "properties": {
+        "tenant": "tenant-synth-001"
+      }
+    },
+    "context": {}
+  }
+}

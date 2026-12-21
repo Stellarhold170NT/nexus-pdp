@@ -1,0 +1,765 @@
+{
+  "capture": {
+    "captured_at": "2026-12-21T05:06:47Z",
+    "credential": "runtime-only bearer token from the environment; never stored here",
+    "instance": "permitio/nexus-pdp:0.8.4 at http://127.0.0.1:17000 (host mapping of container port 7000)",
+    "piece_recipes": {
+      "body_sha16": "sha256 of the raw response body, first 16 hex; /.well-known/* bodies are normalized by replacing the called origin with BASE_URL_PLACEHOLDER first",
+      "content_type": "response Content-Type media type without parameters, or absent",
+      "decision": "string value of the decision key in the response body",
+      "decisions_sha16": "sha256 of the canonical JSON (sorted keys, compact) of the response decisions array, first 16 hex",
+      "header_names": "response header names, sorted, deduplicated, comma-joined",
+      "ready": "stringified ready key of the response body",
+      "stale_seconds": "response X-Permit-Stale-Seconds header value when numeric, else absent",
+      "state_sha16": "sha256 of the canonical JSON of the response ready/state pair, first 16 hex"
+    },
+    "run_ids": [
+      "r1",
+      "r2",
+      "r3"
+    ],
+    "scope_notes": [
+      "Rows 16, 18 and 19 are declared multi-phase in coverage.json; the captured wire for their corpus cases records the currently reachable steady state only, because exercising cold-boot, shutdown, disconnect, expiry and recovery transitions requires controlled restarts of the shared live instance, which a capture pass must not perform.",
+      "Row 27 (sync) is covered by corpus case 027-sync, which probes GET /ready across the declared phases initial, update, gap, replay, recovered. The NATS leaf link terminates at the vendor cloud hub, so gap, replay and recovery transitions cannot be produced by a read-only pass; every recorded step reflects the reachable connected steady state (health plane at capture time: state ready, nats_leaf up, hub_link up, ingest up, ingest_consumer up). The public /ready body carries no ready or state keys in the reachable state, so the ready and state_sha16 recipes do not apply to the recorded steps. The wire was captured in two live passes: a re-execution of the r1 baseline procedure at 2026-12-21T05:23:38Z and an additional pass recorded as run r3 at 2026-12-21T05:24:32Z; both match the steady state that runs r1 and r2 recorded for the same request (case 022-ready)."
+    ]
+  },
+  "digest": "sha256:097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45",
+  "observations": {
+    "001-allowed": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "c3e3c4bb46bbb8154009cee348150e91c2883a52c84645099b95970c2859fb56",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "012427979fa33752",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "422"
+            }
+          }
+        ]
+      }
+    },
+    "002-allowed-bulk": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "2474a2dde9d09c1b1e8628010c795e5c481dd0001eb658a1338c0a8bba663bc9",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "b3101e854dc5a667",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "422"
+            }
+          }
+        ]
+      }
+    },
+    "003-user-permissions": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "dbecff4c928f8cc3a184e1f7f8ed23b5023fcd49aa33faf371ca948e604c8618",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "012427979fa33752",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "422"
+            }
+          }
+        ]
+      }
+    },
+    "004-authorized-users": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "421c7b22d20abbee31e3a49aa909cd8d7615ad217365f233bad984d1d4a4ce77",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "6c974a72a9115cb5",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "422"
+            }
+          }
+        ]
+      }
+    },
+    "005-user-tenants": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "60bba39d0c1caf107415bfc750e9101969d585aa60c3d834f632c198101f791e",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "021f013a2c0ce1dc",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "422"
+            }
+          }
+        ]
+      }
+    },
+    "006-allowed-all-tenants": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "328e19093f9413d2a7a71b587b5c6ada06e005eb50eee07c722e084a257d94e6",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "007-allowed-url": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "7ed04bcf9727efe99a84a3fa57d04e66dfdf071f8198711dcb91b32e97aa2a5f",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "010-err-missing-bearer": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "80767834b7a6d2515588e32bc8bb4eda959566b2118beee7b06c30d31ce23c63",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "3e7db788e384631f",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "401"
+            }
+          }
+        ]
+      }
+    },
+    "011-err-malformed-json": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "46f9c0a9050f07a9cef15dfd6e104733d74fbcb80cce6791511b63e150c719f7",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "76f65d1569ab9dd1",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "400"
+            }
+          }
+        ]
+      }
+    },
+    "012-err-unknown-route": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "ec8b4507a048cb1636f48720691c1c77124e889a47e7b4653aea74398b8bb19f",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "013-err-v1-body-allowed": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "16e5cec3a91d07e9c9cd836b5fa4c0ff97d578e2dc86ef1ac0c6d6e738121b28",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "021f013a2c0ce1dc",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "422"
+            }
+          }
+        ]
+      }
+    },
+    "014-well-known-authzen-configuration": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "bc5e510fe1fed44f6fe0cdc9f018568799c2729ca42c3942e953d727449b6db8",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "7654220d57f4e45c",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          }
+        ]
+      }
+    },
+    "015-access-v1-evaluation": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "d22ee14df6a99ec9b8b30c4c62d88fe9c4869995af6242b6487cf15d6a743904",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "f74d744451ed1350",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "500"
+            }
+          }
+        ]
+      }
+    },
+    "016-access-v1-evaluations": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "be355b31990e026d15aed2fcd5492cbf64f8689d87a7e2b0f08259ec0d3a80f1",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "f74d744451ed1350",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "500"
+            }
+          }
+        ]
+      }
+    },
+    "017-access-v1-search-subject": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "6e7f885f95bb4463b287ce32f73f0965321e3e950daab72d79e88b90ff8a7b83",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "f74d744451ed1350",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "500"
+            }
+          }
+        ]
+      }
+    },
+    "018-access-v1-search-resource": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "440613e2d683f3e55fdbca82fa3dff72aeddb4bcb355524f167017305f849f02",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "f74d744451ed1350",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "500"
+            }
+          }
+        ]
+      }
+    },
+    "019-access-v1-search-action": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "4e96c9d77c66e623afd45001107e19025ce6813d8eb620d6b3d6038f269bf1a2",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "f74d744451ed1350",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "500"
+            }
+          }
+        ]
+      }
+    },
+    "020-health": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "9cdc504cba5a6727fa6c6f9d5ef2c8ea61b68bf1ff6e73cf501953704712878c",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          }
+        ]
+      }
+    },
+    "021-healthy": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "fcee73eb1e1aa38a545dd2a43347f820ad1b2fced225ab2c6c88071bb09068e8",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          }
+        ]
+      }
+    },
+    "022-ready": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "cea4cf14deeddedd3beaa96e2127b0579247682888fab2fb1258d908e649e0f9",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          }
+        ]
+      }
+    },
+    "023-allowed-abac-deny": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "db7ecb8b518c8f0f6a6655ed25fd1a1da78e99f4b125205306019bbb2b3965e9",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "012427979fa33752",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "422"
+            }
+          }
+        ]
+      }
+    },
+    "024-allowed-stale-header": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "25a9f45ae639a0eedf55b60477ce861291400bb0933848c5d5fe6b85a01b0349",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "3cf3289d895b2a9b",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "422"
+            }
+          }
+        ]
+      }
+    },
+    "025-offline-mode-allowed": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "51a4489f07de7dc3d93f523f44c3d6477679de2f5c7d055ca22730a91bf3f7ef",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "ffa45005ad427319",
+              "content_type": "text/plain",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "422"
+            }
+          }
+        ]
+      }
+    },
+    "026-trino-allowed": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "49b67c5efcfb306004d993561e0c030dda534caf02309d77d608369e894eaa4d",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "027-sync": {
+      "evidence": [
+        "r1",
+        "r3"
+      ],
+      "input_sha256": "445ebcd11362eda2e6aa786c1bbad7c985d10c8a2b464d2cb57b7c0f10ebb754",
+      "wire": {
+        "steps": [
+          {
+            "name": "initial",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          },
+          {
+            "name": "update",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          },
+          {
+            "name": "gap",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          },
+          {
+            "name": "replay",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          },
+          {
+            "name": "recovered",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          }
+        ]
+      }
+    },
+    "027-trino-row-filter": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "b953b94fb0383eafaf0a5519dfa611d98c4bd3c1f6aa24a894f28bec41146ffe",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "028-trino-batch-column-masking": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "23bb074e471acc7df88bd44c641ad0fd77480169991f6e14e9d8f9cdc619d1ae",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "029-local-cache": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "205cab93c11e413577cfda1c5d6defb56615074f0c36716bdbf69d7a4602dd59",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "030-facts": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "922b08c84994c0a4f1220e51c3cd034d0d5450e1cd6608643a6ee7c11e447247",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "031-facts-v2": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "80ec68c68e2e1f0644a9a3a04da7d314012014674043a1f654bdc2006be87faf",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "032-cloud-route": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "ba62973b559271b0c244f576f61efe7d3b9a01ba3f219a9f196834c75af8619c",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "033-policy-updater-trigger": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "13c6b8b84fbdc8d26b4bd2f32f4db500ba807ffc25ff5334860f42e322b1f30d",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "034-data-updater-trigger": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "815f388c1737fe8fc9b47ce0317611a4ce8f5b68aec49db05c97df13239e4bd6",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "035-metrics-absence": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "aebdd2c3c631535320585324b6e5a807469d9f77e46952b97ef092915f40797c",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "connection,content-length,date",
+              "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "036-allowed-cors": {
+      "evidence": [
+        "r1",
+        "r2"
+      ],
+      "input_sha256": "cf4736282903f73806b220fac09d8f16752245bc89ebd453a2e233b354267638",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "body_sha16": "e3b0c44298fc1c14",
+              "content_type": "absent",
+              "header_names": "allow,connection,content-length,date",
+              "status": "405"
+            }
+          }
+        ]
+      }
+    }
+  }
+}

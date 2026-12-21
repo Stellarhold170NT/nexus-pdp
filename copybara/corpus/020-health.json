@@ -1,0 +1,6 @@
+{
+  "method": "GET",
+  "path": "/health",
+  "header_names": ["Authorization"],
+  "body": null
+}

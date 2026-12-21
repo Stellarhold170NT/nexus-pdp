@@ -1,0 +1,17 @@
+{
+  "method": "POST",
+  "path": "/trino/batch-column-masking",
+  "header_names": ["Authorization", "Content-Type"],
+  "body": {
+    "user": "user-synth-001",
+    "tenant": "tenant-synth-001",
+    "resources": [
+      {
+        "catalog": "catalog-synth",
+        "schema": "schema-synth",
+        "table": "table-synth",
+        "columns": ["col-synth-001", "col-synth-002"]
+      }
+    ]
+  }
+}

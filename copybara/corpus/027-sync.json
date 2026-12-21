@@ -1,0 +1,16 @@
+{
+  "method": "GET",
+  "path": "/ready",
+  "header_names": ["Authorization"],
+  "body": null,
+  "auth": "provided",
+  "scenario": "sync",
+  "setup": "controlled NATS leaf link transitions (initial sync, update, gap, replay, recovery) on a dedicated instance; a read-only pass against the shared live instance records the reachable connected steady state only",
+  "expect": [
+    { "name": "initial", "status": 200 },
+    { "name": "update", "status": 200 },
+    { "name": "gap", "status": 200 },
+    { "name": "replay", "status": 200 },
+    { "name": "recovered", "status": 200 }
+  ]
+}
