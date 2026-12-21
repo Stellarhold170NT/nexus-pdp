@@ -1,7 +1,12 @@
 //! The loopback servers behind OPA (CONTRACT §1): the query loopback on
 //! 7002, which resolves relationship data for OPA, and the bundle loopback
 //! on 7003, which serves OPA the Rego bundle. Both bind loopback only; the
-//! binding and the server lifecycle belong to the binary wiring.
+//! binding and the server lifecycle belong to the binary wiring. The
+//! store-backed query source of the `store` module evaluates the actor,
+//! relation and attribute facts of the embedded database (ARCH-BLUEPRINT
+//! §3: the loopback reads the store).
+
+#![cfg_attr(test, allow(clippy::unwrap_used))]
 
 use std::sync::Arc;
 
@@ -17,9 +22,11 @@ use axum::{Json, Router};
 
 use edge_config::Secret;
 
-/// The database-backed side of the query loopback. The storage layer
-/// implements this once it exists; the routes, the token gate, and the
-/// response pass-through below are the loopback contract.
+pub mod store;
+
+/// The database-backed side of the query loopback. The store-backed
+/// implementation is [`store::StoreSource`]; the routes, the token gate,
+/// and the response pass-through below are the loopback contract.
 #[async_trait]
 pub trait QuerySource: Send + Sync {
     async fn abac_evaluate(&self, body: Bytes) -> Response;
@@ -52,19 +59,15 @@ pub fn query_router(token: Option<Secret>, source: Arc<dyn QuerySource>) -> Rout
     Router::new()
         .route(
             "/v1/abac/evaluate",
-            post(
-                |State(state): State<QueryState>, body: Bytes| async move {
-                    state.source.abac_evaluate(body).await
-                },
-            ),
+            post(|State(state): State<QueryState>, body: Bytes| async move {
+                state.source.abac_evaluate(body).await
+            }),
         )
         .route(
             "/v1/abac/evaluate/bulk",
-            post(
-                |State(state): State<QueryState>, body: Bytes| async move {
-                    state.source.abac_evaluate_bulk(body).await
-                },
-            ),
+            post(|State(state): State<QueryState>, body: Bytes| async move {
+                state.source.abac_evaluate_bulk(body).await
+            }),
         )
         .route(
             "/v1/actors/{actor_id}/triples",
@@ -84,11 +87,9 @@ pub fn query_router(token: Option<Secret>, source: Arc<dyn QuerySource>) -> Rout
         )
         .route(
             "/v1/tenants/attributes",
-            post(
-                |State(state): State<QueryState>, body: Bytes| async move {
-                    state.source.tenant_attributes(body).await
-                },
-            ),
+            post(|State(state): State<QueryState>, body: Bytes| async move {
+                state.source.tenant_attributes(body).await
+            }),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -163,7 +164,11 @@ pub fn bundle_router(source: Arc<dyn BundleSource>) -> Router {
         "/bundle",
         get(|| async move {
             match source.current_bundle().await {
-                Some(bytes) => ([(axum::http::header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
+                Some(bytes) => (
+                    [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
+                    bytes,
+                )
+                    .into_response(),
                 None => (StatusCode::NOT_FOUND, "no bundle assembled").into_response(),
             }
         }),
@@ -207,8 +212,8 @@ mod tests {
         }
     }
 
-    fn token() -> Option<Secret> {
-        Some(Secret::from("loopback-token".to_string()))
+    fn token() -> Secret {
+        Secret::from("loopback-token".to_string())
     }
 
     async fn call(
@@ -249,23 +254,16 @@ mod tests {
 
     #[tokio::test]
     async fn the_query_loopback_rejects_a_wrong_or_absent_token() {
-        let router = query_router(token(), Arc::new(FixedQuery));
+        let router = query_router(Some(token()), Arc::new(FixedQuery));
         for auth in [None, Some("Bearer wrong"), Some("BEARER loopback-token")] {
-            let (status, _) = call(
-                router.clone(),
-                "POST",
-                "/v1/abac/evaluate",
-                auth,
-                "{}",
-            )
-            .await;
+            let (status, _) = call(router.clone(), "POST", "/v1/abac/evaluate", auth, "{}").await;
             assert_eq!(status, StatusCode::UNAUTHORIZED, "auth {auth:?}");
         }
     }
 
     #[tokio::test]
     async fn the_query_loopback_serves_verified_calls_on_every_route() {
-        let router = query_router(token(), Arc::new(FixedQuery));
+        let router = query_router(Some(token()), Arc::new(FixedQuery));
         let (status, body) = call(
             router.clone(),
             "POST",

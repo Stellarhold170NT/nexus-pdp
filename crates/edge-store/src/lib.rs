@@ -18,6 +18,7 @@ pub mod markers;
 mod record_key;
 pub mod records;
 pub mod relations;
+pub mod triples;
 #[cfg(test)]
 mod test_support;
 
@@ -50,6 +51,7 @@ pub use relations::{
     RelationEdge, RelationEndpoint, RelationKind, RelationSettlement, RELATED_TABLE, ASSIGNED_TABLE,
 };
 pub use facts::{FactKind, FactRow, FactSettlement};
+pub use triples::{FactSnapshot, RelationTriple};
 
 /// The store the sync path writes and the query loopback reads: the
 /// active record cache plus the generation layout of `EDGE_DB_PATH`.
@@ -235,6 +237,56 @@ impl EdgeStore {
     /// Returns the error of the fact read.
     pub async fn fact(&self, kind: FactKind, id: &[String]) -> Result<Option<FactRow>, SyncError> {
         self.active.lock().await.cache.fact(kind, id).await
+    }
+
+    /// The live assigned edges that point from one actor endpoint: the
+    /// actor side of the triples reads (CONTRACT §1).
+    ///
+    /// # Errors
+    /// Returns the error of the edge read.
+    pub async fn assigned_from(
+        &self,
+        source: &RelationEndpoint,
+    ) -> Result<Vec<RelationTriple>, SyncError> {
+        self.active.lock().await.cache.assigned_from(source).await
+    }
+
+    /// The live assigned edges that point at one instance endpoint: the
+    /// instance side of the triples reads (CONTRACT §1).
+    ///
+    /// # Errors
+    /// Returns the error of the edge read.
+    pub async fn assigned_to(
+        &self,
+        target: &RelationEndpoint,
+    ) -> Result<Vec<RelationTriple>, SyncError> {
+        self.active.lock().await.cache.assigned_to(target).await
+    }
+
+    /// The live related edges that touch one instance endpoint on either
+    /// side (CONTRACT §1).
+    ///
+    /// # Errors
+    /// Returns the error of the edge read.
+    pub async fn related_touching(
+        &self,
+        endpoint: &RelationEndpoint,
+    ) -> Result<Vec<RelationTriple>, SyncError> {
+        self.active
+            .lock()
+            .await
+            .cache
+            .related_touching(endpoint)
+            .await
+    }
+
+    /// The live facts of one table with their attribute bags (CONTRACT
+    /// §1: the attribute-fact evaluation reads these).
+    ///
+    /// # Errors
+    /// Returns the error of the fact read.
+    pub async fn live_facts(&self, kind: FactKind) -> Result<Vec<FactSnapshot>, SyncError> {
+        self.active.lock().await.cache.live_facts(kind).await
     }
 
     /// The generation that serves right now.
