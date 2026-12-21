@@ -154,6 +154,76 @@ class Gate(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_case(dict(case, scenario="stale", setup="controlled clock"), manifest["18"], "stale")
 
+    def test_multiphase_state_pieces(self):
+        entry = manifest["27"]
+        phases = entry["phases"]["sync"]
+        case = dict(method="GET", path="/ready", body=None, auth="provided", scenario="sync",
+                    setup="controlled sync transitions",
+                    expect=[dict(name=name, status=200) for name in phases])
+
+        def phase_wire(**updates):
+            steps = []
+            for item in case["expect"]:
+                piece = dict(status="200", header_names="content-type",
+                             content_type="application/json", body_sha16="1234567890abcdef",
+                             ready="true", state_sha16="1234567890abcdef")
+                piece.update(updates)
+                steps.append(dict(name=item["name"], pieces=piece))
+            return {"steps": steps}
+
+        validate(phase_wire(), case, entry)
+        for field in ("status", "content_type", "body_sha16", "ready", "state_sha16"):
+            data = phase_wire()
+            del data["steps"][1]["pieces"][field]
+            with self.assertRaises(ValueError):
+                validate(data, case, entry)
+        with self.assertRaises(ValueError):
+            validate(phase_wire(ready="yes"), case, entry)
+        with self.assertRaises(ValueError):
+            validate(phase_wire(state_sha16="nothex"), case, entry)
+
+    def test_state_pieces_absent_on_single_phase(self):
+        with self.assertRaises(ValueError):
+            validate(wire(ready="true", state_sha16="1234567890abcdef"), case, entry)
+
+    def test_decisions_sha16_on_bulk_rows(self):
+        entry = manifest["2"]
+        case = dict(method="POST", path="/allowed/bulk", body={"requests": []}, auth="provided",
+                    scenario="mixed", expect=[dict(name="request", status=200)])
+        base = dict(status="200", header_names="content-type", content_type="application/json",
+                    body_sha16="1234567890abcdef", decisions_sha16="1234567890abcdef")
+        validate({"steps": [dict(name="request", pieces=dict(base))]}, case, entry)
+        with self.assertRaises(ValueError):
+            validate({"steps": [dict(name="request", pieces={
+                k: v for k, v in base.items() if k != "decisions_sha16"})]}, case, entry)
+        with self.assertRaises(ValueError):
+            validate({"steps": [dict(name="request", pieces=dict(base, decision="allow"))]}, case, entry)
+
+    def test_stale_seconds_shape(self):
+        entry = manifest["18"]
+        phases = entry["phases"]["stale"]
+        case = dict(method="POST", path="/allowed", body={}, auth="provided", scenario="stale",
+                    setup="controlled clock",
+                    expect=[dict(name=name, status=200, decision="deny") for name in phases])
+
+        def stale_wire(**updates):
+            steps = []
+            for item in case["expect"]:
+                piece = dict(status="200", header_names="content-type",
+                             content_type="application/json", body_sha16="1234567890abcdef",
+                             decision="deny", stale_seconds="absent",
+                             ready="true", state_sha16="1234567890abcdef")
+                piece.update(updates)
+                steps.append(dict(name=item["name"], pieces=piece))
+            return {"steps": steps}
+
+        validate(stale_wire(), case, entry)
+        validate(stale_wire(stale_seconds="120"), case, entry)
+        with self.assertRaises(ValueError):
+            validate(stale_wire(stale_seconds="-1"), case, entry)
+        with self.assertRaises(ValueError):
+            validate(stale_wire(stale_seconds="soon"), case, entry)
+
     def test_missing_case_at_same_count(self):
         matrix = "\n".join(f"| {k} | route | old | yes |" for k in manifest)
         files = {f"{int(k):03}-{s}": 1 for k, row in manifest.items() for s in row["scenarios"]}
