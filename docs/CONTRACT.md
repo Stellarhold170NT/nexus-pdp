@@ -47,6 +47,10 @@ API reference:
 
 - [C1] https://docs.permit.io/api/pdp-api-reference/
 
+Live reference captures (differential evidence; protocol in `docs/COPYBARA-PLAN.md`):
+
+- [D1] `copybara/reference.json` — live observations of the `0.8.4` reference instance over the corpus in `copybara/corpus/`, two runs per scenario.
+
 `POST /user-tenants` has no dedicated enforce page; it is covered by [A3] and by the old PDP code (see `docs/OLD-PDP-MAP.md`).
 
 ## 1. Process and port model
@@ -78,7 +82,7 @@ The image exposes only 7000 and 7001. [A1]
 - The scheme is accepted only as `Bearer` or `bearer`; any other capitalization gets 401 even with the right key. The container PDP accepts any capitalization. [A9]
 - Nexus error semantics differ from the container PDP [A9]:
   - 401 is a JSON body `{"message": "Unauthorized"}` (the container PDP answers plain text).
-  - Nexus parses the request body before checking the token: a body that is not valid JSON gets 400 plain text, a missing or wrong-typed required field gets 422 plain text, a missing `Content-Type: application/json` gets 415 plain text, and a body over 2 MB gets 413 plain text, even when the token is missing or wrong.
+  - Body failures and the token check answer in a pinned order. With a bearer token presented, Nexus parses the request body first: a body that is not valid JSON gets 400 plain text, a missing or wrong-typed required field gets 422 plain text, a missing `Content-Type: application/json` gets 415 plain text, and a body over 2 MB gets 413 plain text, and only then a wrong token gets the 401 JSON body. With no bearer token at all, the rebuild answers the 401 JSON body before any body parsing on `POST /allowed`; the reference answers 401 `application/json` to a missing bearer ([D1] observation `010-err-missing-bearer`).
 - `GET /health` and `GET /health/ready` on :7001 need no authentication. [A5] [A6]
 - `GET /health/detail` requires the same bearer. [A5]
 - Forwarded routes require the same bearer; without it the PDP answers 401 with no body and forwards nothing. [A4]
@@ -93,19 +97,20 @@ Request body:
 
 - `user`: user key string, or object with `key` and optional `attributes`. [B1]
 - `action`: action key string. [B1]
+- `tenant`: optional tenant key string at the top level of the body, between `action` and `resource`. Not in [B1]; carried by the captured request shape ([D1] corpus `001-allowed.json`) and accepted by the rebuild, which omits it from the policy input when unset.
 - `resource`: resource type string (`document`), instance string (`document:123`), or object with `type`, optional `key`, optional `tenant`, optional `attributes`. [B1]
 - `context`: optional object passed to policy evaluation. [B1]
 
 Response 200: body contains `allow`: true or false. [B1]
 
 - The container PDP response also carries `query`, `debug`, and a legacy `result` field; whether 0.8.4 keeps them is `docs-silent`. Verify.
-- A bare-string `user` is accepted by the B1 curl example; the container PDP request schema requires a user object (`docs/OLD-PDP-MAP.md`, Rust shapes). The 0.8.4 behavior is `docs-silent`. Verify.
+- A bare-string `user` is accepted by the B1 curl example; the container PDP request schema requires a user object (`docs/OLD-PDP-MAP.md`, Rust shapes). Measured against the reference: a bare-string `user` gets 422 plain text ([D1] observation `001-allowed`), so 0.8.4 requires the user object.
 
 Headers: `X-Permit-Stale-Seconds` on 2xx answers of authenticated requests while stale (Section 7).
 
 Timeout semantics: a data query that runs past `QUERY_DEFAULT_TIMEOUT_MS` fails, and the check returns the normal deny answer; the only distinguishing signal is a `Failed to query` warning in the PDP log. [A4]
 
-Errors: Section 2 applies here — [A9] states the body-before-token rule for every Nexus endpoint, so a bad body gets 400, 422, 415, or 413 plain text and a bad token gets the 401 JSON body, even when both are wrong. The 5xx body is `docs-silent`; the container PDP baseline is `401`/`403` plain text on credentials and `{"detail": "<message>"}` on internal errors (`pdp-server/src/api/authn_middleware.rs:12-70`, `pdp-server/src/errors.rs:33-41`). Verify.
+Errors: Section 2 applies here with the pinned order of §2: on `POST /allowed` a request with no bearer token gets the 401 JSON body before the body is parsed, and with a token presented a bad body gets 400, 422, 415, or 413 plain text before a wrong token gets the 401 JSON body. The 5xx body is `docs-silent`; the container PDP baseline is `401`/`403` plain text on credentials and `{"detail": "<message>"}` on internal errors (`pdp-server/src/api/authn_middleware.rs:12-70`, `pdp-server/src/errors.rs:33-41`). Verify.
 
 ### 3.2 POST /allowed/bulk
 
@@ -418,7 +423,7 @@ Past the limit [A6]: `:7001 /health/ready` returns 503 with `"state": "not_ready
 - Each change arrives as one transaction: ordered operations with a timestamp and a transaction ID; the message carries the data, so nothing is fetched afterwards. [A2]
 - The control plane keeps each PDP's unacknowledged changes; a reconnecting PDP resumes from its last position without re-fetching. [A2]
 - Consistency model: eventual, with convergent merge [A2]:
-  - Order-independent application: a write applies only if strictly newer than the stored value.
+  - Order-independent application: a write applies when its (version, transaction id) pair sorts after the stored one — the nanosecond version decides first, and an equal version is broken by the transaction ULID; each stored record carries the id of the transaction that produced it.
   - Atomic transactions: a decision never reads half of a multi-part change.
   - Replayed changes have no effect; two PDPs that applied the same set of changes hold the same state.
 - The PDP never applies a write itself; writes made through the Permit API become visible after the change arrives through the control plane. Waiting `/facts` writes give read-your-own-writes (4.1). [A2]
