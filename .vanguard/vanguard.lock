@@ -2,11 +2,11 @@
   "version": 1,
   "docs": {
     "adr-decisions": {
-      "anchor": "3d9ee8d0bf8bbb7908391fb50cecb7185e6cf46f",
-      "observed_at": "2026-12-21T00:07:28Z",
-      "scope_tree_hash": "sha256v2:c72c64b6377c27ad9386a999d8e9d15d065eb668d89420c5ca103435e7174caf",
+      "anchor": "886dbc41474f1710eea52d9486b6a02f55fa3da4",
+      "observed_at": "2026-12-21T07:01:02Z",
+      "scope_tree_hash": "sha256v2:266163d7efabbe7910de101966b5e03e8e62117d43c03e831ed8fe74cbe79c54",
       "scope_file_count": 68,
-      "content_hash": "sha256:cf82053e9bc44c8193a38e909603b3e34842a5c23badd9ac0219879c102e3f59"
+      "content_hash": "sha256:9a06172b7ca698a8cdc8b449a8ba0cc54717c90865a89994aa811638acbcabf0"
     },
     "agents": {
       "anchor": "088395e76f7d82405278f30e8986fcb49570daa9",
