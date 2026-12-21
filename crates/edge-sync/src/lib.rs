@@ -17,6 +17,7 @@
 
 pub mod coldstart;
 pub mod detector;
+pub mod import;
 pub mod ingest;
 pub mod offline;
 pub mod rebuild;
@@ -28,6 +29,7 @@ pub use coldstart::{
     assemble, parse_envelope, payload_sha256, verify_payload, SnapshotChunk, SnapshotEnvelope,
 };
 pub use detector::{detect, Gap, GapDetector};
+pub use import::{SnapshotImporter, SnapshotManifest};
 pub use ingest::{ChangeApplier, IngestSummary, Ingestor};
 pub use offline::{
     evaluate_offline_start, ActiveMarker, FreshMarker, OfflineInput, OfflineVerdict,
