@@ -9,9 +9,9 @@
       "content_hash": "sha256:cf82053e9bc44c8193a38e909603b3e34842a5c23badd9ac0219879c102e3f59"
     },
     "agents": {
-      "anchor": "a8ec023757f85b55edf113443c2958b5781ad9f5",
-      "observed_at": "2026-12-20T16:00:20Z",
-      "scope_tree_hash": "sha256v2:e618e1e12b1e8f3172a00e31bf7f65ef0ffcf77d047a8ec7625591387e37547a",
+      "anchor": "088395e76f7d82405278f30e8986fcb49570daa9",
+      "observed_at": "2026-12-21T04:22:24Z",
+      "scope_tree_hash": "sha256v2:4c5f5cb538a889a13d5b9896f3f609ce2eb9cf166c5dcd4724434ea547cdf963",
       "scope_file_count": 1,
       "content_hash": "sha256:3480db6ceea71ff97ef347bd5f190ce0d707449f14c38636c438bbbd8b84053a"
     },
