@@ -1,0 +1,16 @@
+{
+  "method": "POST",
+  "path": "/allowed",
+  "header_names": ["Authorization", "Content-Type"],
+  "body": {
+    "tenant": "tenant-synth-001",
+    "user": "user-synth-001",
+    "action": "read",
+    "resource": "resource-synth-001",
+    "context": {
+      "attributes": {
+        "classification": "public-synthetic"
+      }
+    }
+  }
+}

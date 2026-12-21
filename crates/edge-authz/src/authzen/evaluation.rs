@@ -49,6 +49,9 @@ impl From<AccessEvaluationRequest> for AllowedQuery {
         AllowedQuery {
             user: request.subject.into(),
             action: request.action.name,
+            // The AuthZen tenant rides in the resource; the /allowed
+            // top-level tenant stays unset on the converted query.
+            tenant: None,
             resource: request.resource.into(),
             context: request.context.unwrap_or_default(),
             // The SDK identifier the replaced code base stamped on AuthZen

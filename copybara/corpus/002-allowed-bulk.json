@@ -1,0 +1,11 @@
+{
+  "method": "POST",
+  "path": "/allowed/bulk",
+  "header_names": ["Authorization", "Content-Type"],
+  "body": {
+    "requests": [
+      { "tenant": "tenant-synth-001", "user": "user-synth-001", "action": "read" },
+      { "tenant": "tenant-synth-001", "user": "user-synth-002", "action": "write" }
+    ]
+  }
+}

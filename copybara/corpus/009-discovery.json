@@ -1,0 +1,11 @@
+{
+  "method": "GET",
+  "path": "/.well-known/authzen-configuration",
+  "header_names": ["Authorization"],
+  "body": null,
+  "auth": "provided",
+  "scenario": "discovery",
+  "expect": [
+    { "name": "request", "status": 200 }
+  ]
+}

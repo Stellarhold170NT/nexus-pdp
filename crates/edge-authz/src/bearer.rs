@@ -3,6 +3,9 @@
 //! in constant time with no network call, and failure answers 401 with the
 //! JSON body `{"message": "Unauthorized"}`.
 
+use std::future::Future;
+
+use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -27,6 +30,33 @@ pub(crate) fn require_bearer(
     match presented {
         Some(token) if constant_time_eq(token, expected.expose()) => Ok(()),
         _ => Err(unauthorized()),
+    }
+}
+
+/// Extractor gate for the order the decision endpoints answer in: a request
+/// with no bearer token at all is rejected with the 401 JSON body before the
+/// body extractor runs, so nothing about the body is read or parsed first.
+/// A presented token is verified later by [`require_bearer`] after the body
+/// failures, keeping the body-error statuses for wrong-token requests.
+pub(crate) struct BearerPresent;
+
+impl<S: Send + Sync> FromRequestParts<S> for BearerPresent {
+    type Rejection = Response;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        let presented = parts
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(bearer_token);
+        std::future::ready(if presented.is_some() {
+            Ok(BearerPresent)
+        } else {
+            Err(unauthorized())
+        })
     }
 }
 

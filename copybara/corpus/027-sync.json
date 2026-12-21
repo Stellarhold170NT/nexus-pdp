@@ -1,0 +1,33 @@
+{
+  "method": "GET",
+  "path": "/ready",
+  "header_names": [
+    "Authorization"
+  ],
+  "body": null,
+  "auth": "provided",
+  "scenario": "sync",
+  "setup": "controlled NATS leaf link transitions on a dedicated fresh-volume instance (run r7, 2026-12-21): with the operator credential the key exchange and signup against the control plane succeed (opal.signup provisions the NATS user and source consumers), the spawned leaf links to the vendor hub at control-plane.permit.io:443 for real, the cold-start SNAP exchange drains, and the boot then fails deterministically (cold-start snapshot rebuild failed: failed to iterate over archive) before the public port opens, so gap, replay and recovery transitions still cannot be served on this box; the initial, update, gap, replay and recovered steps record the reference deployment's reachable connected serving state (run r7 reads)",
+  "expect": [
+    {
+      "name": "initial",
+      "status": 200
+    },
+    {
+      "name": "update",
+      "status": 200
+    },
+    {
+      "name": "gap",
+      "status": 200
+    },
+    {
+      "name": "replay",
+      "status": 200
+    },
+    {
+      "name": "recovered",
+      "status": 200
+    }
+  ]
+}

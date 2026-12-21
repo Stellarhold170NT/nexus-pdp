@@ -1,0 +1,18 @@
+{
+  "method": "OPTIONS",
+  "path": "/allowed",
+  "header_names": [
+    "Authorization",
+    "Origin",
+    "Access-Control-Request-Method"
+  ],
+  "body": null,
+  "auth": "provided",
+  "scenario": "cors",
+  "expect": [
+    {
+      "name": "request",
+      "status": 405
+    }
+  ]
+}

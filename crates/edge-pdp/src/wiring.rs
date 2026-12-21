@@ -117,10 +117,12 @@ mod tests {
             serde_json::json!({"status": "error"})
         );
 
-        // The decision endpoints are mounted (CONTRACT §3.1): the body
-        // parses before the token, a missing token answers the JSON 401
-        // body, and no OPA call is needed to reach that answer.
+        // The decision endpoints are mounted (CONTRACT §3.1): a missing
+        // bearer answers the JSON 401 body before any body parsing — with a
+        // body that is not valid JSON, the 401 still wins — and no OPA call
+        // is needed to reach that answer.
         let response = router
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -129,6 +131,27 @@ mod tests {
                     .body(Body::from(
                         r#"{"user":{"key":"u"},"action":"read","resource":{"type":"document"}}"#,
                     ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"message": "Unauthorized"})
+        );
+
+        // The bearer-before-body order: the same missing bearer with a body
+        // that would otherwise fail parsing answers 401, not the 400 the
+        // malformed JSON would earn once the body is read.
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/allowed")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from("{not json"))
                     .unwrap(),
             )
             .await

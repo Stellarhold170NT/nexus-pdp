@@ -7,12 +7,14 @@
 //! `pdp-server/src/opa_client`), with the Nexus divergences CONTRACT §2, §3,
 //! and §9 pin down:
 //!
-//! - The body is parsed before the token (CONTRACT §2): a body that is not
-//!   valid JSON answers plain-text 400, a missing or wrong-typed required
-//!   field plain-text 422, a missing `Content-Type: application/json`
-//!   plain-text 415, and a body over 2 MB plain-text 413 — even when the
-//!   token is missing or wrong. Only then does the bearer check run, with
-//!   the JSON body `{"message": "Unauthorized"}` on 401.
+//! - Body failures and the bearer check answer in a pinned order: a request
+//!   with no bearer token at all answers 401 with the JSON body
+//!   `{"message": "Unauthorized"}` before any body parsing; when a token is
+//!   presented, the body failures run first — a body that is not valid JSON
+//!   answers plain-text 400, a missing or wrong-typed required field
+//!   plain-text 422, a missing `Content-Type: application/json` plain-text
+//!   415, and a body over 2 MB plain-text 413 — and only then does the
+//!   bearer check answer 401 on a wrong token.
 //! - ABAC-shaped requests return a deny, never an error (R10): an OPA
 //!   decision without a `result` maps to the normal deny (or an empty
 //!   listing), not to 5xx.
@@ -325,10 +327,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_body_is_parsed_before_the_token() {
-        // A body that is not valid JSON answers plain-text 400 even with a
-        // wrong token (CONTRACT §2); a missing or wrong-typed required field
-        // answers plain-text 422; a missing content type answers 415.
+    async fn a_body_failure_precedes_the_401_when_a_token_is_presented() {
+        // With a bearer token presented, a body that is not valid JSON
+        // answers plain-text 400 even when the token is wrong (CONTRACT
+        // §2); a missing or wrong-typed required field answers plain-text
+        // 422; a missing content type answers 415. A missing token takes
+        // the other order — 401 before any body parsing.
         let (state, opa) = fixture(Some("right")).await;
         let router = public_router(state);
 

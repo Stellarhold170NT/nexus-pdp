@@ -1,0 +1,16 @@
+{
+  "method": "GET",
+  "path": "/health",
+  "header_names": [
+    "Authorization"
+  ],
+  "body": null,
+  "auth": "provided",
+  "scenario": "health",
+  "expect": [
+    {
+      "name": "request",
+      "status": 200
+    }
+  ]
+}

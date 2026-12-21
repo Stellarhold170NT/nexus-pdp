@@ -1,0 +1,17 @@
+{
+  "method": "POST",
+  "path": "/data-updater/trigger",
+  "header_names": [
+    "Authorization",
+    "Content-Type"
+  ],
+  "body": {},
+  "auth": "provided",
+  "scenario": "data",
+  "expect": [
+    {
+      "name": "request",
+      "status": 404
+    }
+  ]
+}
