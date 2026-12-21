@@ -7,10 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       stage:
-        description: Run the S4 reference coverage check for the selected revision
+        description: Run storage acceptance (S3) or storage plus reference coverage (S4)
         required: true
         type: choice
         options:
+          - S3
           - S4
 
 jobs:
@@ -47,6 +48,40 @@ jobs:
             fi
           done
           exit $missing
+
+  storage:
+    name: Storage acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test storage verifier
+        run: python -B copybara/test_storage_gate.py
+      - name: Determine required checks
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          required=true
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch && -n "$BASE" && ! "$BASE" =~ ^0+$ ]]; then
+            if git diff --quiet "$BASE" HEAD -- Cargo.toml Cargo.lock crates/edge-{store,pdp,query,sync}/; then
+              required=false
+            fi
+          fi
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.scope.outputs.required == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.scope.outputs.required == 'true'
+      - name: Run real store and live binary tests
+        if: steps.scope.outputs.required == 'true'
+        run: python -B copybara/storage_gate.py verify
 
   build:
     name: compile and test the workspace
@@ -95,6 +130,9 @@ jobs:
       - name: Test parity gate rejection paths
         if: always()
         run: python3 -B copybara/test_verify.py
+      - name: S3 storage prerequisites
+        if: github.event_name == 'workflow_dispatch'
+        run: ./vanguard check execution-plan --strict --run-bindings --format json
       - name: S4 reference coverage
         if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.stage == 'S4' }}
         run: ./vanguard check copybara-plan --strict --run-bindings --format json

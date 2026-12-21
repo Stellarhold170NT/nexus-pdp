@@ -19,6 +19,7 @@ This repository enforces fail-closed quality gates on every push. A change that 
 | G1 Secrets | gitleaks + `.gitleaks.toml` | full history + worktree (hook + CI) | block |
 | G2 Hygiene | hook + CI | no logs, dumps, scratch files | block |
 | Harness tests | python3 -B copybara/test_verify.py | verifier regression tests on push to main and on pull requests | block |
+| Storage | Storage acceptance job | Require the live step for storage changes and S3/S4 dispatches | block |
 | Reference coverage | Manual S4 dispatch | binding success on the reviewed commit | block S4 |
 | Live comparison | bash copybara/accept.sh | independent verification under COPYBARA-PLAN.md | block S5 |
 | G3 Doc staleness | vanguard check (`--strict`) | contracts vs implementation drift (hook + CI) | block |

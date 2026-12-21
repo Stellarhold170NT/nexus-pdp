@@ -72,6 +72,44 @@ The image is the behavioral oracle. Treat CLI help, legacy source, strings, rout
 4. Capture the reference before examining rebuild output. Repeat each scenario from a clean state twice. Investigate unstable values and document only narrowly scoped normalization with tests. Preserve array order, missing versus null, status, meaningful header values and decision semantics. Require independent approval of manifest, normalization, reference observations, adapter and gate changes. The reviewer adds unseen cases for high-risk behavior before final acceptance.
 5. The implementation team supplies the corpus, observations, two independent live adapters and a tests/conformance.sh entry point that fails on zero executed tests. The reviewer starts separate instances from the approved digest and candidate commit and sets REFERENCE_DIGEST and REBUILD_SHA from those deployments. Reject fixture replay, shared endpoints, placeholder responses or observation files used as adapter output. Check request traces against both instances. Environment variables identify the run but cannot prove where a request went.
 
+### Storage evidence for the closed image
+
+The linux/amd64 0.8.4 image config digest is
+`sha256:097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45`.
+Static observations below refer to byte offsets in its 129884000-byte edge-pdp binary.
+They describe embedded migrations. The reviewer verifies the applied version and active
+indexes from a running test database or records the missing observation as unresolved.
+
+* 9370228 through 9371645 describe actor and instance facts, assigned edges from actor
+  to instance and related edges between instances. Preserve composite identities,
+  direction, relation key, distinct tenants and deletion state. Reopen the database
+  and verify the same triples through the production query service.
+* Around 9372130, equal nanosecond timestamps are ordered by transaction ULID.
+  Exercise both arrival orders, replay, delete, revival and a one-nanosecond step.
+  The independent probe supplies nanoseconds in the legacy version field. If the
+  ingest API changes, the reviewer must adapt the fixture encoding and preserve
+  all four expected outcomes before accepting the change.
+* Around 9379410 the forward migration removes the redundant unique indexes
+  on assigned and related. The later CREATE statements belong to rollback.
+  Verify identity by recreating a deleted edge, repeated writes and distinct keys.
+  Do not infer the active index set by counting DDL strings.
+* Around 9381970 and 9383785 the attribute bag is flexible and the index
+  declarations have their own state. Verify absent input preserves a bag, an
+  empty object clears it and a supplied object replaces it. Observe index build
+  and removal with unchanged query results. Record actual plans and active indexes.
+* Compare snapshot import, replay across process restart and data read-back through
+  the query loopback. Record any differences in engine, precision, migration or
+  snapshot format against the reference. Require explicit maintainer review of
+  any alternative representation and evidence it preserves observable behavior.
+
+The implementation team supplies crates/edge-pdp/tests/storage_live.rs. Use the ten
+top-level test names in copybara/storage_gate.py LIVE. Each must assert its named
+behavior against real components. The readiness test starts the candidate executable
+using a fresh disk directory and requires a successful read after restart. Use
+synthetic local fixtures. The independent reviewer inspects assertions, deployment
+identity and run logs. Empty tests, fixed responses and self-reported status are
+grounds for rejection even when the test process exits successfully.
+
 ### Acceptance
 
 Push and pull request checks enforce document freshness and test the verifier itself.

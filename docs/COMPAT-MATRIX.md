@@ -25,6 +25,10 @@ Live feature-parity and quality status for the Nexus PDP rebuild, watched by `va
   - `NOT-IMPL` — not built or intentionally absent.
 - Every status change must carry real run evidence in the evidence cell. A fact-pack citation or claim alone never lifts a row to `PASS`.
 
+The S3 storage gate verifies ordering and requires live integration tests.
+The unit counts below do not establish schema or storage equivalence. Keep storage
+parity pending until the reviewer records the observations in COPYBARA-PLAN.md.
+
 ## 1. Workspace Crates & Quality Gates
 
 | Crate / Area | Build (`--locked`) | Unit Tests | Wired in `edge-pdp` | Copybara Parity | QA / Pentest (`S6`) |

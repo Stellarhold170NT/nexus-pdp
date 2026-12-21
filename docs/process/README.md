@@ -28,7 +28,7 @@ directory alone.
 
 ## Verification scope
 
-For routine integration, follow HARNESS-RUNBOOK.md. The copybara-coverage
+For routine integration, follow HARNESS-RUNBOOK.md. The storage-preflight binding checks S3 prerequisites. The copybara-coverage
 binding is invoked explicitly for stage acceptance. See EXECUTION-PLAN.md
 for prerequisites and ../COPYBARA-PLAN.md for evidence requirements.
 

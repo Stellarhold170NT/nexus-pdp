@@ -6,6 +6,10 @@ doc_roots:
       - "**/*.md"
       - "**/*.yaml"
 bindings:
+  storage-preflight:
+    cmd: ["python", "-B", "copybara/storage_gate.py", "preflight"]
+    cwd: "target"
+    timeout: "240s"
   workspace-tests:
     cmd: ["cargo", "test", "--workspace"]
   copybara-coverage:

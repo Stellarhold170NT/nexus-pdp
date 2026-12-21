@@ -76,6 +76,7 @@ below is mapped to the concrete mechanism that enforces it here.
 ## Principle 3 — Close the loop
 
 - Every merge lands on `main` and CI runs integration checks on every push.
+  Storage path changes also require the real store and binary checks.
   A failed stage check keeps the corresponding work item open. For integration,
   a red run pages the coordination sweep, which either fixes the
   space-facing cause itself or routes the content bug back through the

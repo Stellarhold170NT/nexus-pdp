@@ -107,6 +107,9 @@ hook and CI both invoke the same script; nobody maintains a second copy.
   Review and commit any document fixes. Obtain explicit approval for each
   observation before running `vanguard observe <doc-id>`. Commit the generated
   lock and check freshness again.
+- **S3 storage failure** — Run `python -B copybara/storage_gate.py preflight`
+  for the runtime dependency graph and test target. Then run `python -B copybara/storage_gate.py verify`
+  on Linux. Review the live step on the S3 dispatch even if an earlier push skipped it.
 - **S4 coverage failure** — Inspect binding stderr in the JSON result.
   Bit 16 means a binding failed. Bit 18 includes stale documents as well.
   Resolve missing evidence and rerun the S4 dispatch per ../COPYBARA-PLAN.md.

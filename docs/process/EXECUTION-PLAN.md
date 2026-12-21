@@ -8,6 +8,7 @@ watches:
     - "copybara/**"
     - "tests/**"
   review_after: 60d
+bindings: [storage-preflight]
 ---
 
 # EXECUTION PLAN — Multi-Squad Delivery via Coordination Ledger
@@ -46,22 +47,30 @@ Every parallel squad owns disjoint paths so concurrent worktrees never collide:
 
 Completed library crates (`edge-config`, `edge-supervisor`, `edge-health`, `edge-query`, `edge-sync`, `edge-authz`) are modified only via targeted bug-fix items with explicit `owned_paths`.
 
+## Storage acceptance
+
+The reviewer runs the S3 dispatch on the candidate commit. Record the run URL, commit,
+migration version, active index inventory, engine and reference image digest in the
+work item. A missing, skipped, cancelled or failing check blocks completion. Keep
+the item open on any discrepancy. Re-run on the final commit before release.
+See ../COPYBARA-PLAN.md for the observable storage contract.
+
 ## 3. Dependency graph (`blocked_by`) and stage gates
 
 Encode the following DAG in the coordination ledger. No squad may claim or start a downstream item until every upstream dependency is `done` and merged to `main`:
 
 | Stage | Deliverable | `blocked_by` | Done gate (real command output required) |
 | --- | --- | --- | --- |
-| **S1** | Green `main` (`edge-store` compile/logic/tests + harness hooks/CI) | *(none)* | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `vanguard check --strict`, 6/6 CI green |
+| **S1** | Green `main` (`edge-store` compile/logic/tests + harness hooks/CI) | *(none)* | `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `vanguard check --strict`, all required CI jobs green |
 | **S2a** | `edge-auth` implementation + unit tests | `[S1]` | Review-gate verdict + green CI |
 | **S2b** | `edge-forward` implementation + unit tests | `[S1]` | Review-gate verdict + green CI |
-| **S3** | `edge-pdp` binary wiring of all 9 library crates | `[S1, S2a, S2b]` | Binary boots cleanly; integration smoke test green; review-gate verdict |
+| **S3** | `edge-pdp` binary wiring of all 9 library crates | `[S1, S2a, S2b]` | Require the S3 workflow on this commit, including the storage acceptance above, a live boot smoke test and independent approval |
 | **S4** | `copybara/corpus/*.json` + `copybara/adapters/{golden,rebuild}.sh` | `[S3]` | All matrix rows resolved with independent live observations, scenario coverage and ordered checkpoints. Require a successful S4 dispatch with binding evidence for this SHA |
 | **S5** | Full `copybara compare` + `tests/` conformance suite | `[S3, S4]` | Require bash copybara/accept.sh plus independent review of deployment evidence and conformance tests for this SHA per docs/COPYBARA-PLAN.md. No skipped scenarios |
 | **S6a** | Bug-hunt & QA sweep (DB, concurrency, lifecycle, edge cases, test strength) | `[S3, S5]` | Read-only report with `file:line` + repro commands; all S0/S1 defects fixed and re-verified |
 | **S6b** | Security & pentest sweep (bearer auth, authz bypass, proxy SSRF, race, deps) | `[S3, S5]` | Evidence-backed findings graded S0–S4; zero open S0/S1 after independent re-verification |
 | **S6c** | Repo hygiene, anti-sloppiness & footprint audit (dead code, swallowed errors, bloat vs `docs/IMAGE-FOOTPRINT.md`) | `[S3, S5]` | Zero unwired crates, zero unverified claims, zero `TODO`/stub leftovers, footprint within budget |
-| **S7** | Final release readiness & room closure | `[S5, S6a, S6b, S6c]` | 6/6 CI green, `vanguard check --strict` exit `0`, zero open S0/S1 findings, quorum closure vote |
+| **S7** | Final release readiness & room closure | `[S5, S6a, S6b, S6c]` | all required CI jobs green, `vanguard check --strict` exit `0`, zero open S0/S1 findings, quorum closure vote |
 
 `S2a` and `S2b` run in parallel once `S1` lands. `S6a`, `S6b`, and `S6c` run in parallel as independent **read-only** adversarial squads once `S5` passes — any S0/S1 finding spawns a dedicated fix item owned by the relevant implementation squad, followed by independent re-verification before `S7` can close.
 
