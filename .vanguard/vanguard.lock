@@ -30,11 +30,11 @@
       "content_hash": "sha256:5c1394a4c802b69a91d16c236ec12c85c8b2c79442f71beddde66bfdff7c550f"
     },
     "contract": {
-      "anchor": "9301f28a4369afd251cf720b92b498ed9ea0fb6e",
-      "observed_at": "2026-12-21T08:27:46Z",
-      "scope_tree_hash": "sha256v2:b23c6ecb3fc919abedacfcb4d1eb4fb970c08d2e04680f20019eca4b1d8ebb91",
-      "scope_file_count": 71,
-      "content_hash": "sha256:afd391a22cdffaaec7fdeecfd7b512b37ebfc235cab5d83e246644c1a8fb7dc2"
+      "anchor": "f7ad021d07af0b67a7b347df781b9a7d83ab2fa9",
+      "observed_at": "2026-12-21T09:26:56Z",
+      "scope_tree_hash": "sha256v2:26ec10536c674cd254aa8b91aaf7a3e38b83d27b1f1dfdf2ace7bc5b4558b39b",
+      "scope_file_count": 73,
+      "content_hash": "sha256:67f37edc64a18a27613533e604fd11a218df3bc397add2b659c316477b61d5bf"
     },
     "copybara-plan": {
       "anchor": "dacb6609f3bb50f96c64983d3793d3c3e3ce077a",
