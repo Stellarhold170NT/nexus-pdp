@@ -17,7 +17,7 @@ pub const CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5);
 
 /// The change-stream liveness threshold of the online heal (CONTRACT
 /// §7.4): the stream has not been live for 540 seconds.
-pub const HEAL_INACTIVITY: Duration = Duration::from_secs(540);
+pub const HEAL_INACTIVITY: Duration = Duration::from_mins(9);
 
 /// The warm window of the online heal: a stream live again on the same
 /// position within 30 seconds resumes warm (CONTRACT §7.4).
@@ -26,7 +26,7 @@ pub const HEAL_WARM_WINDOW: Duration = Duration::from_secs(30);
 /// The reconnect backoff of CONTRACT §7.4: ceiling starting at 2 seconds
 /// and doubling to 60 seconds.
 pub const RECONNECT_BACKOFF_START: Duration = Duration::from_secs(2);
-pub const RECONNECT_BACKOFF_CEILING: Duration = Duration::from_secs(60);
+pub const RECONNECT_BACKOFF_CEILING: Duration = Duration::from_mins(1);
 
 /// The signup record at `EDGE_DATA_DIR/identity/last_signup.json`
 /// (CONTRACT §7.3). `at_millis` is wall-clock milliseconds since the Unix
