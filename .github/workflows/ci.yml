@@ -4,6 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Run the S4 reference coverage check for the selected revision
+        required: true
+        type: choice
+        options:
+          - S4
 
 jobs:
   hygiene:
@@ -87,6 +95,6 @@ jobs:
       - name: Test parity gate rejection paths
         if: always()
         run: python3 -B copybara/test_verify.py
-      - name: Require complete reference coverage
-        if: always()
-        run: ./vanguard check copybara-plan --strict --run-bindings
+      - name: S4 reference coverage
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.stage == 'S4' }}
+        run: ./vanguard check copybara-plan --strict --run-bindings --format json

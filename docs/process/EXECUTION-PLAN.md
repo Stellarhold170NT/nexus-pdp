@@ -56,7 +56,7 @@ Encode the following DAG in the coordination ledger. No squad may claim or start
 | **S2a** | `edge-auth` implementation + unit tests | `[S1]` | Review-gate verdict + green CI |
 | **S2b** | `edge-forward` implementation + unit tests | `[S1]` | Review-gate verdict + green CI |
 | **S3** | `edge-pdp` binary wiring of all 9 library crates | `[S1, S2a, S2b]` | Binary boots cleanly; integration smoke test green; review-gate verdict |
-| **S4** | `copybara/corpus/*.json` + `copybara/adapters/{golden,rebuild}.sh` | `[S3]` | All matrix rows resolved with independent live observations, scenario coverage and ordered checkpoints. Require the copybara-plan Vanguard binding |
+| **S4** | `copybara/corpus/*.json` + `copybara/adapters/{golden,rebuild}.sh` | `[S3]` | All matrix rows resolved with independent live observations, scenario coverage and ordered checkpoints. Require a successful S4 dispatch with binding evidence for this SHA |
 | **S5** | Full `copybara compare` + `tests/` conformance suite | `[S3, S4]` | Require bash copybara/accept.sh plus independent review of deployment evidence and conformance tests for this SHA per docs/COPYBARA-PLAN.md. No skipped scenarios |
 | **S6a** | Bug-hunt & QA sweep (DB, concurrency, lifecycle, edge cases, test strength) | `[S3, S5]` | Read-only report with `file:line` + repro commands; all S0/S1 defects fixed and re-verified |
 | **S6b** | Security & pentest sweep (bearer auth, authz bypass, proxy SSRF, race, deps) | `[S3, S5]` | Evidence-backed findings graded S0–S4; zero open S0/S1 after independent re-verification |

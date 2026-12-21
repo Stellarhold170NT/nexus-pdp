@@ -93,7 +93,7 @@ alone — the codebase is the harness, and this file is its manual.
 | G3 freshness | push hook (`main` only) + CI (blocking) | a stale or unattested document under `docs/` (feature branches batch commits and attest once on merge to `main`) |
 | G4 trace | push hook + CI | a pushed commit without the work-item trailer |
 | G6 vocabulary | push hook + CI, one shared script | internal role shorthand in tracked files outside `.agents/skills/` |
-| Build & lint | push hook (`cargo check` + `clippy -D warnings`) + CI (adds `cargo test`) | compile errors, denied clippy lints (e.g. `unwrap_used`), and failing tests |
+| Build & lint | push hook (`cargo check` + `clippy --lib --bins -- -D clippy::unwrap_used`) + CI (adds `cargo test`) | compile errors, denied clippy lints (e.g. `unwrap_used`), and failing tests |
 
 Single-source rule: a gate's logic lives in exactly one file. The push
 hook and CI both invoke the same script; nobody maintains a second copy.
@@ -103,9 +103,14 @@ hook and CI both invoke the same script; nobody maintains a second copy.
 - **Red `main` after a merge**: revert the whole commit. Never patch
   forward inside another role's ownership; the reverted branch returns to
   its author with the failure text.
-- **Red G3**: re-run attestation on the stale documents, commit the moved
-  lock, push. If a document cannot be attested, its watch globs are
-  wrong — fix the frontmatter, not the timestamp.
+- **Red G3** — Inspect drift with `vanguard check --strict --show-drift`.
+  Review and commit any document fixes. Obtain explicit approval for each
+  observation before running `vanguard observe <doc-id>`. Commit the generated
+  lock and check freshness again.
+- **S4 coverage failure** — Inspect binding stderr in the JSON result.
+  Bit 16 means a binding failed. Bit 18 includes stale documents as well.
+  Resolve missing evidence and rerun the S4 dispatch per ../COPYBARA-PLAN.md.
+  Attestation alone cannot satisfy the coverage check.
 - **Dead coordination loop**: check for a stray `STOP` sentinel, read the
   loop log (a silent crash is usually a missing import or a swallowed
   stderr), fix, remove the sentinel, restart. Verify the fix by calling

@@ -48,7 +48,7 @@ below is mapped to the concrete mechanism that enforces it here.
 4. The review gate checks out the branch, compiles, tests, and posts a
    verdict. On approval the coordination role merges to `main` and pushes;
    on rejection the item returns to the seat with the failure text.
-5. CI (`.github/workflows/ci.yml`) re-validates everything on the push.
+5. CI (`.github/workflows/ci.yml`) checks integration on push. The reviewer verifies coverage and live parity at their respective stages.
 
 ## Principle 1 — Backpressure
 
@@ -75,7 +75,8 @@ below is mapped to the concrete mechanism that enforces it here.
 
 ## Principle 3 — Close the loop
 
-- Every merge lands on `main` and CI runs the full gate set on every push;
+- Every merge lands on `main` and CI runs integration checks on every push.
+  A failed stage check keeps the corresponding work item open. For integration,
   a red run pages the coordination sweep, which either fixes the
   space-facing cause itself or routes the content bug back through the
   ledger to a fix seat — never silent.

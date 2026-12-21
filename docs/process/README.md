@@ -26,6 +26,12 @@ directory alone.
 | [HARNESS-RUNBOOK.md](./HARNESS-RUNBOOK.md) | The operating manual: runtime map, seat lifecycle, message protocol, the coordination sweep, gate inventory, recovery procedures, and the meta-loop for improving the harness itself |
 | [EXECUTION-PLAN.md](./EXECUTION-PLAN.md) | Multi-squad delivery plan for this repository: role topology, `owned_paths` partition, `blocked_by` dependency graph (`S1`–`S7`, including QA, pentest, and anti-sloppiness squads), and anti-drift rules |
 
+## Verification scope
+
+For routine integration, follow HARNESS-RUNBOOK.md. The copybara-coverage
+binding is invoked explicitly for stage acceptance. See EXECUTION-PLAN.md
+for prerequisites and ../COPYBARA-PLAN.md for evidence requirements.
+
 ## Planned additions
 
 New documents are added as the processes they describe stabilise; each

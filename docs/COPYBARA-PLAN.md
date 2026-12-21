@@ -74,6 +74,13 @@ The image is the behavioral oracle. Treat CLI help, legacy source, strings, rout
 
 ### Acceptance
 
+Push and pull request checks enforce document freshness and test the verifier itself.
+For S4, the reviewer selects the candidate ref in the GitHub Actions ci workflow,
+runs the S4 dispatch and checks that the S4 reference coverage step succeeded.
+Record the run URL and its resolved commit in the work item. A skipped step, stale
+revision, cancelled run or absent result blocks S4. Restart review after any change.
+S5 requires the separate live run below on the same revision.
+
 Run from a clean, full-history Linux checkout with Python 3.11+ (python and python3 on PATH), Node 22, Copybara 0.2.1 and Vanguard 0.5.2. Keep runtime credentials out of Git. Use an isolated runner with no unrelated state.
 
 - Run `python3 -B copybara/test_verify.py` and `vanguard check copybara-plan --strict --run-bindings`. Structural validation checks the complete matrix, coverage, evidence and expected checkpoint shapes. A green structural check alone grants no parity.
