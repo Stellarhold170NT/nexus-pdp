@@ -1,0 +1,16 @@
+{
+  "method": "GET",
+  "path": "/facts",
+  "header_names": [
+    "Authorization"
+  ],
+  "body": null,
+  "auth": "provided",
+  "scenario": "facts",
+  "expect": [
+    {
+      "name": "request",
+      "status": 404
+    }
+  ]
+}

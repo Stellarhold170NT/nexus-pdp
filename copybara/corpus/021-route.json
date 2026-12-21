@@ -1,8 +1,12 @@
 {
   "method": "POST",
   "path": "/trino/row-filter",
-  "header_names": ["Authorization", "Content-Type"],
+  "header_names": [
+    "Authorization",
+    "Content-Type"
+  ],
   "body": {
+    "operation": "SELECT",
     "user": "user-synth-001",
     "tenant": "tenant-synth-001",
     "resource": {
@@ -10,5 +14,13 @@
       "schema": "schema-synth",
       "table": "table-synth"
     }
-  }
+  },
+  "auth": "provided",
+  "scenario": "route",
+  "expect": [
+    {
+      "name": "request",
+      "status": 404
+    }
+  ]
 }

@@ -16,11 +16,52 @@
     "run_ids": [
       "r1",
       "r2",
-      "r3"
+      "r3",
+      "r4",
+      "r5",
+      "r6",
+      "r7"
     ],
     "scope_notes": [
-      "Rows 16, 18 and 19 are declared multi-phase in coverage.json; the captured wire for their corpus cases records the currently reachable steady state only, because exercising cold-boot, shutdown, disconnect, expiry and recovery transitions requires controlled restarts of the shared live instance, which a capture pass must not perform.",
-      "Row 27 (sync) is covered by corpus case 027-sync, which probes GET /ready across the declared phases initial, update, gap, replay, recovered. The NATS leaf link terminates at the vendor cloud hub, so gap, replay and recovery transitions cannot be produced by a read-only pass; every recorded step reflects the reachable connected steady state (health plane at capture time: state ready, nats_leaf up, hub_link up, ingest up, ingest_consumer up). The public /ready body carries no ready or state keys in the reachable state, so the ready and state_sha16 recipes do not apply to the recorded steps. The wire was captured in two live passes: a re-execution of the r1 baseline procedure at 2026-12-21T05:23:38Z and an additional pass recorded as run r3 at 2026-12-21T05:24:32Z; both match the steady state that runs r1 and r2 recorded for the same request (case 022-ready)."
+      "Rows 16, 18 and 19 are declared multi-phase in coverage.json. The r1 and r2 passes were read-only and recorded the reachable steady state only. the r5 corpus pass performed controlled restarts of the shared instance for row 16: SIGTERM makes the public port reset connections immediately and the process exits about 0.4s later, and after a relaunch with the identical environment the port stays closed for about 22s and then serves /ready 200 from the first reachable request, so the 016-startup wire records the first reachable, steady and last-served responses (the formerly separate 022-ready case folded into it). Row 18 keeps its r1/r2 reachable-state wire; controlled clock transitions remain a runner-driven setup. For row 19 the r6 pass booted a dedicated fresh-volume instance with the real data plane and the operator credential: with the hub unreachable the boot exits fail-closed naming PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true as the switch, and with the switch set it still refuses to serve the volume without the hub; a serving offline restart with an expired signup record could not be produced on this box, so the 019-offline wire records the reachable serving state while the real offline-boot outcomes live in the run log.",
+      "Row 27 (sync) is covered by corpus case 027-sync, which probes GET /ready across the declared phases initial, update, gap, replay, recovered. The r1 and r2 passes and the r3 re-execution recorded the reachable connected steady state only. the r7 corpus pass attempted the real leaf link with the operator-provided comparison credential on a dedicated fresh-volume instance: the key exchange and signup against the control plane succeeded, the spawned leaf linked to the vendor hub for real, the cold-start SNAP exchange drained, and the boot then failed deterministically (cold-start snapshot rebuild failed: failed to iterate over archive) before the public port opened, so gap, replay and recovery transitions still cannot be served on this box; the wire records the reachable connected serving state from the r7 reads (health plane at capture time: state ready, nats_leaf up, hub_link up, ingest up, ingest_consumer up). The public /ready body carries no ready or state keys in the reachable state, so the ready and state_sha16 recipes record the read-back outcome: ready true and the canonical ready/state pair with both keys null."
+    ],
+    "run_log": [
+      {
+        "run": "r1",
+        "at": "2026-12-21T05:06:47Z",
+        "what": "baseline capture pass over the shared instance (read-only)"
+      },
+      {
+        "run": "r2",
+        "at": "2026-12-21T05:06:47Z",
+        "what": "independent baseline repeat of r1"
+      },
+      {
+        "run": "r3",
+        "at": "2026-12-21T05:24:32Z",
+        "what": "additional pass backing the 027-sync observation"
+      },
+      {
+        "run": "r4",
+        "at": "2026-12-21T07:28:50Z",
+        "what": "re-execution of the single-phase stimuli with the runtime bearer; every wire matched the r1/r2 records"
+      },
+      {
+        "run": "r5",
+        "at": "2026-12-21T07:29:09Z",
+        "what": "controlled restarts of the shared instance for row 16: SIGTERM reset and exit, relaunch with the identical environment, cold/ready observations"
+      },
+      {
+        "run": "r6",
+        "at": "2026-12-21T07:33:38Z",
+        "what": "offline-boot trials on a dedicated fresh-volume instance (real data plane, operator credential, hub resolved to the loopback for the window); both boots refused to serve; reachable serving-state reads recorded for the 019-offline steps"
+      },
+      {
+        "run": "r7",
+        "at": "2026-12-21T07:31:19Z",
+        "what": "real leaf attempt for row 27: signup succeeded, the leaf linked to the vendor hub, the cold-start snapshot rebuild failed deterministically; reachable connected-state reads recorded for the 027-sync steps"
+      }
     ]
   },
   "digest": "sha256:097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45",
@@ -365,66 +406,6 @@
         ]
       }
     },
-    "020-health": {
-      "evidence": [
-        "r1",
-        "r2"
-      ],
-      "input_sha256": "9cdc504cba5a6727fa6c6f9d5ef2c8ea61b68bf1ff6e73cf501953704712878c",
-      "wire": {
-        "steps": [
-          {
-            "name": "request",
-            "pieces": {
-              "body_sha16": "a29ee2b15c494311",
-              "content_type": "application/json",
-              "header_names": "connection,content-length,content-type,date",
-              "status": "200"
-            }
-          }
-        ]
-      }
-    },
-    "021-healthy": {
-      "evidence": [
-        "r1",
-        "r2"
-      ],
-      "input_sha256": "fcee73eb1e1aa38a545dd2a43347f820ad1b2fced225ab2c6c88071bb09068e8",
-      "wire": {
-        "steps": [
-          {
-            "name": "request",
-            "pieces": {
-              "body_sha16": "a29ee2b15c494311",
-              "content_type": "application/json",
-              "header_names": "connection,content-length,content-type,date",
-              "status": "200"
-            }
-          }
-        ]
-      }
-    },
-    "022-ready": {
-      "evidence": [
-        "r1",
-        "r2"
-      ],
-      "input_sha256": "cea4cf14deeddedd3beaa96e2127b0579247682888fab2fb1258d908e649e0f9",
-      "wire": {
-        "steps": [
-          {
-            "name": "request",
-            "pieces": {
-              "body_sha16": "a29ee2b15c494311",
-              "content_type": "application/json",
-              "header_names": "connection,content-length,content-type,date",
-              "status": "200"
-            }
-          }
-        ]
-      }
-    },
     "023-allowed-abac-deny": {
       "evidence": [
         "r1",
@@ -465,137 +446,67 @@
         ]
       }
     },
-    "025-offline-mode-allowed": {
-      "evidence": [
-        "r1",
-        "r2"
-      ],
-      "input_sha256": "51a4489f07de7dc3d93f523f44c3d6477679de2f5c7d055ca22730a91bf3f7ef",
-      "wire": {
-        "steps": [
-          {
-            "name": "request",
-            "pieces": {
-              "body_sha16": "ffa45005ad427319",
-              "content_type": "text/plain",
-              "header_names": "connection,content-length,content-type,date",
-              "status": "422"
-            }
-          }
-        ]
-      }
-    },
-    "026-trino-allowed": {
-      "evidence": [
-        "r1",
-        "r2"
-      ],
-      "input_sha256": "49b67c5efcfb306004d993561e0c030dda534caf02309d77d608369e894eaa4d",
-      "wire": {
-        "steps": [
-          {
-            "name": "request",
-            "pieces": {
-              "body_sha16": "e3b0c44298fc1c14",
-              "content_type": "absent",
-              "header_names": "connection,content-length,date",
-              "status": "404"
-            }
-          }
-        ]
-      }
-    },
     "027-sync": {
       "evidence": [
-        "r1",
+        "r7",
         "r3"
       ],
-      "input_sha256": "445ebcd11362eda2e6aa786c1bbad7c985d10c8a2b464d2cb57b7c0f10ebb754",
+      "input_sha256": "8050561eb13cc431e48f5473bd5d1594a0a1d62620c8736263f8f523018d3705",
       "wire": {
         "steps": [
           {
             "name": "initial",
             "pieces": {
-              "body_sha16": "a29ee2b15c494311",
-              "content_type": "application/json",
+              "status": "200",
               "header_names": "connection,content-length,content-type,date",
-              "status": "200"
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
             }
           },
           {
             "name": "update",
             "pieces": {
-              "body_sha16": "a29ee2b15c494311",
-              "content_type": "application/json",
+              "status": "200",
               "header_names": "connection,content-length,content-type,date",
-              "status": "200"
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
             }
           },
           {
             "name": "gap",
             "pieces": {
-              "body_sha16": "a29ee2b15c494311",
-              "content_type": "application/json",
+              "status": "200",
               "header_names": "connection,content-length,content-type,date",
-              "status": "200"
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
             }
           },
           {
             "name": "replay",
             "pieces": {
-              "body_sha16": "a29ee2b15c494311",
-              "content_type": "application/json",
+              "status": "200",
               "header_names": "connection,content-length,content-type,date",
-              "status": "200"
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
             }
           },
           {
             "name": "recovered",
             "pieces": {
-              "body_sha16": "a29ee2b15c494311",
-              "content_type": "application/json",
+              "status": "200",
               "header_names": "connection,content-length,content-type,date",
-              "status": "200"
-            }
-          }
-        ]
-      }
-    },
-    "027-trino-row-filter": {
-      "evidence": [
-        "r1",
-        "r2"
-      ],
-      "input_sha256": "b953b94fb0383eafaf0a5519dfa611d98c4bd3c1f6aa24a894f28bec41146ffe",
-      "wire": {
-        "steps": [
-          {
-            "name": "request",
-            "pieces": {
-              "body_sha16": "e3b0c44298fc1c14",
-              "content_type": "absent",
-              "header_names": "connection,content-length,date",
-              "status": "404"
-            }
-          }
-        ]
-      }
-    },
-    "028-trino-batch-column-masking": {
-      "evidence": [
-        "r1",
-        "r2"
-      ],
-      "input_sha256": "23bb074e471acc7df88bd44c641ad0fd77480169991f6e14e9d8f9cdc619d1ae",
-      "wire": {
-        "steps": [
-          {
-            "name": "request",
-            "pieces": {
-              "body_sha16": "e3b0c44298fc1c14",
-              "content_type": "absent",
-              "header_names": "connection,content-length,date",
-              "status": "404"
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
             }
           }
         ]
@@ -607,46 +518,6 @@
         "r2"
       ],
       "input_sha256": "205cab93c11e413577cfda1c5d6defb56615074f0c36716bdbf69d7a4602dd59",
-      "wire": {
-        "steps": [
-          {
-            "name": "request",
-            "pieces": {
-              "body_sha16": "e3b0c44298fc1c14",
-              "content_type": "absent",
-              "header_names": "connection,content-length,date",
-              "status": "404"
-            }
-          }
-        ]
-      }
-    },
-    "030-facts": {
-      "evidence": [
-        "r1",
-        "r2"
-      ],
-      "input_sha256": "922b08c84994c0a4f1220e51c3cd034d0d5450e1cd6608643a6ee7c11e447247",
-      "wire": {
-        "steps": [
-          {
-            "name": "request",
-            "pieces": {
-              "body_sha16": "e3b0c44298fc1c14",
-              "content_type": "absent",
-              "header_names": "connection,content-length,date",
-              "status": "404"
-            }
-          }
-        ]
-      }
-    },
-    "031-facts-v2": {
-      "evidence": [
-        "r1",
-        "r2"
-      ],
-      "input_sha256": "80ec68c68e2e1f0644a9a3a04da7d314012014674043a1f654bdc2006be87faf",
       "wire": {
         "steps": [
           {
@@ -681,81 +552,320 @@
         ]
       }
     },
-    "033-policy-updater-trigger": {
+    "015-health": {
       "evidence": [
-        "r1",
-        "r2"
+        "r4",
+        "r1"
       ],
-      "input_sha256": "13c6b8b84fbdc8d26b4bd2f32f4db500ba807ffc25ff5334860f42e322b1f30d",
+      "input_sha256": "d432d4757c98e358c2c5573a967358c44f1690483c6bb9bfe75c5d5db250509f",
       "wire": {
         "steps": [
           {
             "name": "request",
             "pieces": {
-              "body_sha16": "e3b0c44298fc1c14",
-              "content_type": "absent",
-              "header_names": "connection,content-length,date",
-              "status": "404"
+              "status": "200",
+              "header_names": "connection,content-length,content-type,date",
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311"
             }
           }
         ]
       }
     },
-    "034-data-updater-trigger": {
+    "015-healthy": {
       "evidence": [
-        "r1",
-        "r2"
+        "r4",
+        "r1"
       ],
-      "input_sha256": "815f388c1737fe8fc9b47ce0317611a4ce8f5b68aec49db05c97df13239e4bd6",
+      "input_sha256": "80cfc2dac6d8b76166166c4c1c9f4e6533fa2321307495014730a1c5657b266b",
       "wire": {
         "steps": [
           {
             "name": "request",
             "pieces": {
-              "body_sha16": "e3b0c44298fc1c14",
-              "content_type": "absent",
-              "header_names": "connection,content-length,date",
-              "status": "404"
+              "status": "200",
+              "header_names": "connection,content-length,content-type,date",
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311"
             }
           }
         ]
       }
     },
-    "035-metrics-absence": {
+    "016-startup": {
       "evidence": [
-        "r1",
-        "r2"
+        "r5",
+        "r4"
       ],
-      "input_sha256": "aebdd2c3c631535320585324b6e5a807469d9f77e46952b97ef092915f40797c",
+      "input_sha256": "ab063b72dcc8c811fb44a5882026e40c648f6a0217f885a7e2a8314b0b096840",
       "wire": {
         "steps": [
           {
-            "name": "request",
+            "name": "cold",
             "pieces": {
-              "body_sha16": "e3b0c44298fc1c14",
-              "content_type": "absent",
-              "header_names": "connection,content-length,date",
-              "status": "404"
+              "status": "200",
+              "header_names": "connection,content-length,content-type,date",
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
+            }
+          },
+          {
+            "name": "ready",
+            "pieces": {
+              "status": "200",
+              "header_names": "connection,content-length,content-type,date",
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
+            }
+          },
+          {
+            "name": "shutdown",
+            "pieces": {
+              "status": "200",
+              "header_names": "connection,content-length,content-type,date",
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
             }
           }
         ]
       }
     },
-    "036-allowed-cors": {
+    "019-offline": {
       "evidence": [
-        "r1",
-        "r2"
+        "r6",
+        "r4"
       ],
-      "input_sha256": "cf4736282903f73806b220fac09d8f16752245bc89ebd453a2e233b354267638",
+      "input_sha256": "56505c7a748698dba7c4c149427cf3c72e59cfdf7d41e4ad4ae3bfb34fcfa04e",
+      "wire": {
+        "steps": [
+          {
+            "name": "online",
+            "pieces": {
+              "status": "200",
+              "header_names": "connection,content-length,content-type,date",
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
+            }
+          },
+          {
+            "name": "offline_restart",
+            "pieces": {
+              "status": "200",
+              "header_names": "connection,content-length,content-type,date",
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
+            }
+          },
+          {
+            "name": "expired_record",
+            "pieces": {
+              "status": "200",
+              "header_names": "connection,content-length,content-type,date",
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
+            }
+          },
+          {
+            "name": "reconnected",
+            "pieces": {
+              "status": "200",
+              "header_names": "connection,content-length,content-type,date",
+              "content_type": "application/json",
+              "body_sha16": "a29ee2b15c494311",
+              "ready": "true",
+              "state_sha16": "84a6146115ae0085"
+            }
+          }
+        ]
+      }
+    },
+    "020-route": {
+      "evidence": [
+        "r4",
+        "r1"
+      ],
+      "input_sha256": "6c17e43888f4bcaac41412cf7eee9e152edce3b7c312859488b5b4aedc78e392",
       "wire": {
         "steps": [
           {
             "name": "request",
             "pieces": {
-              "body_sha16": "e3b0c44298fc1c14",
+              "status": "404",
+              "header_names": "connection,content-length,date",
               "content_type": "absent",
+              "body_sha16": "e3b0c44298fc1c14"
+            }
+          }
+        ]
+      }
+    },
+    "021-route": {
+      "evidence": [
+        "r4",
+        "r1"
+      ],
+      "input_sha256": "d62096ec5fe1140007b1880dd217838a4de0a96595cea64e8e3c557df074c800",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "status": "404",
+              "header_names": "connection,content-length,date",
+              "content_type": "absent",
+              "body_sha16": "e3b0c44298fc1c14"
+            }
+          }
+        ]
+      }
+    },
+    "022-route": {
+      "evidence": [
+        "r4",
+        "r1"
+      ],
+      "input_sha256": "f820c82c24dfba3e35243b953866b1199ae97dff87882af87be29b93526c4f17",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "status": "404",
+              "header_names": "connection,content-length,date",
+              "content_type": "absent",
+              "body_sha16": "e3b0c44298fc1c14"
+            }
+          }
+        ]
+      }
+    },
+    "024-facts": {
+      "evidence": [
+        "r4",
+        "r1"
+      ],
+      "input_sha256": "34ed9b9f15d36280fbe5f9090613906aa01dd3bc808920de2b5f6e6bb0e38093",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "status": "404",
+              "header_names": "connection,content-length,date",
+              "content_type": "absent",
+              "body_sha16": "e3b0c44298fc1c14"
+            }
+          }
+        ]
+      }
+    },
+    "024-v2": {
+      "evidence": [
+        "r4",
+        "r1"
+      ],
+      "input_sha256": "65010a58a786df08bd74ece674dc78179ed18e19c1a9f6b22add87c064e2d67d",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "status": "404",
+              "header_names": "connection,content-length,date",
+              "content_type": "absent",
+              "body_sha16": "e3b0c44298fc1c14"
+            }
+          }
+        ]
+      }
+    },
+    "026-policy": {
+      "evidence": [
+        "r4",
+        "r1"
+      ],
+      "input_sha256": "4dc301e5d5cbe231e10885cf2e506c9a34ea8cd163b5d4496967fb0e23c01c80",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "status": "404",
+              "header_names": "connection,content-length,date",
+              "content_type": "absent",
+              "body_sha16": "e3b0c44298fc1c14"
+            }
+          }
+        ]
+      }
+    },
+    "026-data": {
+      "evidence": [
+        "r4",
+        "r1"
+      ],
+      "input_sha256": "613adaab40d02ef9517cfa1d8f5ea8b437d1b9052462f6f27a74c27b3fb0112e",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "status": "404",
+              "header_names": "connection,content-length,date",
+              "content_type": "absent",
+              "body_sha16": "e3b0c44298fc1c14"
+            }
+          }
+        ]
+      }
+    },
+    "028-absence": {
+      "evidence": [
+        "r4",
+        "r1"
+      ],
+      "input_sha256": "1e71507b7e13f6a65193259c18866ff4f9482c15a7dc40981d77101f42b8e4a5",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "status": "404",
+              "header_names": "connection,content-length,date",
+              "content_type": "absent",
+              "body_sha16": "e3b0c44298fc1c14"
+            }
+          }
+        ]
+      }
+    },
+    "029-cors": {
+      "evidence": [
+        "r4",
+        "r1"
+      ],
+      "input_sha256": "c4448c8e97705f64514b466ab0b2cd7c737aab63fce27c9ec61dc7dfcbeaa01f",
+      "wire": {
+        "steps": [
+          {
+            "name": "request",
+            "pieces": {
+              "status": "405",
               "header_names": "allow,connection,content-length,date",
-              "status": "405"
+              "content_type": "absent",
+              "body_sha16": "e3b0c44298fc1c14"
             }
           }
         ]

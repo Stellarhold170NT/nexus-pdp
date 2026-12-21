@@ -1,0 +1,17 @@
+{
+  "method": "POST",
+  "path": "/policy-updater/trigger",
+  "header_names": [
+    "Authorization",
+    "Content-Type"
+  ],
+  "body": {},
+  "auth": "provided",
+  "scenario": "policy",
+  "expect": [
+    {
+      "name": "request",
+      "status": 404
+    }
+  ]
+}

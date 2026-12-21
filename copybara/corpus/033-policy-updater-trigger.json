@@ -1,9 +1,0 @@
-{
-  "method": "POST",
-  "path": "/policy-updater/trigger",
-  "header_names": [
-    "Authorization",
-    "Content-Type"
-  ],
-  "body": {}
-}

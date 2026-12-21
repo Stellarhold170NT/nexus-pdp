@@ -6,5 +6,13 @@
     "Origin",
     "Access-Control-Request-Method"
   ],
-  "body": null
+  "body": null,
+  "auth": "provided",
+  "scenario": "cors",
+  "expect": [
+    {
+      "name": "request",
+      "status": 405
+    }
+  ]
 }
