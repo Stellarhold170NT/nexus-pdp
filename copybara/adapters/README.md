@@ -14,6 +14,10 @@ Contract for the differential adapters. Implementation owner: the differential t
 2. `authorize`: pieces `decision` (allow, deny, abac-deny).
 3. `serialize`: pieces `status`, `header_names`, `body_sha16`.
 
+## Well-known origin normalization
+
+`/.well-known/*` response bodies embed the instance origin (e.g. `policy_decision_point`), which differs per instance only by its address (one side boots on port 17000, the other on 7000). Before hashing `body_sha16`, the adapter rewrites the origin it actually called (`<scheme>://<netloc>` of its base URL) to the neutral string `BASE_URL_PLACEHOLDER`. Both sides apply the same rule, so equivalent content yields identical fingerprints; every other endpoint keeps the raw-body hash.
+
 ## The two adapters
 
 - `golden.sh` — runs the recorded request against the reference instance; boot recipe in `docs/IMAGE-FOOTPRINT.md`.
