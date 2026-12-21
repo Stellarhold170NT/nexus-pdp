@@ -79,3 +79,17 @@ parity pending until the reviewer records the observations in COPYBARA-PLAN.md.
 | 27 | Sync transport | no NATS (OPAL websocket; grep: 0 matches) | yes fact-pack (NATS leaf 4222/8222) | yes `crates/edge-supervisor`, `crates/edge-sync` | IMPL-UNWIRED | `edge-sync` 38/38 pass; `edge-store` 36/36 pass; not wired in `edge-pdp` |
 | 28 | Metrics endpoint | no (`grep -rin metrics pdp-server/src`: test fixture only) | no fact-pack | no | NOT-IMPL (divergence) | - |
 | 29 | CORS | no (`grep -rin cors pdp-server/src`: 0 matches) | no fact-pack | no | NOT-IMPL (divergence) | - |
+
+## 3. Known runtime limitations
+
+### 3.1 Real data plane, cold start (reference image 0.8.4 vs the current Permit hub): BROKEN — hub-side snapshot format drift
+
+The hub exports `schema_version: 2` cold-start snapshots: a single zstd-compressed tar chunk plus a manifest declaring `storage: surrealkv/SurrealDB 4.0.1`, `migration_version: 6`, `unpacked_bytes`, and `entry_count`. The pinned 0.8.4 image has no snapshot-layer zstd support (its only zstd strings are RocksDB compression settings), its snapshot manifest schema knows only `snapshot_id/wal_seq/chunk_count/total_bytes/sha256/status/error`, and it embeds SurrealDB 3.2.4, predating that snapshot schema entirely. The image feeds the chunk payload straight into the tar iterator, the tar header check rejects the zstd frame magic, and the boot fails with `cold-start snapshot rebuild failed: failed to iterate over archive`, exits 1, and never opens the public port — fail-closed by design.
+
+Measured on five fresh-volume boots of the real data plane (three harness runs 07:38–07:45 and two diagnostic reruns from 08:51 onward, 2026-12-21; the diagnostic rerun exits 1):
+
+- Every boot clears config validation, key exchange, `opal.signup` (NATS user plus wal/kv/data/snap source consumers), NATS leaf spawn, and the leaf link, then fails at the identical cold-start stage quoted above.
+- The transport is intact: the sha256 of the received chunk payload equals the hub manifest's `sha256` in both captured boots, ruling out truncation, chunk loss, timeouts, and corruption.
+- No environment knob selects the snapshot archive format or schema version — the `EDGE_SNAP_*` and `EDGE_COLDSTART_*` variables name streams, subjects, and timeouts only — so no boot recipe reaches real-plane serving; warm or offline restarts cannot bypass the cold start because every fresh volume dies before the embedded database is populated, and an offline boot additionally refuses a never-signed-up volume.
+- Affected corpus rows: `010-allow`, `010-deny`, `011-mixed`. Real-plane decision observations are not producible until a reference image matching the hub's `schema_version: 2` protocol is pinned; these rows stay on `--dev-fake-data-plane`, which skips spawning the supervised children entirely and answers 500/502 on the decision endpoints.
+- Evidence retained with the diagnostics: the five boot logs, the captured LOCAL_SNAP chunk and manifest from two boots, the decoded tar listing, and the raw zstd frame.
