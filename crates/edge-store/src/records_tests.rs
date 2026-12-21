@@ -249,3 +249,84 @@ async fn listings_skip_tombstones_and_carry_the_values() {
     );
     assert!(!listed.contains_key("actor:2"));
 }
+
+const ULID_OLDER: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const ULID_NEWER: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+
+/// One operation whose settled value carries a mark, so a tiebreak test
+/// can tell which transaction won the record.
+fn marked_op(action: OperationAction, version: u64, mark: &str) -> ChangeOperation {
+    ChangeOperation {
+        record: "actor:1".into(),
+        version,
+        action,
+        value: (action == OperationAction::Set).then(|| serde_json::json!({"winner": mark})),
+    }
+}
+
+/// Applies two transactions in one arrival order; every arrival order
+/// must converge on the same settled record (CONTRACT §8).
+async fn converge(first: &ChangeTransaction, second: &ChangeTransaction) -> RecordCache {
+    let store = cache().await;
+    store.apply(first).await.unwrap();
+    store.apply(second).await.unwrap();
+    store
+}
+
+#[tokio::test]
+async fn an_equal_version_tie_settles_on_the_larger_transaction_ulid() {
+    let smaller = tx(1, ULID_OLDER, vec![marked_op(OperationAction::Set, 1_000, "smaller")]);
+    let larger = tx(2, ULID_NEWER, vec![marked_op(OperationAction::Set, 1_000, "larger")]);
+    for order in [[&smaller, &larger], [&larger, &smaller]] {
+        let store = converge(order[0], order[1]).await;
+        assert_eq!(
+            store.get("actor:1").await.unwrap(),
+            Some(serde_json::json!({"winner": "larger"}))
+        );
+    }
+    // The losing direction settles as stale without touching the record.
+    let store = cache().await;
+    store.apply(&larger).await.unwrap();
+    let outcome = store.apply(&smaller).await.unwrap();
+    assert_eq!(outcome, ApplyOutcome::Stale);
+    assert_eq!(
+        store.get("actor:1").await.unwrap(),
+        Some(serde_json::json!({"winner": "larger"}))
+    );
+}
+
+#[tokio::test]
+async fn an_equal_version_delete_with_a_larger_ulid_wins_and_blocks() {
+    let set = tx(1, ULID_OLDER, vec![marked_op(OperationAction::Set, 1_000, "set")]);
+    let delete = tx(2, ULID_NEWER, vec![marked_op(OperationAction::Delete, 1_000, "delete")]);
+    for order in [[&set, &delete], [&delete, &set]] {
+        let store = converge(order[0], order[1]).await;
+        assert_eq!(store.get("actor:1").await.unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn an_equal_version_set_with_a_larger_ulid_revives_a_tombstone() {
+    let delete = tx(1, ULID_OLDER, vec![marked_op(OperationAction::Delete, 1_000, "delete")]);
+    let set = tx(2, ULID_NEWER, vec![marked_op(OperationAction::Set, 1_000, "revived")]);
+    for order in [[&delete, &set], [&set, &delete]] {
+        let store = converge(order[0], order[1]).await;
+        assert_eq!(
+            store.get("actor:1").await.unwrap(),
+            Some(serde_json::json!({"winner": "revived"}))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_higher_nanosecond_version_outranks_a_larger_ulid() {
+    let higher_ns = tx(2, ULID_OLDER, vec![marked_op(OperationAction::Set, 1_001, "higher-ns")]);
+    let larger_ulid = tx(1, ULID_NEWER, vec![marked_op(OperationAction::Set, 1_000, "larger-ulid")]);
+    for order in [[&higher_ns, &larger_ulid], [&larger_ulid, &higher_ns]] {
+        let store = converge(order[0], order[1]).await;
+        assert_eq!(
+            store.get("actor:1").await.unwrap(),
+            Some(serde_json::json!({"winner": "higher-ns"}))
+        );
+    }
+}
