@@ -2,9 +2,11 @@
 //! database the query loopback serves OPA from. Every write arrives
 //! through [`RecordCache::apply`], one change transaction at a time, with
 //! the convergent merge of CONTRACT §8 enforced inside one atomic store
-//! transaction: a write lands only when strictly newer than the stored
-//! value, deletes become tombstones that block older writes, and a replay
-//! of an already-settled transaction has no effect.
+//! transaction: a write lands only when its (version, transaction id)
+//! pair sorts after the stored one — the nanosecond version decides
+//! first, the transaction ULID breaks equal-version ties — deletes
+//! become tombstones that block older writes, and a replay of an
+//! already-settled transaction has no effect.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -207,19 +209,23 @@ impl RecordCache {
         Ok(!found.is_empty())
     }
 
-    /// The stored version of one record; a missing record reads as 0.
-    async fn stored_version(&self, record: &str) -> Result<u64, SyncError> {
+    /// The stored convergence state of one record: the winning version
+    /// and the id of the transaction that produced it; a missing record
+    /// reads as version 0 with no writer.
+    async fn stored_state(&self, record: &str) -> Result<(u64, Option<String>), SyncError> {
         let mut response = self
             .engine
-            .query("SELECT VALUE version FROM type::record($table, $key);")
+            .query("SELECT version, `tx` FROM type::record($table, $key);")
             .bind((BIND_TABLE, RECORD_TABLE))
             .bind((BIND_KEY, record))
             .await
             .map_err(engine_error("the version lookup failed"))?;
-        let versions: Vec<u64> = response
+        let rows: Vec<StoredState> = response
             .take(0)
             .map_err(engine_error("the version lookup failed"))?;
-        Ok(versions.first().copied().unwrap_or(0))
+        Ok(rows
+            .first()
+            .map_or((0, None), |row| (row.version, row.tx.clone())))
     }
 
     /// Settles the transaction without touching records: only the
@@ -250,8 +256,10 @@ impl RecordCache {
     }
 
     /// Applies the transaction atomically with the convergent merge: each
-    /// operation carries its own version guard, so two stores that applied
-    /// the same set of transactions hold the same records (CONTRACT §8).
+    /// operation carries its own (version, transaction id) guard — the
+    /// nanosecond version first, the transaction ULID as the tiebreak —
+    /// so two stores that applied the same set of transactions hold the
+    /// same records (CONTRACT §8).
     async fn apply_atomically(
         &self,
         transaction: &ChangeTransaction,
@@ -285,13 +293,17 @@ impl RecordCache {
             let statement = match op.action {
                 OperationAction::Set => format!(
                     "UPSERT type::record($record_table, ${key}) \
-                     SET version = ${version}, `value` = ${value}, deleted = false, key = ${key} \
-                     WHERE version IS NONE OR version < ${version}; "
+                     SET version = ${version}, `value` = ${value}, deleted = false, \
+                     `tx` = ${tx_id}, key = ${key} \
+                     WHERE version IS NONE OR version < ${version} OR \
+                     (version = ${version} AND (`tx` IS NONE OR `tx` < ${tx_id})); "
                 ),
                 OperationAction::Delete => format!(
                     "UPSERT type::record($record_table, ${key}) \
-                     SET version = ${version}, `value` = NONE, deleted = true, key = ${key} \
-                     WHERE version IS NONE OR version < ${version}; "
+                     SET version = ${version}, `value` = NONE, deleted = true, \
+                     `tx` = ${tx_id}, key = ${key} \
+                     WHERE version IS NONE OR version < ${version} OR \
+                     (version = ${version} AND (`tx` IS NONE OR `tx` < ${tx_id})); "
                 ),
             };
             script.push_str(&statement);
@@ -407,6 +419,14 @@ struct ListedRecord {
     value: serde_json::Value,
 }
 
+/// The convergence state of one stored record: the winning version and
+/// the transaction id that produced it.
+#[derive(Debug, SurrealValue)]
+struct StoredState {
+    version: u64,
+    tx: Option<String>,
+}
+
 /// One record of a snapshot payload: the same shape a change operation
 /// carries, so import shares the merge rules of the live path.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -443,7 +463,17 @@ impl ChangeApplier for RecordCache {
         }
         let mut would_apply = false;
         for op in &transaction.operations {
-            if op.version > self.stored_version(&op.record).await? {
+            let (stored_version, stored_writer) = self.stored_state(&op.record).await?;
+            // The convergent merge (CONTRACT §8): the nanosecond version
+            // decides first, the transaction ULID breaks equal-version
+            // ties, so every store converges on the same (version, id)
+            // order regardless of arrival order.
+            let wins = op.version > stored_version
+                || (op.version == stored_version
+                    && stored_writer.as_deref().is_none_or(|writer| {
+                        transaction.transaction_id.0.as_str() > writer
+                    }));
+            if wins {
                 would_apply = true;
                 break;
             }
