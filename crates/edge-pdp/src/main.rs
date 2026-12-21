@@ -176,11 +176,14 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         ))
     };
 
-    // Port 7000 opens only after the first ready report (R2); before that,
-    // connections are refused. A termination signal during cold start
-    // follows the same shutdown order without ever opening the port, and a
-    // start that never reports ready exits with code 1 at the startup
-    // readiness deadline (CONTRACT §7.3).
+    // Port 7000 opens only once every gating component this binary wires —
+    // the supervised children — reports up; before that, connections are
+    // refused. The sync-path components join the gate when their wiring
+    // lands, at which point the gate is the full readiness verdict (R2).
+    // A termination signal during cold start follows the same shutdown
+    // order without ever opening the port, and a start whose children
+    // never come up exits with code 1 at the startup readiness deadline
+    // (CONTRACT §7.3).
     let readiness_deadline = boot_readiness_deadline(&config);
     match wait_for_cold_start(&state, signal_rx.clone(), readiness_deadline).await {
         ColdStart::Terminated => {
@@ -196,7 +199,7 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         ColdStart::DeadlineElapsed => {
             tracing::error!(
                 deadline_secs = readiness_deadline.as_secs(),
-                "the startup readiness deadline elapsed without a ready report"
+                "the startup readiness deadline elapsed without the supervised children reporting up"
             );
             return cold_start_shutdown(
                 &state,
@@ -280,7 +283,7 @@ async fn serve_public(
     });
     tracing::info!(
         public_port = config.storage.public_port,
-        "the public port is open after the first ready report"
+        "the public port is open after the supervised children report up"
     );
 
     // The forwarding routes mount here once the forward client lands with
@@ -338,8 +341,8 @@ async fn cold_start_shutdown(
 
 /// The startup readiness deadline (CONTRACT §7.3):
 /// `EDGE_BOOT_READINESS_DEADLINE_SECS`, 120 seconds by default. A start
-/// that never reports ready shuts down in the ADR-008 order and exits
-/// with code 1 instead of waiting forever.
+/// whose supervised children never come up shuts down in the ADR-008 order
+/// and exits with code 1 instead of waiting forever.
 fn boot_readiness_deadline(config: &Config) -> Duration {
     config
         .inventory
@@ -349,19 +352,24 @@ fn boot_readiness_deadline(config: &Config) -> Duration {
         ))
 }
 
+/// The gating components the cold-start gate waits for: the supervised
+/// children this binary wires. The sync-path components join the gate as
+/// their wiring lands; /ready keeps mirroring the full readiness verdict.
+const COLD_START_GATE: [Component; 2] = [Component::Opa, Component::NatsLeaf];
+
 /// How the cold start ended.
 enum ColdStart {
-    /// The first ready report arrived: port 7000 may open (R2).
+    /// The supervised children report up: port 7000 may open.
     Ready,
-    /// A termination signal arrived before the first ready report.
+    /// A termination signal arrived before the children came up.
     Terminated,
-    /// The startup readiness deadline elapsed without a ready report
-    /// (CONTRACT §7.3): exit with code 1.
+    /// The startup readiness deadline elapsed without the children coming
+    /// up (CONTRACT §7.3): exit with code 1.
     DeadlineElapsed,
 }
 
-/// Waits for the first ready report, a termination signal, or the startup
-/// readiness deadline, whichever comes first.
+/// Waits for the supervised children to come up, a termination signal, or
+/// the startup readiness deadline, whichever comes first.
 async fn wait_for_cold_start(
     state: &HealthState,
     signal_rx: watch::Receiver<bool>,
@@ -369,17 +377,30 @@ async fn wait_for_cold_start(
 ) -> ColdStart {
     tokio::select! {
         () = signal_wait(signal_rx) => ColdStart::Terminated,
-        ready = wait_for_first_ready(state, deadline) => {
-            if ready { ColdStart::Ready } else { ColdStart::DeadlineElapsed }
+        up = wait_for_children_up(state, deadline) => {
+            if up { ColdStart::Ready } else { ColdStart::DeadlineElapsed }
         }
     }
 }
 
-async fn wait_for_first_ready(state: &HealthState, deadline: Duration) -> bool {
+/// Whether every component of the cold-start gate reports up.
+fn cold_start_gate_open(state: &HealthState) -> bool {
+    let report = state.health_report();
+    COLD_START_GATE.iter().all(|component| {
+        report
+            .components
+            .iter()
+            .any(|c| c.name == component.name() && c.status == ComponentStatus::Up)
+    })
+}
+
+/// Waits for the cold-start gate to open, answering `false` at the
+/// deadline.
+async fn wait_for_children_up(state: &HealthState, deadline: Duration) -> bool {
     let expires = tokio::time::sleep(deadline);
     tokio::pin!(expires);
     loop {
-        if state.readiness().ready {
+        if cold_start_gate_open(state) {
             return true;
         }
         tokio::select! {
@@ -545,28 +566,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_first_ready_wait_answers_true_when_readiness_reports_ready() {
+    async fn the_cold_start_gate_opens_when_the_supervised_children_report_up() {
         let state = HealthState::new(None);
-        for component in [
-            Component::NatsLeaf,
-            Component::HubLink,
-            Component::WalMirror,
-            Component::KvSource,
-            Component::PolicyFilesSource,
-            Component::PolicyDataSource,
-            Component::EmbeddedDb,
-            Component::Opa,
-            Component::QueryLoopback,
-            Component::BundleServer,
-        ] {
-            state.set_component(component, ComponentStatus::Up);
-        }
-        assert!(wait_for_first_ready(&state, Duration::from_secs(5)).await);
+        state.set_component(Component::Opa, ComponentStatus::Up);
+        state.set_component(Component::NatsLeaf, ComponentStatus::Up);
+        assert!(wait_for_children_up(&state, Duration::from_secs(5)).await);
     }
 
     #[tokio::test]
-    async fn the_first_ready_wait_answers_false_at_the_deadline() {
+    async fn the_cold_start_gate_stays_closed_until_every_supervised_child_is_up() {
         let state = HealthState::new(None);
-        assert!(!wait_for_first_ready(&state, Duration::from_millis(50)).await);
+        state.set_component(Component::Opa, ComponentStatus::Up);
+        assert!(!wait_for_children_up(&state, Duration::from_millis(50)).await);
+    }
+
+    #[tokio::test]
+    async fn the_cold_start_gate_answers_false_at_the_deadline() {
+        let state = HealthState::new(None);
+        assert!(!wait_for_children_up(&state, Duration::from_millis(50)).await);
     }
 }
