@@ -4,6 +4,42 @@ Nexus PDP is a policy decision point exposing AuthZen-compatible authorization A
 
 Normative contracts live under `docs/`; freshness is enforced by the `.vanguard/` store (`vanguard check`), and file-change rules are defined per-path in the store.
 
+## Plan before dispatch
+
+Every coordinator, implementer and independent reviewer follows this section at
+startup, handoff, retry and context reset. Read the shared room, inbox, active
+seats and assigned item before editing. Use the repository Ledger skill for
+commands and docs/process/EXECUTION-PLAN.md for stage prerequisites.
+
+1. **Plan first.** The coordinator records all known deliverables before launching
+   work. Split out anything independently assignable, reviewable or blocked.
+   Keep routine steps in the item's acceptance checklist. Use parent_id for
+   grouping and blocked_by for prerequisites. A parent link alone imposes no order.
+   Each item needs an outcome, scope, test command and expected result.
+2. **Check the plan.** Read it back. Resolve missing prerequisites, dependency
+   cycles, obsolete assignments and overlapping write scopes. During recovery,
+   convert unfinished work found only in notes or prompts into linked items,
+   reusing existing items where possible. Preserve completed evidence.
+3. **Dispatch ready work.** List ready, active and blocked items with reasons.
+   Start each implementation session with one ready item, a dedicated worktree
+   and disjoint owned_paths. Require every predecessor done and its required
+   changes merged. Recheck dependents when a prerequisite reopens. Pause affected
+   work and preserve its diff until the dependency clears.
+4. **Claim before editing.** The implementer joins or renews the assigned seat,
+   confirms ownership and doing status in the room, and checks the assigned paths.
+   On missing access, conflicting ownership or a failed claim, stop and report
+   the blocker. The coordinator delegates implementation and environment fixes.
+5. **Verify and close.** The implementer records the tested SHA, command, result
+   and evidence location. An independent reviewer checks the applicable stage
+   gates and records a verdict for that SHA. The coordinator verifies the same
+   SHA before merge, records merge and CI evidence, then closes the item.
+   Changed code requires renewed review. Close a group only after its required
+   children finish.
+
+Use notes for decisions, evidence and blockers. Give each new executable
+follow-up an item code before dispatch. A replacement coordinator must be able
+to reconstruct the remaining work and next assignments from the room and repo.
+
 ## Prerequisites (run before starting work)
 
 Run the one-command idempotent bootstrap script first (installs any missing `vanguard`, `ledger`, `copybara`, squad CLI, `gitleaks`, and configures `scripts/hooks`):

@@ -5,6 +5,54 @@ description: Event-sourced SQLite work ledger for coordinating multi-agent workf
 
 # ledger
 
+## Nexus PDP entry point
+
+Follow **Plan before dispatch** in the root AGENTS.md. Load the same contract
+for every role. On resume, use the room ID supplied by the coordinator.
+
+```sh
+ledger room read --ledger "$ROOM"
+ledger seat list --ledger "$ROOM"
+ledger msg inbox --ledger "$ROOM" --secret "$SEAT_SECRET"
+ledger item get --ledger "$ROOM" --item "$ITEM" --include-events
+```
+
+Use the configured database and the participant's own credentials. Run the
+last command once an item is selected. Keep credentials out of handoffs.
+
+### Plan and handoff
+
+Create prerequisites first. Use returned item codes in blocked_by. Use the
+parent's internal ID in parent_id. Specify owned_paths and set requires_review
+to true for code changes. Put the deliverable, scope exclusions and acceptance
+command with expected output in description. Read the room back before assigning.
+
+For example, split a store change into merge ordering, snapshot restore and
+binary integration. Give the integration item both predecessor codes. Only run
+the first two concurrently when their write scopes and prerequisites allow it.
+
+Include this brief in every launch prompt. Fill in values from the shared room.
+
+```text
+Read AGENTS.md section "Plan before dispatch" and .agents/skills/ledger/SKILL.md.
+Room=<room> Item=<code> Role=<role> Seat=<node> Base=<sha>
+Worktree=<path> Branch=<branch> Owned paths=<paths>
+Deliverable=<observable outcome> Dependencies=<codes and merge evidence>
+Acceptance=<command and expected result> Reviewer=<independent seat>
+Read back the item. Report any discrepancy before editing.
+Return item code, tested SHA, result, evidence and blockers.
+```
+
+Before dispatch and after recovery, publish one line per open item in the
+coordination report. Derive the view from current records.
+
+```text
+Item | outcome | owner | ready/active/blocked/review | waiting on | next action
+```
+
+A failed mutation leaves the assignment unconfirmed. Read back the item before
+retrying. If a new dependency is discovered, update blocked_by explicitly.
+
 ## What it is
 
 Ledger replaces ad-hoc markdown task lists with a 10-table event-sourced SQLite store (`ledger`, `ledger_grant`, `ledger_seat`, `ledger_column`, `ledger_item`, `ledger_request`, `ledger_event`, `ledger_message`, `ledger_message_ack`, `ledger_close_vote`). Agents interact through **7 CLI command groups** (`room`, `seat`, `item`, `col`, `msg`, `watch`, `skill`). All mutations append immutable rows to `ledger_event` and `ledger_request`.
