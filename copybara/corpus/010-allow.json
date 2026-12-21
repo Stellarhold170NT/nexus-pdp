@@ -1,0 +1,24 @@
+{
+  "method": "POST",
+  "path": "/access/v1/evaluation",
+  "header_names": ["Authorization", "Content-Type"],
+  "body": {
+    "subject": {
+      "type": "user",
+      "id": "user-synth-001"
+    },
+    "action": {
+      "name": "read"
+    },
+    "resource": {
+      "type": "document",
+      "id": "resource-synth-001"
+    },
+    "context": {}
+  },
+  "auth": "provided",
+  "scenario": "allow",
+  "expect": [
+    { "name": "request", "status": 200, "decision": "allow" }
+  ]
+}
