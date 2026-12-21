@@ -19,6 +19,8 @@ use surrealdb::engine::local::{Db, Mem, SurrealKv};
 use surrealdb::types::SurrealValue;
 use surrealdb::{IndexedResults, Surreal};
 
+use crate::record_key::RecordKey;
+
 /// The namespace the record cache owns inside the embedded engine. The
 /// heartbeat writer works in its own namespace beside this one (CONTRACT
 /// §6).
@@ -140,15 +142,18 @@ impl RecordCache {
     }
 
     /// The value of one record, or `None` when absent or tombstoned.
+    /// The key resolves through the composite record identity, so every
+    /// spelling of one identity reads the same row.
     ///
     /// # Errors
     /// Returns the error of the record read.
     pub async fn get(&self, record: &str) -> Result<Option<serde_json::Value>, SyncError> {
+        let key = RecordKey::parse(record).reconstruct();
         let mut response = self
             .engine
             .query("SELECT `value`, deleted FROM type::record($table, $key);")
             .bind((BIND_TABLE, RECORD_TABLE))
-            .bind((BIND_KEY, record))
+            .bind((BIND_KEY, key))
             .await
             .map_err(engine_error("the record read failed"))?;
         let row: Option<RecordRow> = response
@@ -211,13 +216,16 @@ impl RecordCache {
 
     /// The stored convergence state of one record: the winning version
     /// and the id of the transaction that produced it; a missing record
-    /// reads as version 0 with no writer.
+    /// reads as version 0 with no writer. The key resolves through the
+    /// composite record identity, so the classification reads the row the
+    /// write landed on.
     async fn stored_state(&self, record: &str) -> Result<(u64, Option<String>), SyncError> {
+        let key = RecordKey::parse(record).reconstruct();
         let mut response = self
             .engine
             .query("SELECT version, `tx` FROM type::record($table, $key);")
             .bind((BIND_TABLE, RECORD_TABLE))
-            .bind((BIND_KEY, record))
+            .bind((BIND_KEY, key))
             .await
             .map_err(engine_error("the version lookup failed"))?;
         let rows: Vec<StoredState> = response
@@ -287,7 +295,9 @@ impl RecordCache {
             let key = format!("k{index}");
             let version = format!("v{index}");
             let value = format!("x{index}");
-            bindings.push((key.clone(), op.record.clone().into()));
+            // The row lands on the canonical identity of the key, the
+            // same identity the settled checks resolve (CONTRACT §8).
+            bindings.push((key.clone(), RecordKey::parse(&op.record).reconstruct().into()));
             bindings.push((version.clone(), op.version.into()));
             bindings.push((
                 value.clone(),
@@ -331,7 +341,11 @@ impl RecordCache {
                 let key = format!("k{index}");
                 let version = format!("v{index}");
                 let value = format!("x{index}");
-                bindings.push((key.clone(), record.record.clone().into()));
+                // The snapshot lands on the canonical identity, the same
+                // one the live path writes and the reads resolve.
+                bindings.push(
+                    (key.clone(), RecordKey::parse(&record.record).reconstruct().into()),
+                );
                 bindings.push((version.clone(), record.version.into()));
                 bindings.push((
                     value.clone(),

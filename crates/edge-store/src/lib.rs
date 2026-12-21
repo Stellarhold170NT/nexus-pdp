@@ -14,6 +14,7 @@
 pub mod generations;
 pub mod heartbeat;
 pub mod markers;
+mod record_key;
 pub mod records;
 #[cfg(test)]
 mod test_support;
