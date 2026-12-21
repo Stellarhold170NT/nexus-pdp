@@ -1,7 +1,10 @@
 {
   "method": "POST",
   "path": "/trino/allowed",
-  "header_names": ["Authorization", "Content-Type"],
+  "header_names": [
+    "Authorization",
+    "Content-Type"
+  ],
   "body": {
     "operation": "SELECT",
     "user": "user-synth-001",
@@ -11,5 +14,13 @@
       "schema": "schema-synth",
       "table": "table-synth"
     }
-  }
+  },
+  "auth": "provided",
+  "scenario": "route",
+  "expect": [
+    {
+      "name": "request",
+      "status": 404
+    }
+  ]
 }

@@ -1,0 +1,16 @@
+{
+  "method": "GET",
+  "path": "/metrics",
+  "header_names": [
+    "Authorization"
+  ],
+  "body": null,
+  "auth": "provided",
+  "scenario": "absence",
+  "expect": [
+    {
+      "name": "request",
+      "status": 404
+    }
+  ]
+}
