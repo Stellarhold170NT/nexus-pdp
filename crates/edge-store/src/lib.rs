@@ -91,21 +91,37 @@ impl EdgeStore {
 
     /// Opens the persistent store at `db_path` (`EDGE_DB_PATH`). The
     /// `ACTIVE` marker names the generation that serves; without one, the
-    /// first generation is created empty and becomes active.
+    /// first generation is created empty and becomes active. A marker
+    /// naming a lost or incomplete generation refuses the open: reopening
+    /// onto its directory would fabricate an empty database on the very
+    /// path the settled state lived at, and the store never serves a
+    /// partial data set (CONTRACT §8).
     ///
     /// # Errors
     /// Returns [`SyncError::Io`] when the database root or the first
-    /// generation directory does not prepare, and the error of the engine
-    /// open or the namespace configuration.
+    /// generation directory does not prepare, when the `ACTIVE` marker
+    /// names a generation directory that is gone, or when the served
+    /// generation's position file does not read; and the error of the
+    /// engine open or the namespace configuration.
     pub async fn open(db_path: PathBuf, identity: Identity) -> Result<Self, SyncError> {
         std::fs::create_dir_all(&db_path)
             .map_err(|e| SyncError::Io(format!("database root {}: {e}", db_path.display())))?;
         let marker = read_active(&db_path)?;
         let (generation, covered_through) = if let Some(marker) = marker {
             let dir = generation_path(&db_path, &marker.generation);
-            let covered = generations::read_position(&dir)
-                .map_or_else(|_| Some(marker.position), Some);
-            (Some(marker.generation), covered)
+            if !dir.is_dir() {
+                return Err(SyncError::Io(format!(
+                    "the active generation {} is missing its directory at {}: \
+                     the settled state is not on the volume, so it will not be served",
+                    marker.generation,
+                    dir.display()
+                )));
+            }
+            // A generation this code built always carries its position
+            // file; falling back to the marker would mask an incomplete
+            // one, so the read stays strict.
+            let covered = generations::read_position(&dir)?;
+            (Some(marker.generation), Some(covered))
         } else {
             let generation = "gen-boot";
             let dir = generation_path(&db_path, generation);
@@ -445,3 +461,7 @@ pub async fn run_fresh_ticker(
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod store_tests;
+
+#[cfg(test)]
+#[path = "reopen_tests.rs"]
+mod reopen_tests;
