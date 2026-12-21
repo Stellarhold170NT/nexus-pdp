@@ -23,12 +23,12 @@ Invariant decisions for the rebuild; the crate layout that implements them is [A
 
 - Context: four HTTP listeners serve the product (7000, 7001, 7002, 7003), including the forwarding routes of CONTRACT §4 on port 7000, with exact per-route status codes and body shapes (CONTRACT §2, §3, §4).
 - Decision: every server is written in axum 0.8 on hyper 1 and tokio. No server is written against raw hyper.
-- Consequences: one framework cadence constrains upgrades workspace-wide; streaming proxy needs are met through axum's service stack rather than a second framework; the body-before-token ordering of CONTRACT §2 is expressed as router layer order, so it holds for every route at once.
+- Consequences: one framework cadence constrains upgrades workspace-wide; streaming proxy needs are met through axum's service stack rather than a second framework; the pinned ordering of CONTRACT §2 lives in the router: on `POST /allowed` a bearer-presence gate runs ahead of the body extractor so a request with no token answers 401 before the body is read, and a presented token keeps body-before-token ordering.
 - Anchors: the reference build embeds axum 0.8.8 and hyper 1.8.1 (IMAGE-FOOTPRINT §3, verified by `strings` on the extracted binary); the replaced Rust server already used axum (`axum = "0.8.3"` at `pdp-server/Cargo.toml:15` in the old clone, mapped in OLD-PDP-MAP); error semantics in CONTRACT §2.
 
 ## ADR-003 One error model, handlers never format error bodies
 
-- Context: CONTRACT fixes the failure bodies: plain-text 400, 413, 415, and 422 on malformed requests even when the token is also wrong, JSON `{"message": "Unauthorized"}` on 401, `{"detail": "<message>"}` on internal errors of locally served routes, and `error_code` with `message` on forwarded routes (CONTRACT §2, §4; old-code baseline `pdp-server/src/errors.rs:33-41` and `pdp-server/src/api/authn_middleware.rs:12-73` in OLD-PDP-MAP).
+- Context: CONTRACT fixes the failure bodies: plain-text 400, 413, 415, and 422 on malformed requests when a token is presented — a request with no token on `POST /allowed` answers the 401 JSON body before the body is read (CONTRACT §2) — plus JSON `{"message": "Unauthorized"}` on 401, `{"detail": "<message>"}` on internal errors of locally served routes, and `error_code` with `message` on forwarded routes (CONTRACT §2, §4; old-code baseline `pdp-server/src/errors.rs:33-41` and `pdp-server/src/api/authn_middleware.rs:12-73` in OLD-PDP-MAP).
 - Decision: each crate exposes one error enum; the workspace has one conversion from those enums to the wire shapes. Handlers return typed results and no handler writes an error body itself.
 - Consequences: a status or body change is a one-module change; the enumerated error codes of the forwarding contract (`API_URL_UNKNOWN`, `API_TIMEOUT`, `BODY_TOO_LARGE`, `PROXY_BUSY`, `API_UNREACHABLE`, `PROJECT_UNAVAILABLE`, `PATH_OUTSIDE_ROUTE`, CONTRACT §4) are values of the `edge-forward` enum, so a missing code is a compile error, not a review finding.
 - Anchors: CONTRACT §2, §3 (5xx body docs-silent), §4.
@@ -55,7 +55,7 @@ Invariant decisions for the rebuild; the crate layout that implements them is [A
 
 - Context: the embedded database is SurrealDB on RocksDB at `EDGE_DB_PATH` (CONTRACT §1, §5.2); the PDP never applies a write itself, and writes become visible only when the change arrives through the control plane (CONTRACT §8); offline boot reads the `ACTIVE` and `FRESH` markers from the database (CONTRACT §7.3); memory sizing rules bind the serving database (CONTRACT §5.7).
 - Decision: `edge-store` is the only crate that opens the database, and the change-ingest path is the only writer; it writes through `edge-store`. The request path and the health probes are readers. `edge-store` maintains the `ACTIVE` and `FRESH` markers on behalf of `edge-sync` and runs the write-stall heartbeat of CONTRACT §6.
-- Consequences: the convergent-merge rules of CONTRACT §8 (strictly newer writes, atomic transactions, idempotent replay) are enforced in one place; sizing lives in `edge-store` startup and nowhere else; replacing the storage engine is bounded to one crate.
+- Consequences: the convergent-merge rules of CONTRACT §8 (version-then-transaction-ULID writes, atomic transactions, idempotent replay) are enforced in one place; sizing lives in `edge-store` startup and nowhere else; replacing the storage engine is bounded to one crate.
 - Anchors: CONTRACT §1, §5.7, §6, §7.3, §8; engine versions in IMAGE-FOOTPRINT §5.
 
 ## ADR-007 One owner for readiness and staleness state
