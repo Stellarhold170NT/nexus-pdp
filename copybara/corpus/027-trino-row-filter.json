@@ -1,0 +1,14 @@
+{
+  "method": "POST",
+  "path": "/trino/row-filter",
+  "header_names": ["Authorization", "Content-Type"],
+  "body": {
+    "user": "user-synth-001",
+    "tenant": "tenant-synth-001",
+    "resource": {
+      "catalog": "catalog-synth",
+      "schema": "schema-synth",
+      "table": "table-synth"
+    }
+  }
+}
