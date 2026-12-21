@@ -81,3 +81,12 @@ jobs:
           chmod +x vanguard
       - name: vanguard check
         run: ./vanguard check --strict --show-drift --format text
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test parity gate rejection paths
+        if: always()
+        run: python3 -B copybara/test_verify.py
+      - name: Require complete reference coverage
+        if: always()
+        run: ./vanguard check copybara-plan --strict --run-bindings

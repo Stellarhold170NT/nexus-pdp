@@ -17,3 +17,6 @@ opencode.json
 keep_nexus.pid
 keep_nexus.log
 .dead/
+
+.copybara/
+copybara/__pycache__/

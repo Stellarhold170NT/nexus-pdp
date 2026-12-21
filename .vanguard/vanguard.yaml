@@ -8,3 +8,7 @@ doc_roots:
 bindings:
   workspace-tests:
     cmd: ["cargo", "test", "--workspace"]
+  copybara-coverage:
+    cmd: ["python", "-B", "copybara/verify.py", "check"]
+    cwd: "target"
+    timeout: "120s"

@@ -4,7 +4,16 @@ schema: document
 watches:
   paths:
     - "copybara/**"
-  review_after: 90d
+    - "docs/COMPAT-MATRIX.md"
+    - "docs/GOLDEN-RESPONSES.json"
+    - "docs/CONTRACT.md"
+    - "docs/IMAGE-FOOTPRINT.md"
+    - "tests/**"
+    - "crates/**"
+    - ".github/workflows/ci.yml"
+    - ".vanguard/vanguard.yaml"
+  review_after: 30d
+bindings: [copybara-coverage]
 ---
 
 # Copybara Plan
@@ -51,29 +60,29 @@ Verification-first porting plan: behavior is mapped and copied from the old PDP 
 - Only a human may mark a fingerprint `intentional` or `wontfix`. The implementer running the phase escalates to the maintainer and waits for the reply.
 - `copybara gate --min-rate 1.0` exits 0 only when `vanguard check` is clean, no fingerprint is `open`, `in_progress`, `reopened`, or `needs_human`, and the latest build match rate reaches the threshold.
 
-## Verify workflow
+## Verification contract for a closed reference image
 
-Prerequisites (owner: the implementer running the step):
+The image is the behavioral oracle. Treat CLI help, legacy source, strings, route lists and boot attempts as leads. The current GOLDEN-RESPONSES.json has zero successful endpoint hits. Keep it as historical discovery evidence. A successful build, identical failures or matching route counts cannot establish parity.
 
-1. Install the harness CLI: `npm install -g copybara (workspace build of the harness CLI)`. Confirm with `copybara --help` exiting 0.
-2. Confirm the spec CLI: `vanguard --version` prints `0.5.1`.
-3. Boot the reference with the recipe from `docs/IMAGE-FOOTPRINT.md` (owner: static analysis of the reference container image). Do not invent boot flags.
+### Discovery and independent review
 
-Steps (owner: the differential testing implementer; corpus and adapters owned by the migration tooling):
+1. The implementation team boots the pinned reference in an isolated test environment. Record the digest, fixture revision, policy revision, configuration profile, clock control, initial state and run identifier. Use synthetic data. Exercise documented public behavior only. Check readiness and a known working request before measuring absence or errors.
+2. Reconcile every numbered matrix row with actual observations. Measure negative rows as well. Split grouped routes into separate scenarios. For an unavailable dependency or ambiguous result keep the row pending and block acceptance. Record newly observed behavior in the matrix and extend the manifest before implementing it. The initial scenario names, methods and paths are discovery targets. Resolve discrepancies through independent review with evidence.
+3. Design cases by outcome, input shape, empty and mixed collections, ordering, policy revision and boundary values. For each time limit sample before, at and after it. Exercise cold start, disconnect, stale service, reconnect, persistence and restart with controlled fixtures. Measure public effects such as readiness, headers, follow-up decisions and durable state through read-back. Do not invent internal checkpoints that the reference cannot expose.
+4. Capture the reference before examining rebuild output. Repeat each scenario from a clean state twice. Investigate unstable values and document only narrowly scoped normalization with tests. Preserve array order, missing versus null, status, meaningful header values and decision semantics. Require independent approval of manifest, normalization, reference observations, adapter and gate changes. The reviewer adds unseen cases for high-risk behavior before final acceptance.
+5. The implementation team supplies the corpus, observations, two independent live adapters and a tests/conformance.sh entry point that fails on zero executed tests. The reviewer starts separate instances from the approved digest and candidate commit and sets REFERENCE_DIGEST and REBUILD_SHA from those deployments. Reject fixture replay, shared endpoints, placeholder responses or observation files used as adapter output. Check request traces against both instances. Environment variables identify the run but cannot prove where a request went.
 
-1. **Corpus** — fill `copybara/corpus/` per its README. Done when the file count covers every matrix row whose reference column is `yes`, plus the four error-path requests.
-2. **Adapters** — implement `copybara/adapters/golden.sh` and `copybara/adapters/rebuild.sh` per the contract in `copybara/adapters/README.md`. Done when both adapters print valid checkpoint JSON for every corpus file.
-3. **Compare** — run `copybara compare --old-cmd "copybara/adapters/golden.sh" --new-cmd "copybara/adapters/rebuild.sh" --corpus copybara/corpus --out .copybara/records.jsonl --build b<N>` with a fresh build label each run.
-4. **Triage** — run `copybara triage ingest .copybara/records.jsonl`, then `copybara triage status`. Fix one fingerprint per change; update the matching matrix row status and evidence.
-5. **Gate** — run `copybara gate --min-rate 1.0` and `vanguard check --format json`.
+### Acceptance
 
-Done signal for the workflow: both gate commands exit 0 and `docs/COMPAT-MATRIX.md` has no row with status `DIFF` and no cell with value `pending`.
+Run from a clean, full-history Linux checkout with Python 3.11+ (python and python3 on PATH), Node 22, Copybara 0.2.1 and Vanguard 0.5.2. Keep runtime credentials out of Git. Use an isolated runner with no unrelated state.
 
-## Failure handling
+- Run `python3 -B copybara/test_verify.py` and `vanguard check copybara-plan --strict --run-bindings`. Structural validation checks the complete matrix, coverage, evidence and expected checkpoint shapes. A green structural check alone grants no parity.
+- Run `bash copybara/accept.sh` on the trusted runner with both deployments live. The wrapper validates each side separately, checks reference drift, compares the exact captured checkpoints through Copybara, ingests the new build and requires strict Vanguard and full match. Keep .copybara/builds.yaml and .copybara/fingerprints.yaml across trusted runs. Retain the build label, summary, sanitized diff records and test evidence against the candidate SHA. No skipped inputs, unresolved differences or invalid runs. Re-run the entire gate after changes.
+- Only a reviewer can approve completion with that exact SHA and evidence. Require the acceptance status in repository protection and in the external work coordinator. A local script cannot enforce server permissions. An unrelated green CI job, stale evidence or a manually changed status never authorizes closure.
+- Keep unresolved rows open. For each discrepancy add a regression scenario, correct the implementation and rerun. Only a human can approve an intentional divergence. The strict gate still blocks unmatched mandatory cases.
 
-- Reference unreachable: the run is void. Fix booting first; never record partial parity.
-- Adapter crash on one corpus file: the file is not parity evidence. Fix the adapter and rerun the build with a new label.
-- Empty corpus: do not run compare; a match rate over zero requests proves nothing.
+Coverage claims apply to the reviewed manifest and observed environment only. Expand the inventory whenever the image, contract or assumptions change.
+
 
 ## Non-goals
 
@@ -85,7 +94,7 @@ Done signal for the workflow: both gate commands exit 0 and `docs/COMPAT-MATRIX.
 | File | Purpose | Activation owner |
 | --- | --- | --- |
 | `docs/COMPAT-MATRIX.md` | Matrix template with prefilled rows | the differential testing implementer fills rows from phase 2 |
-| `copybara/vanguard.yaml` | Draft store config | the architecture implementer wires it into `.vanguard/` |
+| `copybara/vanguard.yaml` | Inactive legacy draft. Use .vanguard/vanguard.yaml | the architecture implementer wires it into `.vanguard/` |
 | `copybara/migration-plan.md` | Copybara-format plan (six schema sections) | the architecture implementer |
 | `copybara/autopilot-policy.yaml` | Draft policy | human approval required |
 | `copybara/adapters/README.md` | Adapter contract | the differential testing implementer |
