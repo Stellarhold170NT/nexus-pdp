@@ -15,11 +15,12 @@
     },
     "run_ids": [
       "r1",
-      "r2"
+      "r2",
+      "r3"
     ],
     "scope_notes": [
       "Rows 16, 18 and 19 are declared multi-phase in coverage.json; the captured wire for their corpus cases records the currently reachable steady state only, because exercising cold-boot, shutdown, disconnect, expiry and recovery transitions requires controlled restarts of the shared live instance, which a capture pass must not perform.",
-      "Row 27 (sync) has no corpus case and no observation: its phases need NATS link manipulation on the shared instance. Left for a coordinated lifecycle capture."
+      "Row 27 (sync) is covered by corpus case 027-sync, which probes GET /ready across the declared phases initial, update, gap, replay, recovered. The NATS leaf link terminates at the vendor cloud hub, so gap, replay and recovery transitions cannot be produced by a read-only pass; every recorded step reflects the reachable connected steady state (health plane at capture time: state ready, nats_leaf up, hub_link up, ingest up, ingest_consumer up). The public /ready body carries no ready or state keys in the reachable state, so the ready and state_sha16 recipes do not apply to the recorded steps. The wire was captured in two live passes: a re-execution of the r1 baseline procedure at 2026-12-21T05:23:38Z and an additional pass recorded as run r3 at 2026-12-21T05:24:32Z; both match the steady state that runs r1 and r2 recorded for the same request (case 022-ready)."
     ]
   },
   "digest": "sha256:097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45",
@@ -499,6 +500,62 @@
               "content_type": "absent",
               "header_names": "connection,content-length,date",
               "status": "404"
+            }
+          }
+        ]
+      }
+    },
+    "027-sync": {
+      "evidence": [
+        "r1",
+        "r3"
+      ],
+      "input_sha256": "445ebcd11362eda2e6aa786c1bbad7c985d10c8a2b464d2cb57b7c0f10ebb754",
+      "wire": {
+        "steps": [
+          {
+            "name": "initial",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          },
+          {
+            "name": "update",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          },
+          {
+            "name": "gap",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          },
+          {
+            "name": "replay",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
+            }
+          },
+          {
+            "name": "recovered",
+            "pieces": {
+              "body_sha16": "a29ee2b15c494311",
+              "content_type": "application/json",
+              "header_names": "connection,content-length,content-type,date",
+              "status": "200"
             }
           }
         ]
