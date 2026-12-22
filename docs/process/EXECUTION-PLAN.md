@@ -57,7 +57,7 @@ See ../COPYBARA-PLAN.md for the observable storage contract.
 
 Status 2026-12-22: storage-path wiring of `edge-store`, `edge-sync` and `edge-query`
 into `edge-pdp` is implemented and review-gated on `feat/wiring-040` through
-`0d2ecb0` (judge verdicts on record; `cargo test -p edge-pdp` 23/23, clippy
+`0d2ecb0` (independent review verdicts on record; `cargo test -p edge-pdp` 23/23, clippy
 `-D warnings` clean; close-path handles bundled per ADR-009). Remaining for the
 S3 gate: sync-mode wiring completion (ITEM-041), the storage acceptance dispatch
 of this section (ITEM-042) and `vanguard check execution-plan --strict --run-bindings`.
