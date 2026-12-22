@@ -42,7 +42,6 @@ fn free_port() -> u16 {
         .unwrap()
         .port()
 }
-
 /// A unique temporary root for one test run; the process id and the clock
 /// keep concurrent runs apart.
 fn temp_root(name: &str) -> PathBuf {
@@ -55,16 +54,22 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 /// Boots the binary in the development data-plane mode with the embedded
-/// database on `db_path` and loopback-adjacent ephemeral ports.
+/// database on `db_path` and loopback-adjacent ephemeral ports. The two
+/// loopback ports behind OPA (7002, 7003) draw ephemeral ports too, so
+/// concurrent boots of the binary in one test run never collide.
 fn boot(db_path: &PathBuf, name: &str) -> Boot {
     let public_port = free_port();
     let health_port = free_port();
+    let query_port = free_port();
+    let bundle_port = free_port();
     let child = Command::new(env!("CARGO_BIN_EXE_edge-pdp"))
         .args(["run", "--dev-fake-data-plane"])
         .env("PDP_API_KEY", "boot-persistence-key")
         .env("EDGE_DB_PATH", db_path)
         .env("EDGE_PUBLIC_PORT", public_port.to_string())
         .env("EDGE_HEALTH_PORT", health_port.to_string())
+        .env("EDGE_QUERY_PORT", query_port.to_string())
+        .env("EDGE_BUNDLE_PORT", bundle_port.to_string())
         .env("EDGE_BOOT_READINESS_DEADLINE_SECS", "30")
         .env("PDP_ACTIVE_ENV", "env-1")
         .env("PDP_ACTIVE_PROJECT", "acc-1")

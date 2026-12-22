@@ -21,6 +21,7 @@ use edge_supervisor::{ChildSpec, Supervisor, SupervisorOptions};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+mod loopback;
 mod storage;
 mod wiring;
 
@@ -158,20 +159,38 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     // exits with code 1 instead of serving without its database.
     let (store, heartbeat) = match storage::boot_store(&config, &state, signal_rx.clone()).await
     {
-        Ok((store, heartbeat)) => (store, heartbeat),
+        Ok((store, heartbeat)) => (Arc::new(store), heartbeat),
         Err(err) => {
             tracing::error!(
                 db_path = %config.storage.db_path.display(),
                 "the embedded database failed to open: {err}"
             );
             state.set_shutting_down();
-            let _ = health_close_tx.send(true);
-            if tokio::time::timeout(Duration::from_secs(5), &mut health_task)
-                .await
-                .is_err()
-            {
-                health_task.abort();
-            }
+            shutdown_health(&health_close_tx, &mut health_task).await;
+            return ExitCode::from(1);
+        }
+    };
+
+    // The loopback servers behind OPA: the query loopback reads the
+    // embedded database that just opened, and the bundle loopback serves
+    // OPA its bundle (ARCH-BLUEPRINT §3). Both bind loopback only
+    // (CONTRACT §1); a failed bind is fatal — OPA can reach neither its
+    // data plane nor its bundle plane — so the close path runs and the
+    // process exits with code 1 instead of serving without them.
+    let loopbacks = match loopback::boot(&config, &state, Arc::clone(&store)).await {
+        Ok(loopbacks) => {
+            tracing::info!(
+                query = %loopbacks.query_addr,
+                bundle = %loopbacks.bundle_addr,
+                "the loopback servers behind OPA are serving"
+            );
+            loopbacks
+        }
+        Err(err) => {
+            tracing::error!("failed to bind the loopback servers: {err}");
+            state.set_shutting_down();
+            shutdown_storage(Arc::clone(&store), heartbeat).await;
+            shutdown_health(&health_close_tx, &mut health_task).await;
             return ExitCode::from(1);
         }
     };
@@ -179,9 +198,9 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     // The supervised children. The development flag skips the spawn and
     // stands in the hub-dependent pipeline components so the wiring runs
     // without a control plane (IMAGE-FOOTPRINT §6.7); the embedded-db,
-    // query-loopback, and bundle-server components are never faked and come
-    // up only when their implementations run — the embedded database below
-    // is real in both modes.
+    // query-loopback, and bundle-server components are never faked — the
+    // embedded database and the two loopback servers above run for real
+    // in both modes.
     let supervisor = if options.dev_fake_data_plane {
         Supervisor::fake_healthy(&state);
         for component in [
@@ -209,19 +228,21 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     let handles = ClosePathHandles {
         store,
         heartbeat,
+        loopbacks,
         supervisor,
         health_close_tx,
         health_task,
     };
 
     // Port 7000 opens only once every gating component this binary wires —
-    // the supervised children and the embedded database — reports up;
-    // before that, connections are refused. The remaining sync-path
-    // components join the gate when their wiring lands, at which point the
-    // gate is the full readiness verdict (R2). A termination signal during
-    // cold start follows the same shutdown order without ever opening the
-    // port, and a start whose gate never opens exits with code 1 at the
-    // startup readiness deadline (CONTRACT §7.3).
+    // the supervised children, the embedded database, and the two loopback
+    // servers behind OPA — reports up; before that, connections are
+    // refused. The hub-dependent sync-path components join the gate when
+    // their wiring lands, at which point the gate is the full readiness
+    // verdict (R2). A termination signal during cold start follows the
+    // same shutdown order without ever opening the port, and a start
+    // whose gate never opens exits with code 1 at the startup readiness
+    // deadline (CONTRACT §7.3).
     let readiness_deadline = boot_readiness_deadline(&config);
     match wait_for_cold_start(&state, signal_rx.clone(), readiness_deadline).await {
         ColdStart::Terminated => {
@@ -267,12 +288,14 @@ async fn spawn_health_server(
 }
 
 /// The close-path handles the binary drives through the ADR-008 shutdown
-/// order: the embedded database and its heartbeat task, the supervised
-/// children, and the health port close signal and server task. Passing
-/// them as one unit keeps every close site in the fixed order.
+/// order: the embedded database and its heartbeat task, the loopback
+/// servers behind OPA, the supervised children, and the health port close
+/// signal and server task. Passing them as one unit keeps every close
+/// site in the fixed order.
 struct ClosePathHandles {
-    store: edge_store::EdgeStore,
+    store: Arc<edge_store::EdgeStore>,
     heartbeat: tokio::task::JoinHandle<()>,
+    loopbacks: loopback::LoopbackHandles,
     supervisor: Option<Supervisor>,
     health_close_tx: watch::Sender<bool>,
     health_task: tokio::task::JoinHandle<()>,
@@ -280,8 +303,9 @@ struct ClosePathHandles {
 
 /// Serves the decision surface on port 7000 until the termination signal,
 /// then runs the ADR-008 shutdown order: stop accepting on 7000, drain,
-/// close 7000, terminate the children within the budget, stop the store
-/// heartbeat and close the embedded database, close 7001 last.
+/// close 7000, terminate the children within the budget, close the
+/// loopback servers behind OPA, stop the store heartbeat and close the
+/// embedded database, close 7001 last.
 async fn serve_public(
     state: Arc<HealthState>,
     config: &Config,
@@ -334,28 +358,35 @@ async fn serve_public(
     if let Some(supervisor) = handles.supervisor.as_mut() {
         supervisor.terminate().await;
     }
-    shutdown_storage(handles.store, &mut handles.heartbeat).await;
-    let _ = handles.health_close_tx.send(true);
-    if tokio::time::timeout(Duration::from_secs(5), &mut handles.health_task)
-        .await
-        .is_err()
-    {
-        handles.health_task.abort();
-    }
+    handles.loopbacks.close().await;
+    shutdown_storage(handles.store, handles.heartbeat).await;
+    shutdown_health(&handles.health_close_tx, &mut handles.health_task).await;
 
     ExitCode::SUCCESS
 }
 
 /// Closes the storage layer inside the ADR-008 shutdown order: the
-/// heartbeat task stops first so no write races the engine close, then the
-/// store drops and its engine flushes and closes.
-async fn shutdown_storage(
-    store: edge_store::EdgeStore,
-    heartbeat: &mut tokio::task::JoinHandle<()>,
-) {
+/// heartbeat task stops first so no write races the engine close, then
+/// the store drops — which closes the engine once the loopback servers
+/// that read it have already released their shares — and its engine
+/// flushes and closes.
+async fn shutdown_storage(store: Arc<edge_store::EdgeStore>, heartbeat: tokio::task::JoinHandle<()>) {
     heartbeat.abort();
     let _ = heartbeat.await;
     drop(store);
+}
+
+/// Closes port 7001, the last step of the ADR-008 shutdown order: the
+/// close signal goes out and the health server gets the close budget to
+/// finish before a straggler is dropped.
+async fn shutdown_health(close_tx: &watch::Sender<bool>, task: &mut tokio::task::JoinHandle<()>) {
+    let _ = close_tx.send(true);
+    if tokio::time::timeout(Duration::from_secs(5), &mut *task)
+        .await
+        .is_err()
+    {
+        task.abort();
+    }
 }
 
 async fn cold_start_shutdown(
@@ -367,14 +398,9 @@ async fn cold_start_shutdown(
     if let Some(supervisor) = handles.supervisor.as_mut() {
         supervisor.terminate().await;
     }
-    shutdown_storage(handles.store, &mut handles.heartbeat).await;
-    let _ = handles.health_close_tx.send(true);
-    if tokio::time::timeout(Duration::from_secs(5), &mut handles.health_task)
-        .await
-        .is_err()
-    {
-        handles.health_task.abort();
-    }
+    handles.loopbacks.close().await;
+    shutdown_storage(handles.store, handles.heartbeat).await;
+    shutdown_health(&handles.health_close_tx, &mut handles.health_task).await;
     exit
 }
 
@@ -392,13 +418,16 @@ fn boot_readiness_deadline(config: &Config) -> Duration {
 }
 
 /// The gating components the cold-start gate waits for: the supervised
-/// children this binary wires and the embedded database this binary opens.
-/// The remaining sync-path components join the gate as their wiring lands;
-/// /ready keeps mirroring the full readiness verdict.
-const COLD_START_GATE: [Component; 3] = [
+/// children, the embedded database, and the two loopback servers behind
+/// OPA — every component this binary wires. The hub-dependent sync-path
+/// components join the gate as their wiring lands; /ready keeps mirroring
+/// the full readiness verdict.
+const COLD_START_GATE: [Component; 5] = [
     Component::Opa,
     Component::NatsLeaf,
     Component::EmbeddedDb,
+    Component::QueryLoopback,
+    Component::BundleServer,
 ];
 
 /// How the cold start ended.
@@ -610,11 +639,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_cold_start_gate_opens_when_the_children_and_the_store_report_up() {
+    async fn the_cold_start_gate_opens_when_the_children_the_store_and_the_loopbacks_report_up() {
         let state = HealthState::new(None);
-        state.set_component(Component::Opa, ComponentStatus::Up);
-        state.set_component(Component::NatsLeaf, ComponentStatus::Up);
-        state.set_component(Component::EmbeddedDb, ComponentStatus::Up);
+        for component in COLD_START_GATE {
+            state.set_component(component, ComponentStatus::Up);
+        }
         assert!(wait_for_children_up(&state, Duration::from_secs(5)).await);
     }
 
@@ -630,6 +659,20 @@ mod tests {
         let state = HealthState::new(None);
         state.set_component(Component::Opa, ComponentStatus::Up);
         state.set_component(Component::NatsLeaf, ComponentStatus::Up);
+        assert!(!wait_for_children_up(&state, Duration::from_millis(50)).await);
+    }
+
+    #[tokio::test]
+    async fn the_cold_start_gate_stays_closed_while_a_loopback_server_is_missing() {
+        let state = HealthState::new(None);
+        for component in [
+            Component::Opa,
+            Component::NatsLeaf,
+            Component::EmbeddedDb,
+            Component::QueryLoopback,
+        ] {
+            state.set_component(component, ComponentStatus::Up);
+        }
         assert!(!wait_for_children_up(&state, Duration::from_millis(50)).await);
     }
 
