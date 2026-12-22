@@ -22,6 +22,7 @@ impl ChildSpec {
     pub fn opa(config: &Config) -> ChildSpec {
         let mut args = vec![
             "run".to_string(),
+            "--server".to_string(),
             "--addr".to_string(),
             format!("127.0.0.1:{}", config.storage.opa_port),
         ];
@@ -46,7 +47,9 @@ impl ChildSpec {
     pub fn nats(config: &Config) -> ChildSpec {
         let mut args = vec![
             "--addr".to_string(),
-            format!("127.0.0.1:{}", config.storage.nats_client_port),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            config.storage.nats_client_port.to_string(),
             "--http_port".to_string(),
             config.storage.nats_monitor_port.to_string(),
         ];
@@ -97,11 +100,15 @@ mod tests {
     }
 
     #[test]
-    fn opa_spec_binds_loopback_with_a_health_probe() {
+    fn opa_spec_runs_in_server_mode_on_loopback_with_a_probe() {
         let cfg = config();
         let spec = ChildSpec::opa(&cfg);
         assert_eq!(spec.component, Component::Opa);
-        assert!(spec.args.contains(&"127.0.0.1:8181".to_string()));
+        assert!(spec.args.contains(&"--server".to_string()));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--addr" && w[1] == "127.0.0.1:8181"));
         let probe = spec.probe.unwrap();
         assert_eq!(probe.port, 8181);
         assert_eq!(probe.path, "/health");
@@ -113,8 +120,18 @@ mod tests {
         let cfg = config();
         let spec = ChildSpec::nats(&cfg);
         assert_eq!(spec.component, Component::NatsLeaf);
-        assert!(spec.args.contains(&"127.0.0.1:4222".to_string()));
-        assert!(spec.args.contains(&"8222".to_string()));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--addr" && w[1] == "127.0.0.1"));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--port" && w[1] == "4222"));
+        assert!(spec
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--http_port" && w[1] == "8222"));
         let probe = spec.probe.unwrap();
         assert_eq!(probe.port, 8222);
         assert_eq!(probe.path, "/healthz");
