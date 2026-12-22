@@ -19,7 +19,7 @@ use edge_config::Secret;
 use edge_query::query_router;
 use edge_query::store::StoreSource;
 use edge_store::relations::{RelationEndpoint, RelationKind, RelationSettlement};
-use edge_store::{EdgeStore, FactKind, FactSettlement, Identity};
+use edge_store::{EdgeStore, FactKind, FactSettlement, Identity, RelationTriple};
 use tower::ServiceExt;
 
 /// The bearer of the loopback token.
@@ -507,6 +507,317 @@ async fn query_loopback_reads_store() {
     the_instance_triples_carry_the_store(router.clone()).await;
     the_tenant_attributes_track_the_lifecycle(&store, router.clone()).await;
     the_abac_rows_come_from_the_store(router).await;
+}
+
+/// The actor and instance facts settle at their composite record ids and
+/// read back whole at the schema level — the live rows carry their bags
+/// and convergence columns, the tombstoned row keeps its flag — and the
+/// same rows serve through the store-backed router as the actor and
+/// instance triples with their live assignments and related closure.
+#[tokio::test]
+async fn actor_instance_schema() {
+    let store = graph().await;
+
+    let actor = store
+        .fact(FactKind::Actor, &["42".to_string()])
+        .await
+        .unwrap()
+        .expect("the live actor row roundtrips");
+    assert!(!actor.is_deleted);
+    assert_eq!(
+        actor.attributes,
+        Some(serde_json::json!({"email": "a@example.com"}))
+    );
+    assert_eq!(actor.last_changed_ns, 1_000);
+    assert_eq!(actor.last_tx_ulid, ULID_A);
+    let tombstoned = store
+        .fact(FactKind::Actor, &["43".to_string()])
+        .await
+        .unwrap()
+        .expect("the tombstoned actor row stays readable");
+    assert!(tombstoned.is_deleted);
+    let instance = store
+        .fact(
+            FactKind::Instance,
+            &["document".to_string(), "123".to_string()],
+        )
+        .await
+        .unwrap()
+        .expect("the instance row roundtrips");
+    assert!(!instance.is_deleted);
+    assert_eq!(
+        instance.attributes,
+        Some(serde_json::json!({"project": "p1"}))
+    );
+    assert_eq!(instance.last_changed_ns, 2_000);
+
+    let router = loopback(Arc::clone(&store));
+    the_actor_triples_carry_the_store(router.clone()).await;
+    the_instance_triples_carry_the_store(router).await;
+}
+
+/// The assigned edges settle at their composite ids and read back whole:
+/// the stored row carries the relation key, the endpoints and the
+/// convergence columns of the settlement, the triples reads serve the
+/// live edges from both endpoints with the id parts of the settled
+/// endpoints, and an unseen edge id reads as absent.
+#[tokio::test]
+async fn assignment_roundtrip() {
+    let store = EdgeStore::open_in_memory().await.unwrap();
+    edges(&store).await;
+
+    let edge = store
+        .relation(
+            RelationKind::Assigned,
+            &["acme".to_string(), "a1".to_string()],
+        )
+        .await
+        .unwrap()
+        .expect("the assigned edge roundtrips");
+    assert_eq!(edge.key, "admin");
+    assert!(!edge.is_deleted);
+    assert_eq!(edge.last_changed_ns, 4_000);
+    assert_eq!(edge.last_tx_ulid, ULID_A);
+    assert!(edge.source.starts_with("actor"), "source: {}", edge.source);
+    assert!(
+        edge.target.starts_with("instance") && edge.target.contains("123"),
+        "target: {}",
+        edge.target
+    );
+
+    // The actor side serves every live assignment of the actor, the
+    // tenant one and the document one, with the id parts of the
+    // endpoints as the settlement carried them.
+    let from_actor = store
+        .assigned_from(&RelationEndpoint::new("actor", &["42"]))
+        .await
+        .unwrap();
+    assert_eq!(from_actor.len(), 2, "both live assignments serve: {from_actor:?}");
+    for (key, target) in [
+        ("admin", vec!["document".to_string(), "123".to_string()]),
+        ("tenant", vec!["__tenant".to_string(), "t1".to_string()]),
+    ] {
+        assert!(
+            from_actor
+                .iter()
+                .any(|t| t.key == key
+                    && t.source == vec!["42".to_string()]
+                    && t.target == target),
+            "the {key} assignment serves from the actor: {from_actor:?}"
+        );
+    }
+
+    // The instance side serves the assignments back, including the edge
+    // whose actor row is tombstoned: the triple read is edge-live only.
+    let to_document = store
+        .assigned_to(&RelationEndpoint::new("instance", &["document", "123"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        to_document,
+        vec![RelationTriple {
+            key: "admin".to_string(),
+            source: vec!["42".to_string()],
+            target: vec!["document".to_string(), "123".to_string()],
+        }]
+    );
+    let to_viewer_document = store
+        .assigned_to(&RelationEndpoint::new("instance", &["document", "456"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        to_viewer_document,
+        vec![RelationTriple {
+            key: "viewer".to_string(),
+            source: vec!["43".to_string()],
+            target: vec!["document".to_string(), "456".to_string()],
+        }]
+    );
+
+    // An edge id that was never settled reads as absent.
+    let unseen = store
+        .relation(
+            RelationKind::Assigned,
+            &["acme".to_string(), "nope".to_string()],
+        )
+        .await
+        .unwrap();
+    assert!(unseen.is_none(), "the unseen edge id reads as absent");
+}
+
+/// The related edges settle at their composite ids and read back whole:
+/// the stored row carries the relation key and the convergence columns,
+/// the touching read serves every live edge on either side of an
+/// endpoint, and an endpoint that touches nothing reads empty.
+#[tokio::test]
+async fn related_roundtrip() {
+    let store = EdgeStore::open_in_memory().await.unwrap();
+    edges(&store).await;
+
+    let edge = store
+        .relation(
+            RelationKind::Related,
+            &["acme".to_string(), "r1".to_string()],
+        )
+        .await
+        .unwrap()
+        .expect("the related edge roundtrips");
+    assert_eq!(edge.key, "parent");
+    assert!(!edge.is_deleted);
+    assert_eq!(edge.last_changed_ns, 5_000);
+    assert_eq!(edge.last_tx_ulid, ULID_A);
+    assert!(
+        edge.source.starts_with("instance") && edge.source.contains("123"),
+        "source: {}",
+        edge.source
+    );
+    assert!(
+        edge.target.starts_with("instance") && edge.target.contains("456"),
+        "target: {}",
+        edge.target
+    );
+
+    // The middle instance touches both edges, one incoming and one
+    // outgoing, and the ends of the chain touch one each.
+    let touching = store
+        .related_touching(&RelationEndpoint::new("instance", &["document", "456"]))
+        .await
+        .unwrap();
+    assert_eq!(touching.len(), 2, "both related edges touch: {touching:?}");
+    for (source, target) in [
+        (
+            vec!["document".to_string(), "123".to_string()],
+            vec!["document".to_string(), "456".to_string()],
+        ),
+        (
+            vec!["document".to_string(), "456".to_string()],
+            vec!["document".to_string(), "789".to_string()],
+        ),
+    ] {
+        assert!(
+            touching
+                .iter()
+                .any(|t| t.key == "parent" && t.source == source && t.target == target),
+            "the {source:?} -> {target:?} edge touches: {touching:?}"
+        );
+    }
+    let head = store
+        .related_touching(&RelationEndpoint::new("instance", &["document", "123"]))
+        .await
+        .unwrap();
+    assert_eq!(head.len(), 1, "the chain head touches one edge: {head:?}");
+    let tail = store
+        .related_touching(&RelationEndpoint::new("instance", &["document", "789"]))
+        .await
+        .unwrap();
+    assert_eq!(tail.len(), 1, "the chain tail touches one edge: {tail:?}");
+
+    // An endpoint no related edge touches reads empty.
+    let untouched = store
+        .related_touching(&RelationEndpoint::new("instance", &["document", "000"]))
+        .await
+        .unwrap();
+    assert!(untouched.is_empty(), "the untouched endpoint reads empty");
+}
+
+/// The tenant attribute bag follows the three-state lifecycle through the
+/// store-backed router: an absent input preserves the stored bag, an
+/// empty object clears it, a supplied object replaces it, an absent
+/// tenant is skipped, and the stored row reads back with the bag the
+/// lifecycle left there.
+#[tokio::test]
+async fn attributes_preserve_clear_replace() {
+    let store = Arc::new(EdgeStore::open_in_memory().await.unwrap());
+    settle_fact(
+        &store,
+        FactKind::Instance,
+        &["__tenant", "t1"],
+        1_000,
+        ULID_A,
+        Some(serde_json::json!({"region": "eu"})),
+    )
+    .await;
+    let router = loopback(Arc::clone(&store));
+
+    // The absent input preserves the stored bag; the absent tenant is
+    // skipped, never invented.
+    settle_fact(
+        &store,
+        FactKind::Instance,
+        &["__tenant", "t1"],
+        2_000,
+        ULID_A,
+        None,
+    )
+    .await;
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        "/v1/tenants/attributes",
+        Some(TOKEN),
+        r#"{"tenants": ["t1", "missing"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, serde_json::json!([["t1", {"region": "eu"}]]));
+
+    // The empty object clears the stored bag.
+    settle_fact(
+        &store,
+        FactKind::Instance,
+        &["__tenant", "t1"],
+        3_000,
+        ULID_A,
+        Some(serde_json::json!({})),
+    )
+    .await;
+    let (status, body) = call(
+        router.clone(),
+        "POST",
+        "/v1/tenants/attributes",
+        Some(TOKEN),
+        r#"{"tenants": ["t1"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, serde_json::json!([["t1", {}]]));
+
+    // The supplied object replaces the stored bag.
+    settle_fact(
+        &store,
+        FactKind::Instance,
+        &["__tenant", "t1"],
+        4_000,
+        ULID_A,
+        Some(serde_json::json!({"region": "us"})),
+    )
+    .await;
+    let (status, body) = call(
+        router,
+        "POST",
+        "/v1/tenants/attributes",
+        Some(TOKEN),
+        r#"{"tenants": ["t1"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, serde_json::json!([["t1", {"region": "us"}]]));
+
+    // The stored row reads back with the bag the lifecycle left there.
+    let row = store
+        .fact(
+            FactKind::Instance,
+            &["__tenant".to_string(), "t1".to_string()],
+        )
+        .await
+        .unwrap()
+        .expect("the tenant row roundtrips");
+    assert!(!row.is_deleted);
+    assert_eq!(
+        row.attributes,
+        Some(serde_json::json!({"region": "us"})),
+        "the stored bag tracks the lifecycle"
+    );
 }
 
 /// The startup readiness deadline passed to the binary, and the same
