@@ -156,7 +156,7 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     // open is fatal — the store refuses to serve a partial data set
     // (CONTRACT §8), so the process shuts the health port back down and
     // exits with code 1 instead of serving without its database.
-    let (store, mut heartbeat) = match storage::boot_store(&config, &state, signal_rx.clone()).await
+    let (store, heartbeat) = match storage::boot_store(&config, &state, signal_rx.clone()).await
     {
         Ok((store, heartbeat)) => (store, heartbeat),
         Err(err) => {
@@ -182,7 +182,7 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     // query-loopback, and bundle-server components are never faked and come
     // up only when their implementations run — the embedded database below
     // is real in both modes.
-    let mut supervisor = if options.dev_fake_data_plane {
+    let supervisor = if options.dev_fake_data_plane {
         Supervisor::fake_healthy(&state);
         for component in [
             Component::HubLink,
@@ -203,6 +203,17 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         ))
     };
 
+    // The close-path handles: everything the ADR-008 shutdown order
+    // drives once the cold start ends. Bundled as one unit so the close
+    // path is a single parameter instead of a loose handle list.
+    let handles = ClosePathHandles {
+        store,
+        heartbeat,
+        supervisor,
+        health_close_tx,
+        health_task,
+    };
+
     // Port 7000 opens only once every gating component this binary wires —
     // the supervised children and the embedded database — reports up;
     // before that, connections are refused. The remaining sync-path
@@ -214,47 +225,19 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     let readiness_deadline = boot_readiness_deadline(&config);
     match wait_for_cold_start(&state, signal_rx.clone(), readiness_deadline).await {
         ColdStart::Terminated => {
-            return cold_start_shutdown(
-                &state,
-                &mut supervisor,
-                store,
-                &mut heartbeat,
-                health_close_tx,
-                &mut health_task,
-                ExitCode::SUCCESS,
-            )
-            .await;
+            return cold_start_shutdown(&state, handles, ExitCode::SUCCESS).await;
         }
         ColdStart::DeadlineElapsed => {
             tracing::error!(
                 deadline_secs = readiness_deadline.as_secs(),
                 "the startup readiness deadline elapsed without the cold-start gate opening"
             );
-            return cold_start_shutdown(
-                &state,
-                &mut supervisor,
-                store,
-                &mut heartbeat,
-                health_close_tx,
-                &mut health_task,
-                ExitCode::from(1),
-            )
-            .await;
+            return cold_start_shutdown(&state, handles, ExitCode::from(1)).await;
         }
         ColdStart::Ready => {}
     }
 
-    serve_public(
-        state,
-        &config,
-        signal_rx,
-        store,
-        &mut heartbeat,
-        &mut supervisor,
-        health_close_tx,
-        &mut health_task,
-    )
-    .await
+    serve_public(state, &config, signal_rx, handles).await
 }
 
 /// Binds the health port 7001 and serves it until the close signal fires.
@@ -283,36 +266,34 @@ async fn spawn_health_server(
     Ok((health_close_tx, task))
 }
 
+/// The close-path handles the binary drives through the ADR-008 shutdown
+/// order: the embedded database and its heartbeat task, the supervised
+/// children, and the health port close signal and server task. Passing
+/// them as one unit keeps every close site in the fixed order.
+struct ClosePathHandles {
+    store: edge_store::EdgeStore,
+    heartbeat: tokio::task::JoinHandle<()>,
+    supervisor: Option<Supervisor>,
+    health_close_tx: watch::Sender<bool>,
+    health_task: tokio::task::JoinHandle<()>,
+}
+
 /// Serves the decision surface on port 7000 until the termination signal,
 /// then runs the ADR-008 shutdown order: stop accepting on 7000, drain,
 /// close 7000, terminate the children within the budget, stop the store
 /// heartbeat and close the embedded database, close 7001 last.
-#[allow(clippy::too_many_arguments)]
 async fn serve_public(
     state: Arc<HealthState>,
     config: &Config,
     signal_rx: watch::Receiver<bool>,
-    store: edge_store::EdgeStore,
-    heartbeat: &mut tokio::task::JoinHandle<()>,
-    supervisor: &mut Option<Supervisor>,
-    health_close_tx: watch::Sender<bool>,
-    health_task: &mut tokio::task::JoinHandle<()>,
+    mut handles: ClosePathHandles,
 ) -> ExitCode {
     let public_addr = SocketAddr::from(([0, 0, 0, 0], config.storage.public_port));
     let public_listener = match TcpListener::bind(public_addr).await {
         Ok(listener) => listener,
         Err(err) => {
             tracing::error!("failed to bind the public port {public_addr}: {err}");
-            return cold_start_shutdown(
-                &state,
-                supervisor,
-                store,
-                heartbeat,
-                health_close_tx,
-                health_task,
-                ExitCode::from(1),
-            )
-            .await;
+            return cold_start_shutdown(&state, handles, ExitCode::from(1)).await;
         }
     };
     let (public_close_tx, mut public_close_rx) = watch::channel(false);
@@ -350,16 +331,16 @@ async fn serve_public(
         );
         public_task.abort();
     }
-    if let Some(supervisor) = supervisor.as_mut() {
+    if let Some(supervisor) = handles.supervisor.as_mut() {
         supervisor.terminate().await;
     }
-    shutdown_storage(store, heartbeat).await;
-    let _ = health_close_tx.send(true);
-    if tokio::time::timeout(Duration::from_secs(5), &mut *health_task)
+    shutdown_storage(handles.store, &mut handles.heartbeat).await;
+    let _ = handles.health_close_tx.send(true);
+    if tokio::time::timeout(Duration::from_secs(5), &mut handles.health_task)
         .await
         .is_err()
     {
-        health_task.abort();
+        handles.health_task.abort();
     }
 
     ExitCode::SUCCESS
@@ -379,24 +360,20 @@ async fn shutdown_storage(
 
 async fn cold_start_shutdown(
     state: &HealthState,
-    supervisor: &mut Option<Supervisor>,
-    store: edge_store::EdgeStore,
-    heartbeat: &mut tokio::task::JoinHandle<()>,
-    health_close_tx: watch::Sender<bool>,
-    health_task: &mut tokio::task::JoinHandle<()>,
+    mut handles: ClosePathHandles,
     exit: ExitCode,
 ) -> ExitCode {
     state.set_shutting_down();
-    if let Some(supervisor) = supervisor.as_mut() {
+    if let Some(supervisor) = handles.supervisor.as_mut() {
         supervisor.terminate().await;
     }
-    shutdown_storage(store, heartbeat).await;
-    let _ = health_close_tx.send(true);
-    if tokio::time::timeout(Duration::from_secs(5), &mut *health_task)
+    shutdown_storage(handles.store, &mut handles.heartbeat).await;
+    let _ = handles.health_close_tx.send(true);
+    if tokio::time::timeout(Duration::from_secs(5), &mut handles.health_task)
         .await
         .is_err()
     {
-        health_task.abort();
+        handles.health_task.abort();
     }
     exit
 }
