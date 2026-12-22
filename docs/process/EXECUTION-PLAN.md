@@ -55,6 +55,13 @@ work item. A missing, skipped, cancelled or failing check blocks completion. Kee
 the item open on any discrepancy. Re-run on the final commit before release.
 See ../COPYBARA-PLAN.md for the observable storage contract.
 
+Status 2026-12-22: storage-path wiring of `edge-store`, `edge-sync` and `edge-query`
+into `edge-pdp` is implemented and review-gated on `feat/wiring-040` through
+`0d2ecb0` (judge verdicts on record; `cargo test -p edge-pdp` 23/23, clippy
+`-D warnings` clean; close-path handles bundled per ADR-009). Remaining for the
+S3 gate: sync-mode wiring completion (ITEM-041), the storage acceptance dispatch
+of this section (ITEM-042) and `vanguard check execution-plan --strict --run-bindings`.
+
 ## 3. Dependency graph (`blocked_by`) and stage gates
 
 Encode the following DAG in the coordination ledger. No squad may claim or start a downstream item until every upstream dependency is `done` and merged to `main`:

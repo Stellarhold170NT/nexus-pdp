@@ -13,6 +13,11 @@ watches:
 
 Attested by: static analysis of the reference container image
 Captured: 2026-12-19
+
+Re-inspection note 2026-12-22: the implementation under `crates/**` advanced through the
+S3 storage wiring (review-gated at `0d2ecb0`). The reference-image attestations in this
+document describe the external artifact `permitio/nexus-pdp:0.8.4` (sha256 097fe78e...),
+which is unchanged; footprint comparisons against the rebuild remain the S5 scope.
 Source artifact: `permitio/nexus-pdp:0.8.4` (sha256 `097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45`, 250 MB)
 Verified binaries: `image:usr/local/bin/{edge-pdp,opa,nats-server}` (extracted from the same image)
 

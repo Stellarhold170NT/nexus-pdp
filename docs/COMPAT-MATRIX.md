@@ -42,7 +42,7 @@ parity pending until the reviewer records the observations in COPYBARA-PLAN.md.
 | `edge-authz` | green | 54/54 pass | yes | pending | pending |
 | `edge-auth` | green | workspace CI 8406a01 | yes | pending | pending |
 | `edge-forward` | green | workspace CI 8406a01 | no | pending | pending |
-| `edge-pdp` | green | 18/18 pass | health, supervisor, bearer, decision routes | pending | pending |
+| `edge-pdp` | green | 23/23 pass (21 unit + 2 live storage) | health, supervisor, bearer, decision routes, store, sync, query | pending | pending |
 | `copybara/` | verifier installed | 3 adapters / 40 corpus | n/a | NOT-RUN | pending |
 | `tests/` | `.gitkeep` only | 0 conformance tests | n/a | NOT-RUN | pending |
 

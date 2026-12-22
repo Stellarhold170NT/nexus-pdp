@@ -459,3 +459,12 @@ Each rule binds the implementation; the citation is the section above.
 - R13: Stale serving must keep readiness at 200 by default; `PDP_MAX_STALE_SECS` must gate it. (7.2)
 - R14: An offline start must enforce the five conditions, the serve cap, and the documented log lines. (7.3, 7.4)
 - R15: A query past `QUERY_DEFAULT_TIMEOUT_MS` must return the normal deny, distinguishable only in logs. (3.1)
+
+
+## Verification status addendum (2026-12-22)
+
+Storage-path wiring (R12 facts/relations, snapshot/replay/restart, query loopback,
+readiness with real storage) is implemented in `edge-pdp` and review-gated at
+`0d2ecb0` (edge-pdp 23/23 tests including boot persistence and storage live; clippy
+`-D warnings` clean). This addendum records verification progress only; requirement
+text is unchanged.

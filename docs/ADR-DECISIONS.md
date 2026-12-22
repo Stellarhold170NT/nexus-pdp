@@ -71,3 +71,10 @@ Invariant decisions for the rebuild; the crate layout that implements them is [A
 - Decision: on SIGTERM, and on every shutdown path including the serve-cap and heal-ceiling exits of CONTRACT §7.4, `edge-pdp` stops accepting on port 7000, drains in-flight requests for `EDGE_DRAIN_TIMEOUT_SECS`, closes port 7000, terminates OPA and the NATS leaf with the `EDGE_CHILD_TERMINATION_TIMEOUT_SECS` SIGTERM-to-SIGKILL budget, and closes port 7001 last.
 - Consequences: in-flight decisions drain before the public port closes; the health port outlives the public port, so an orchestrator sees the transition; a shutdown exceeding the budgets is a defect in `edge-supervisor`, not a configuration matter.
 - Anchors: CONTRACT §5.3, §6, §7.4.
+
+## ADR-009 Bundle the close-path handles into one struct
+
+- Context: the serve-cap exit path passes store, heartbeat, supervisor, health-close and health-task handles as seven function parameters, which required an `allow(clippy::too_many_arguments)` (CONTRACT §7.4, ADR-008).
+- Decision: `edge-pdp` bundles all teardown-path handles into a single `ClosePathHandles` struct and threads it through the teardown path; the allow attribute is removed (ADR-008 order unchanged).
+- Consequences: the teardown path has one owner per handle; adding a teardown-path resource touches the struct, not a parameter list; lint gates stay at `-D warnings` without exceptions.
+- Anchors: CONTRACT §7.4; ADR-008.

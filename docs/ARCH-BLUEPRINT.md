@@ -33,6 +33,11 @@ One cargo workspace: nine library crates, one binary crate, one conformance memb
 
 `crates/edge-pdp` is the only binary. It depends on every library crate and contains no logic beyond wiring. `tests/` is the conformance member (Section 8).
 
+Status 2026-12-22: the storage path (store, sync, query) is wired into the binary;
+close-path handles are bundled in one `ClosePathHandles` struct (`crates/edge-pdp/src/main.rs`,
+ADR-009) preserving the ADR-008 order; storage integration lives in `src/storage.rs` +
+`src/wiring.rs` with live tests `tests/boot_persistence.rs` and `tests/storage_live.rs`.
+
 ## 2. Process model
 
 - The binary runs as one process (`edge-pdp run`) supervising exactly two child processes: OPA and a NATS leaf node (CONTRACT §1). Image entrypoint and bundled binary paths: IMAGE-FOOTPRINT §1, §2.

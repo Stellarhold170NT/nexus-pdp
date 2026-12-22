@@ -110,6 +110,10 @@ synthetic local fixtures. The independent reviewer inspects assertions, deployme
 identity and run logs. Empty tests, fixed responses and self-reported status are
 grounds for rejection even when the test process exits successfully.
 
+Status 2026-12-22: the S3 storage gate itself (`python3 -B copybara/storage_gate.py verify`)
+is wired and review-gated against the storage-path wiring at `0d2ecb0`; the corpus
+and adapters of the S4/S5 scenarios remain the open Copybara scope.
+
 ### Acceptance
 
 Push and pull request checks enforce document freshness and test the verifier itself.
