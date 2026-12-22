@@ -37,9 +37,9 @@
       "content_hash": "sha256:def3027e87e9117f88b9d35916e4accf41e0fddabccb90a6dc7b1f50c513c8e9"
     },
     "copybara-plan": {
-      "anchor": "bdb79e021777504458c4eeaae44c529b20c3ff75",
-      "observed_at": "2026-12-22T14:14:51Z",
-      "scope_tree_hash": "sha256v2:212a24c340035b697eadf5627178492daae8e7728e266ea6c0109b3383e95c22",
+      "anchor": "0a6f6be4afc9f529a21ec9aa4133a3fc6c1fa94e",
+      "observed_at": "2026-12-22T16:44:49Z",
+      "scope_tree_hash": "sha256v2:d6a0b80a147cf8a018ac10ca45d0eacf674c5740639a34ee661bc7fb3385bee7",
       "scope_file_count": 142,
       "content_hash": "sha256:d149df0a1e3ff831c2a62dc3fad5e4eac710c10e75dec17de6c16feb63f288c6"
     },
