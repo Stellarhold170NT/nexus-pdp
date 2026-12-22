@@ -1,0 +1,295 @@
+//! The loopback servers behind OPA (CONTRACT §1; ARCH-BLUEPRINT §3): the
+//! query loopback, which resolves the relationship and attribute data
+//! OPA's `permit.*` data functions ask for straight from the embedded
+//! database, and the bundle loopback, which serves OPA the Rego bundle.
+//! Both bind loopback only — the image exposes 7000 and 7001 alone
+//! (CONTRACT §1) — and both report into the one health state, where
+//! `query_loopback` and `bundle_server` gate readiness beside the rest
+//! (CONTRACT §6).
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use edge_config::Config;
+use edge_health::{Component, ComponentStatus, HealthState};
+use edge_query::store::StoreSource;
+use edge_query::{bundle_router, query_router, BundleSource};
+use edge_store::EdgeStore;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+/// The grace period a loopback server gets to finish its in-flight
+/// answers on the close path, matching the health server's close budget.
+const CLOSE_BUDGET: Duration = Duration::from_secs(5);
+
+/// The bundle source the binary serves while the policy plane has
+/// delivered no bundle: the loopback answers 404 "no bundle assembled"
+/// and OPA keeps the policy it already holds. The bundle is a static
+/// asset from the wiring's point of view (ARCH-BLUEPRINT §3: OPA fetches
+/// the bundle the loopback serves); when the sync path lands, its cold
+/// start carries the Rego bundle (CONTRACT §8) and this wiring becomes
+/// the holder the assembled bytes are published into.
+struct BundlePending;
+
+impl BundleSource for BundlePending {
+    /// The desugared form the `#[async_trait]` macro emits — kept in
+    /// expanded shape so the macro's crate stays out of the binary's
+    /// dependency set for this one constant method.
+    fn current_bundle<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { None })
+    }
+}
+
+/// The two loopback servers of the request path behind OPA, with the
+/// close signal and tasks the shutdown order drives.
+pub struct LoopbackHandles {
+    /// The bound addresses, for the boot log and for the wiring tests
+    /// that assert the loopback-only binding.
+    pub query_addr: SocketAddr,
+    pub bundle_addr: SocketAddr,
+    close_tx: watch::Sender<bool>,
+    query_task: JoinHandle<()>,
+    bundle_task: JoinHandle<()>,
+}
+
+impl LoopbackHandles {
+    /// Closes both loopback ports and waits for the servers to finish
+    /// within the close budget; a server that will not finish is dropped.
+    /// Runs after the children are terminated and before the storage
+    /// layer closes (ADR-008): the servers read the embedded database
+    /// through their sources and must not outlive it.
+    pub async fn close(&mut self) {
+        let _ = self.close_tx.send(true);
+        for task in [&mut self.query_task, &mut self.bundle_task] {
+            if tokio::time::timeout(CLOSE_BUDGET, &mut *task).await.is_err() {
+                task.abort();
+            }
+        }
+    }
+}
+
+/// Boots the loopback servers behind OPA: the query loopback on
+/// `EDGE_QUERY_PORT` serving the store-backed source under the
+/// `EDGE_QUERY_LOOPBACK_TOKEN` gate, and the bundle loopback on
+/// `EDGE_BUNDLE_PORT` serving the bundle source. Both addresses bind
+/// 127.0.0.1 only (CONTRACT §1), and both components report up once
+/// their server is serving (CONTRACT §6).
+///
+/// # Errors
+/// Returns the bind error of either listener. The caller treats a failed
+/// boot as fatal — without the loopbacks OPA can reach neither its data
+/// plane nor its bundle plane — and shuts down in the fixed order.
+pub async fn boot(
+    config: &Config,
+    state: &Arc<HealthState>,
+    store: Arc<EdgeStore>,
+) -> Result<LoopbackHandles, std::io::Error> {
+    // Both listeners bind before either server spawns, so a failed bind
+    // leaves no task behind on the close path.
+    let query_addr = SocketAddr::from(([127, 0, 0, 1], config.storage.query_port));
+    let query_listener = TcpListener::bind(query_addr).await?;
+    let bundle_addr = SocketAddr::from(([127, 0, 0, 1], config.storage.bundle_port));
+    let bundle_listener = TcpListener::bind(bundle_addr).await?;
+
+    let (close_tx, mut query_close_rx) = watch::channel(false);
+    let mut bundle_close_rx = close_tx.subscribe();
+
+    let query_router = query_router(
+        config.inventory.query_loopback_token.clone(),
+        Arc::new(StoreSource::new(store)),
+    );
+    let query_health = Arc::clone(state);
+    let query_task = tokio::spawn(async move {
+        if let Err(err) = axum::serve(query_listener, query_router)
+            .with_graceful_shutdown(async move {
+                let _ = query_close_rx.changed().await;
+            })
+            .await
+        {
+            tracing::error!("the query loopback exited with error: {err}");
+            query_health.set_component(Component::QueryLoopback, ComponentStatus::Down);
+        }
+    });
+
+    let bundle_health = Arc::clone(state);
+    let bundle_task = tokio::spawn(async move {
+        if let Err(err) = axum::serve(bundle_listener, bundle_router(Arc::new(BundlePending)))
+            .with_graceful_shutdown(async move {
+                let _ = bundle_close_rx.changed().await;
+            })
+            .await
+        {
+            tracing::error!("the bundle loopback exited with error: {err}");
+            bundle_health.set_component(Component::BundleServer, ComponentStatus::Down);
+        }
+    });
+
+    state.set_component(Component::QueryLoopback, ComponentStatus::Up);
+    state.set_component(Component::BundleServer, ComponentStatus::Up);
+    Ok(LoopbackHandles {
+        query_addr,
+        bundle_addr,
+        close_tx,
+        query_task,
+        bundle_task,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fmt::Write as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn config(vars: &[(&str, &str)]) -> Config {
+        let mut env = edge_config::EnvMap::default();
+        env.0.insert("PDP_API_KEY".to_string(), "k".to_string());
+        for (name, value) in vars {
+            env.0.insert((*name).to_string(), (*value).to_string());
+        }
+        Config::load(&mut env, || Some(8 * 1024 * 1024 * 1024)).unwrap()
+    }
+
+    /// A free loopback port, grabbed by binding and releasing a listener.
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+    /// One plain HTTP/1.1 request over a fresh connection; the server
+    /// closes the connection (`Connection: close`), so the read runs to
+    /// the end.
+    async fn call(
+        port: u16,
+        method: &str,
+        path: &str,
+        authorization: Option<&str>,
+        body: &str,
+    ) -> (u16, String) {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+        if let Some(auth) = authorization {
+            let _ = write!(request, "Authorization: {auth}\r\n");
+        }
+        let _ = write!(
+            request,
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status: u16 = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (status, body)
+    }
+
+    /// Boots the loopback servers against an in-memory store on freshly
+    /// drawn ports; a bind collision with another process re-draws both
+    /// ports instead of failing the test on shared-machine noise.
+    async fn booted(vars: &[(&str, &str)]) -> (Arc<HealthState>, LoopbackHandles) {
+        let state = Arc::new(HealthState::new(None));
+        let store = Arc::new(EdgeStore::open_in_memory().await.unwrap());
+        for _ in 0..50 {
+            let query_port = free_port().to_string();
+            let bundle_port = free_port().to_string();
+            let mut all: Vec<(&str, &str)> = vars.to_vec();
+            all.push(("EDGE_QUERY_PORT", query_port.as_str()));
+            all.push(("EDGE_BUNDLE_PORT", bundle_port.as_str()));
+            match boot(&config(&all), &state, Arc::clone(&store)).await {
+                Ok(handles) => return (state, handles),
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+        panic!("the loopback servers never found free ports");
+    }
+
+    #[tokio::test]
+    async fn the_pending_bundle_source_serves_nothing_yet() {
+        let source = BundlePending;
+        assert_eq!(source.current_bundle().await, None);
+    }
+
+    #[tokio::test]
+    async fn the_loopback_servers_bind_loopback_only() {
+        let (state, mut handles) = booted(&[]).await;
+        assert_eq!(handles.query_addr.ip().to_string(), "127.0.0.1");
+        assert_eq!(handles.bundle_addr.ip().to_string(), "127.0.0.1");
+        // Both components report up into the one health state the moment
+        // their servers serve (CONTRACT §6).
+        let report = state.health_report();
+        for name in ["query_loopback", "bundle_server"] {
+            assert!(report.components.iter().any(|c| c.name == name && c.status == ComponentStatus::Up), "{name} reports up: {report:?}");
+        }
+        handles.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_query_loopback_serves_the_store_under_its_token_gate() {
+        let (_state, mut handles) = booted(&[("EDGE_QUERY_LOOPBACK_TOKEN", "loopback-token")]).await;
+        // Without the bearer the loopback fails closed (CONTRACT §1).
+        let (status, _) = call(
+            handles.query_addr.port(),
+            "POST",
+            "/v1/tenants/attributes",
+            None,
+            r#"{"tenants": []}"#,
+        )
+        .await;
+        assert_eq!(status, 401);
+        // With it, the store-backed source answers the trivial query.
+        let (status, body) = call(
+            handles.query_addr.port(),
+            "POST",
+            "/v1/tenants/attributes",
+            Some("Bearer loopback-token"),
+            r#"{"tenants": []}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "[]");
+        handles.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_bundle_loopback_answers_until_a_bundle_is_published() {
+        let (_state, mut handles) = booted(&[]).await;
+        let (status, body) = call(handles.bundle_addr.port(), "GET", "/bundle", None, "").await;
+        assert_eq!(status, 404);
+        assert_eq!(body, "no bundle assembled");
+        handles.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_close_signal_shuts_both_servers_down() {
+        let (_state, mut handles) = booted(&[]).await;
+        let query_port = handles.query_addr.port();
+        let bundle_port = handles.bundle_addr.port();
+        handles.close().await;
+        // The servers have finished, so the ports accept no more
+        // connections on the close path (ADR-008).
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", query_port))
+            .await
+            .is_err());
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", bundle_port))
+            .await
+            .is_err());
+    }
+}
