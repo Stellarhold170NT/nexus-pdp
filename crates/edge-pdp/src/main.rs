@@ -574,10 +574,24 @@ mod tests {
         let specs = [ChildSpec::opa(&config), ChildSpec::nats(&config)];
         assert_eq!(specs.len(), 2);
         assert_eq!(specs[0].component, Component::Opa);
-        assert!(specs[0].args.contains(&"127.0.0.1:8181".to_string()));
+        assert!(specs[0].args.contains(&"--server".to_string()));
+        assert!(specs[0]
+            .args
+            .windows(2)
+            .any(|pair| pair[0] == "--addr" && pair[1] == "127.0.0.1:8181"));
         assert_eq!(specs[1].component, Component::NatsLeaf);
-        assert!(specs[1].args.contains(&"127.0.0.1:4222".to_string()));
-        assert!(specs[1].args.contains(&"8222".to_string()));
+        assert!(specs[1]
+            .args
+            .windows(2)
+            .any(|pair| pair[0] == "--addr" && pair[1] == "127.0.0.1"));
+        assert!(specs[1]
+            .args
+            .windows(2)
+            .any(|pair| pair[0] == "--port" && pair[1] == "4222"));
+        assert!(specs[1]
+            .args
+            .windows(2)
+            .any(|pair| pair[0] == "--http_port" && pair[1] == "8222"));
     }
 
     #[test]
