@@ -46,6 +46,7 @@ pub use markers::{
 pub use records::{
     RecordCache, DATA_DATABASE, DATA_NAMESPACE, HEARTBEAT_DATABASE, HEARTBEAT_NAMESPACE,
     HEARTBEAT_TABLE, IMPORT_BATCH, META_STREAM_KEY, META_TABLE, RECORD_TABLE, TX_TABLE,
+    on_engine_stack,
 };
 pub use relations::{
     RelationEdge, RelationEndpoint, RelationKind, RelationSettlement, RELATED_TABLE, ASSIGNED_TABLE,

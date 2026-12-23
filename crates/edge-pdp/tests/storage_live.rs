@@ -1341,8 +1341,17 @@ fn the_bag_lifecycle_keeps_its_three_states(cache: &RecordCache) {
 /// it returns the set and the plan to the baseline — the recorded query
 /// returns the same rows in every state. The FLEXIBLE attribute bag
 /// keeps its three-state lifecycle while the index state moves.
-#[tokio::test]
-async fn index_lifecycle() {
+///
+/// The body runs on the engine stack: the recorded-query macros poll the
+/// raw client inline, and the engine's query VM nests past the stacks
+/// the test runner hands out.
+#[test]
+fn index_lifecycle() {
+    edge_store::on_engine_stack(run_index_lifecycle()).unwrap();
+}
+
+/// The body of `index_lifecycle`, run on the engine stack.
+async fn run_index_lifecycle() {
     let cache = RecordCache::open_in_memory().await.unwrap();
     settle_the_index_actors(&cache);
     let client = cache.facts_client().unwrap();

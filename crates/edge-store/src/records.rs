@@ -29,6 +29,56 @@ use crate::record_key::RecordKey;
 /// headroom on top of the frame the poll itself occupies.
 const ENGINE_OPEN_STACK_BYTES: usize = 16 * 1024 * 1024;
 
+/// The runtime the embedded engine's own tasks live on: the session
+/// tracker, the notification pump, and the datastore maintenance tasks
+/// the open starts. The engines hand those tasks to `tokio::spawn`, so
+/// they land on whatever runtime the open runs under — and every later
+/// request resolves its session through that tracker, which makes the
+/// caller's runtime a hidden dependency of every store call. A runtime
+/// whose only thread a deep-stack poll blocks would then never drive the
+/// tracker again, and the next request would wait forever on a session
+/// registration nobody applies. A dedicated runtime on its own worker
+/// thread breaks that coupling: the engine's tasks stay driven no matter
+/// what the caller's scheduler is doing, so a store call only ever waits
+/// on engine work a live thread is driving. The runtime is shared behind
+/// a mutex as a counted handle and never dropped: dropping a runtime
+/// blocks its shutdown, which a caller inside another runtime's async
+/// context is not allowed to do, so a loser of a build race must never
+/// be handed a runtime of its own.
+static ENGINE_TASK_RUNTIME: std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>> =
+    std::sync::Mutex::new(None);
+
+/// The engine task runtime, started on first use and kept for the
+/// process lifetime: one worker thread with the engine's deep stack, so
+/// the tasks the open and the datastore start never wait on the caller's
+/// scheduler, and never overflow the default worker stack either.
+/// Concurrent first callers share one build under the mutex, so no
+/// caller is ever left holding a runtime to drop.
+///
+/// # Errors
+/// Returns [`SyncError::Apply`] when the runtime cannot start.
+fn engine_task_runtime() -> Result<std::sync::Arc<tokio::runtime::Runtime>, SyncError> {
+    let mut guard = ENGINE_TASK_RUNTIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(runtime) = guard.as_ref() {
+        return Ok(std::sync::Arc::clone(runtime));
+    }
+    let built = std::sync::Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("surrealdb-engine-tasks")
+            .thread_stack_size(ENGINE_OPEN_STACK_BYTES)
+            .enable_all()
+            .build()
+            .map_err(|err| {
+                SyncError::Apply(format!("the engine task runtime did not start: {err}"))
+            })?,
+    );
+    *guard = Some(std::sync::Arc::clone(&built));
+    Ok(built)
+}
+
 /// The namespace the record cache owns inside the embedded engine. The
 /// heartbeat writer works in its own namespace beside this one (CONTRACT
 /// §6).
@@ -524,14 +574,16 @@ async fn open_kv_with_lock_retry(path: PathBuf) -> Result<Surreal<Db>, SyncError
 
 /// Polls one engine-open future to completion on a dedicated thread with
 /// a stack deep enough for the nested open of the embedded engine. The
-/// caller's runtime handle enters the open thread, so every task the open
-/// spawns (the session and maintenance tasks of the engine) still lands
-/// on the caller's runtime and stays driven by it; the async caller only
-/// awaits the result.
+/// open runs under the engine task runtime, so every task the open
+/// spawns — the session tracker, the notification pump, and the
+/// maintenance tasks of the engine — lands on that runtime and stays
+/// driven by its worker for the process lifetime, whatever the caller's
+/// own scheduler is doing; the async caller only awaits the result.
 ///
 /// # Errors
-/// Returns [`SyncError::Apply`] when the open thread cannot start or
-/// finishes without a result, and the open's own error otherwise.
+/// Returns [`SyncError::Apply`] when the open thread cannot start, the
+/// engine task runtime cannot start, or the open finishes without a
+/// result, and the open's own error otherwise.
 async fn open_on_deep_stack<T>(
     open: impl std::future::Future<Output = Result<T, SyncError>> + Send + 'static,
     what: &str,
@@ -539,7 +591,7 @@ async fn open_on_deep_stack<T>(
 where
     T: Send + 'static,
 {
-    let runtime = tokio::runtime::Handle::current();
+    let runtime = engine_task_runtime()?;
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("surrealdb-engine-open".to_string())
@@ -559,15 +611,50 @@ where
     }
 }
 
-/// Polls one engine operation to completion on a dedicated thread with a
-/// stack deep enough for the engine's nested futures (the same stack the
-/// engine open runs on), on that thread's own single-thread runtime. The
-/// operation's future borrows the engine, so the closure that builds it
-/// runs on the deep thread inside the scoped join; the caller blocks
-/// until the operation settles, exactly like the engine open it sits
-/// beside. The engine's detached tasks spawn onto whichever runtime the
-/// poll runs under, so everything one operation needs stays on the deep
-/// thread.
+/// Runs one future to completion on a dedicated thread with the engine's
+/// stack depth, under the engine task runtime, and blocks the caller
+/// until it settles. The embedded engines execute the queries a raw
+/// client issues inline on the polling thread — the local engine has no
+/// route channel to hand the work to — and the query VM of the engine
+/// nests far deeper than the default stacks the runtime and the test
+/// runner hand out. The store's own methods poll on `poll_on_deep_stack`;
+/// a raw client (see [`RecordCache::facts_client`]) is polled by its
+/// holder instead, so a holder that drives one outside this crate's
+/// deep-polled methods — an integration test, a tool — runs its futures
+/// here.
+///
+/// The future runs under the engine task runtime's context, so tasks it
+/// spawns land beside the engine's own tasks; a panic inside the future
+/// propagates to the caller.
+///
+/// # Errors
+/// Returns [`SyncError::Apply`] when the deep thread cannot start.
+pub fn on_engine_stack<T>(
+    future: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, SyncError>
+where
+    T: Send + 'static,
+{
+    let runtime = engine_task_runtime()?;
+    let handle = std::thread::Builder::new()
+        .name("surrealdb-engine-stack".to_string())
+        .stack_size(ENGINE_OPEN_STACK_BYTES)
+        .spawn(move || runtime.block_on(future))
+        .map_err(|err| {
+            SyncError::Apply(format!("the engine stack thread did not start: {err}"))
+        })?;
+    match handle.join() {
+        Ok(value) => Ok(value),
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+/// One store operation deeper than one request: the closure builds the
+/// operation's future on the deep thread and the join hands the result
+/// back. The engine's own tasks — the session tracker above all, which
+/// every request resolves its session through — live on the engine task
+/// runtime, so an operation never waits on the caller's scheduler: the
+/// waker that ends its wait is always a live thread's to fire.
 ///
 /// # Errors
 /// Returns [`SyncError::Apply`] when the deep thread cannot start, its
