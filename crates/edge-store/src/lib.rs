@@ -354,24 +354,17 @@ struct EngineHeartbeat {
 impl HeartbeatWrite for EngineHeartbeat {
     async fn write(&self) -> std::time::Duration {
         let started = std::time::Instant::now();
-        let client = self.client.clone();
-        let wrote = records::poll_on_deep_stack("the heartbeat write failed", || {
-            Box::pin(async {
-                client
-                    .query("CREATE type::record($table, $key) SET at = time::now();")
-                    .bind(("table", records::HEARTBEAT_TABLE))
-                    .bind((
-                        "key",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or_else(|_| String::new(), |d| d.as_millis().to_string()),
-                    ))
-                    .await
-                    .map_err(|e| {
-                        SyncError::Apply(format!("the heartbeat write failed: {e}"))
-                    })
-            })
-        });
+        let wrote = self
+            .client
+            .query("CREATE type::record($table, $key) SET at = time::now();")
+            .bind(("table", records::HEARTBEAT_TABLE))
+            .bind((
+                "key",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or_else(|_| String::new(), |d| d.as_millis().to_string()),
+            ))
+            .await;
         if let Err(e) = wrote {
             // A failed heartbeat write is a slow write in the CONTRACT §6
             // sense: the store could not write in time. The budget is the
