@@ -12,7 +12,6 @@
 //! outlives its fact and a recreation of the same key never inherits it.
 
 use edge_sync::types::SyncError;
-use std::future::IntoFuture;
 use surrealdb::types::Value;
 
 /// Which facts table a settlement addresses: the authorization actors or
@@ -86,8 +85,8 @@ impl super::records::RecordCache {
     /// # Errors
     /// Returns the error of the write transaction, including the schema
     /// rejection of a bag that is not an object.
-    pub async fn set_fact(&self, settlement: &FactSettlement) -> Result<(), SyncError> {
-        self.write_fact(settlement, false).await
+    pub fn set_fact(&self, settlement: &FactSettlement) -> Result<(), SyncError> {
+        self.write_fact(settlement, false)
     }
 
     /// Marks one fact deleted: the tombstone flag moves in place on the
@@ -98,8 +97,8 @@ impl super::records::RecordCache {
     ///
     /// # Errors
     /// Returns the error of the write transaction.
-    pub async fn delete_fact(&self, settlement: &FactSettlement) -> Result<(), SyncError> {
-        self.write_fact(settlement, true).await
+    pub fn delete_fact(&self, settlement: &FactSettlement) -> Result<(), SyncError> {
+        self.write_fact(settlement, true)
     }
 
     /// The stored state of one fact, tombstones included, or `None` when
@@ -107,7 +106,7 @@ impl super::records::RecordCache {
     ///
     /// # Errors
     /// Returns the error of the fact read.
-    pub async fn fact(&self, kind: FactKind, id: &[String]) -> Result<Option<FactRow>, SyncError> {
+    pub fn fact(&self, kind: FactKind, id: &[String]) -> Result<Option<FactRow>, SyncError> {
         let mut response = super::records::poll_on_deep_stack("the fact read failed", || {
             Box::pin(async {
                 self.engine
@@ -136,7 +135,7 @@ impl super::records::RecordCache {
     /// bag writes it into both branches, a set of an absent bag writes
     /// neither, and a delete always clears the stored bag on the update
     /// branch — its phantom create branch writes no bag.
-    async fn write_fact(
+    fn write_fact(
         &self,
         settlement: &FactSettlement,
         deleted: bool,

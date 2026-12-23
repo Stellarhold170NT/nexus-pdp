@@ -196,18 +196,18 @@ async fn apply_and_get_preserve_the_composite_instance_identity() {
         .unwrap();
     assert_eq!(outcome, ApplyOutcome::Applied);
     assert_eq!(
-        store.get("instance:[document,123]").await.unwrap(),
+        store.get("instance:[document,123]").unwrap(),
         Some(serde_json::json!({"v": 100}))
     );
     // A different spelling of the same identity reads the same row.
     assert_eq!(
-        store.get("instance:[ document , '123' ]").await.unwrap(),
+        store.get("instance:[ document , '123' ]").unwrap(),
         Some(serde_json::json!({"v": 100}))
     );
     // A distinct identity reads nothing: the type and the id both count.
-    assert_eq!(store.get("instance:[document,124]").await.unwrap(), None);
-    assert_eq!(store.get("instance:[folder,123]").await.unwrap(), None);
-    assert_eq!(store.get("actor:123").await.unwrap(), None);
+    assert_eq!(store.get("instance:[document,124]").unwrap(), None);
+    assert_eq!(store.get("instance:[folder,123]").unwrap(), None);
+    assert_eq!(store.get("actor:123").unwrap(), None);
 }
 
 #[tokio::test]
@@ -219,17 +219,17 @@ async fn apply_and_get_preserve_the_numeric_actor_identity() {
         .unwrap();
     assert_eq!(outcome, ApplyOutcome::Applied);
     assert_eq!(
-        store.get("actor:42").await.unwrap(),
+        store.get("actor:42").unwrap(),
         Some(serde_json::json!({"v": 100}))
     );
     // The numeric style folds: one decimal form per number.
     assert_eq!(
-        store.get("actor:042").await.unwrap(),
+        store.get("actor:042").unwrap(),
         Some(serde_json::json!({"v": 100}))
     );
     // A distinct identity reads nothing.
-    assert_eq!(store.get("actor:43").await.unwrap(), None);
-    assert_eq!(store.get("instance:[42]").await.unwrap(), None);
+    assert_eq!(store.get("actor:43").unwrap(), None);
+    assert_eq!(store.get("instance:[42]").unwrap(), None);
 }
 
 #[tokio::test]
@@ -255,7 +255,7 @@ async fn the_settled_checks_resolve_the_composite_identity() {
         .unwrap();
     assert_eq!(stale, ApplyOutcome::Stale);
     assert_eq!(
-        store.get("instance:[document,123]").await.unwrap(),
+        store.get("instance:[document,123]").unwrap(),
         Some(serde_json::json!({"v": 2_000}))
     );
     // A replayed transaction settles without effect (CONTRACT §8).
@@ -269,7 +269,7 @@ async fn the_settled_checks_resolve_the_composite_identity() {
         .unwrap();
     assert_eq!(replay, ApplyOutcome::Replayed);
     assert_eq!(
-        store.get("instance:[document,123]").await.unwrap(),
+        store.get("instance:[document,123]").unwrap(),
         Some(serde_json::json!({"v": 2_000}))
     );
 }
@@ -303,7 +303,7 @@ async fn an_equal_version_ulid_tiebreak_lands_on_the_composite_identity() {
         store.apply(order[0]).await.unwrap();
         store.apply(order[1]).await.unwrap();
         assert_eq!(
-            store.get("instance:[document,123]").await.unwrap(),
+            store.get("instance:[document,123]").unwrap(),
             Some(serde_json::json!({"winner": "larger"}))
         );
     }
@@ -328,7 +328,7 @@ async fn a_tombstone_keeps_blocking_writes_to_the_composite_identity() {
         ))
         .await
         .unwrap();
-    assert_eq!(store.get("instance:[document,123]").await.unwrap(), None);
+    assert_eq!(store.get("instance:[document,123]").unwrap(), None);
     // An older set never revives the tombstone.
     let stale_resurrection = store
         .apply(&tx(
@@ -339,7 +339,7 @@ async fn a_tombstone_keeps_blocking_writes_to_the_composite_identity() {
         .await
         .unwrap();
     assert_eq!(stale_resurrection, ApplyOutcome::Stale);
-    assert_eq!(store.get("instance:[document,123]").await.unwrap(), None);
+    assert_eq!(store.get("instance:[document,123]").unwrap(), None);
 }
 
 #[tokio::test]
@@ -356,7 +356,7 @@ async fn the_listing_reconstructs_the_canonical_keys() {
         ))
         .await
         .unwrap();
-    let listed = store.list().await.unwrap();
+    let listed = store.list().unwrap();
     assert_eq!(listed.len(), 2);
     assert_eq!(
         listed.get("instance:[document,123]"),
@@ -385,13 +385,13 @@ async fn the_snapshot_import_lands_on_the_normalized_identity() {
             deleted: false,
         },
     ];
-    store.import(&records).await.unwrap();
+    store.import(&records).unwrap();
     assert_eq!(
-        store.get("instance:[document,123]").await.unwrap(),
+        store.get("instance:[document,123]").unwrap(),
         Some(serde_json::json!({"v": 5}))
     );
     assert_eq!(
-        store.get("actor:42").await.unwrap(),
+        store.get("actor:42").unwrap(),
         Some(serde_json::json!({"v": 7}))
     );
 }

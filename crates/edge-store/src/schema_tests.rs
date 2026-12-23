@@ -14,7 +14,7 @@ const ULID_B: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 
 /// The database schema after a boot: every table with its definition.
 async fn table_definitions(store: &RecordCache) -> serde_json::Map<String, serde_json::Value> {
-    let client = store.facts_client().await.unwrap();
+    let client = store.facts_client().unwrap();
     let mut response = client.query("INFO FOR DB;").await.unwrap();
     let info: Value = response.take(0).unwrap();
     let json = info.into_json_value();
@@ -29,7 +29,7 @@ async fn field_definitions(
     store: &RecordCache,
     table: &str,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let client = store.facts_client().await.unwrap();
+    let client = store.facts_client().unwrap();
     let mut response = client
         .query(format!("INFO FOR TABLE {table};"))
         .await
@@ -48,7 +48,7 @@ async fn facts_row(
     table: &str,
     key: &str,
 ) -> Option<serde_json::Value> {
-    let client = store.facts_client().await.unwrap();
+    let client = store.facts_client().unwrap();
     let mut response = client
         .query("SELECT * FROM type::record($table, $key);")
         .bind(("table", table))
@@ -125,7 +125,7 @@ async fn the_facts_fields_carry_the_golden_types() {
 #[tokio::test]
 async fn a_flexible_attributes_field_accepts_any_object_shape() {
     let store = RecordCache::open_in_memory().await.unwrap();
-    let client = store.facts_client().await.unwrap();
+    let client = store.facts_client().unwrap();
     // Two rows of the same table carry differently shaped bags; nested
     // values of any JSON shape ride along inside the object.
     client
@@ -236,7 +236,7 @@ async fn a_flexible_attributes_field_accepts_any_object_shape() {
 #[tokio::test]
 async fn schemafull_facts_reject_undeclared_fields_but_take_declared_ones() {
     let store = RecordCache::open_in_memory().await.unwrap();
-    let client = store.facts_client().await.unwrap();
+    let client = store.facts_client().unwrap();
     for table in [ACTOR_TABLE, INSTANCE_TABLE] {
         let mut response = client
             .query("CREATE type::record($table, $key) SET not_in_the_schema = 1;")
@@ -274,7 +274,7 @@ async fn schemafull_facts_reject_undeclared_fields_but_take_declared_ones() {
 #[tokio::test]
 async fn the_facts_rows_settle_the_deletion_flag_and_the_convergence_columns() {
     let store = RecordCache::open_in_memory().await.unwrap();
-    let client = store.facts_client().await.unwrap();
+    let client = store.facts_client().unwrap();
     for table in [ACTOR_TABLE, INSTANCE_TABLE] {
         // is_deleted defaults to false; the nanosecond version and the
         // transaction ULID store as written.
@@ -339,7 +339,7 @@ async fn the_facts_ddl_reopens_idempotently_without_dropping() {
     let dir = root.join("gen");
     {
         let store = RecordCache::open_at(&dir).await.unwrap();
-        let client = store.facts_client().await.unwrap();
+        let client = store.facts_client().unwrap();
         client
             .query(
                 "CREATE type::record($table, $key) SET \
@@ -375,7 +375,7 @@ async fn the_facts_ddl_reopens_idempotently_without_dropping() {
         .expect("the facts row survives the reopen");
     assert_eq!(row.get("attributes"), Some(&serde_json::json!({"kept": true})));
     assert_eq!(
-        reopened.get("record:1").await.unwrap(),
+        reopened.get("record:1").unwrap(),
         Some(serde_json::json!({"v": 100}))
     );
     let tables = table_definitions(&reopened).await;

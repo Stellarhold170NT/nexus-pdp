@@ -57,7 +57,7 @@ fn relation_between(edge_id: Vec<String>, key: &str, ns: i64, tx: &str) -> Relat
 /// The edge ids of one relation table, to check the row count and the
 /// identity of what landed.
 async fn edge_ids(store: &RecordCache, kind: RelationKind) -> Vec<String> {
-    let client = store.facts_client().await.unwrap();
+    let client = store.facts_client().unwrap();
     let mut response = client
         .query("SELECT VALUE id FROM type::table($table);")
         .bind(("table", kind.table()))
@@ -75,11 +75,11 @@ async fn assignment_roundtrip() {
     let edge_id = vec!["acme".into(), "edge-1".into()];
     store
         .set_relation(&assignment(edge_id.clone(), "admin", 1_000, ULID_A))
-        .await
+        
         .unwrap();
     let edge = store
         .relation(RelationKind::Assigned, &edge_id)
-        .await
+        
         .unwrap()
         .expect("the assigned edge roundtrips");
     assert_eq!(edge.key, "admin");
@@ -100,11 +100,11 @@ async fn assignment_roundtrip() {
     let second_id = vec!["acme".into(), "edge-2".into()];
     store
         .set_relation(&assignment(second_id.clone(), "viewer", 1_100, ULID_A))
-        .await
+        
         .unwrap();
     let second = store
         .relation(RelationKind::Assigned, &second_id)
-        .await
+        
         .unwrap()
         .expect("the second assigned edge");
     assert_eq!(second.key, "viewer");
@@ -117,11 +117,11 @@ async fn related_roundtrip() {
     let edge_id = vec!["tenant-a".into(), "rel-1".into()];
     store
         .set_relation(&relation_between(edge_id.clone(), "parent", 2_000, ULID_B))
-        .await
+        
         .unwrap();
     let edge = store
         .relation(RelationKind::Related, &edge_id)
-        .await
+        
         .unwrap()
         .expect("the related edge roundtrips");
     assert_eq!(edge.key, "parent");
@@ -146,13 +146,13 @@ async fn related_roundtrip() {
     let mut mismatch = assignment(vec!["acme".into(), "wrong".into()], "admin", 2_100, ULID_B);
     std::mem::swap(&mut mismatch.source, &mut mismatch.target);
     assert!(
-        store.set_relation(&mismatch).await.is_err(),
+        store.set_relation(&mismatch).is_err(),
         "assigned rejects an instance source"
     );
     let mut mismatch = relation_between(vec!["tenant-a".into(), "wrong".into()], "parent", 2_200, ULID_B);
     mismatch.source = actor();
     assert!(
-        store.set_relation(&mismatch).await.is_err(),
+        store.set_relation(&mismatch).is_err(),
         "related rejects an actor source"
     );
     assert_eq!(edge_ids(&store, RelationKind::Assigned).await.len(), 0);
@@ -165,18 +165,18 @@ async fn relation_recreate_after_delete() {
     let edge_id = vec!["acme".into(), "edge-1".into()];
     store
         .set_relation(&assignment(edge_id.clone(), "admin", 1_000, ULID_A))
-        .await
+        
         .unwrap();
 
     // The delete tombstones the row in place: the flag moves, the row
     // stays, the relation key stays.
     store
         .delete_relation(&assignment(edge_id.clone(), "admin", 2_000, ULID_B))
-        .await
+        
         .unwrap();
     let edge = store
         .relation(RelationKind::Assigned, &edge_id)
-        .await
+        
         .unwrap()
         .expect("the tombstoned edge stays readable");
     assert!(edge.is_deleted);
@@ -189,11 +189,11 @@ async fn relation_recreate_after_delete() {
     // clears, no second row appears.
     store
         .set_relation(&assignment(edge_id.clone(), "admin", 3_000, ULID_C))
-        .await
+        
         .unwrap();
     let edge = store
         .relation(RelationKind::Assigned, &edge_id)
-        .await
+        
         .unwrap()
         .expect("the recreated edge");
     assert!(!edge.is_deleted, "the recreation clears the tombstone");
@@ -206,22 +206,22 @@ async fn relation_recreate_after_delete() {
     let ghost_id = vec!["acme".into(), "ghost".into()];
     store
         .delete_relation(&assignment(ghost_id.clone(), "admin", 4_000, ULID_C))
-        .await
+        
         .unwrap();
     let ghost = store
         .relation(RelationKind::Assigned, &ghost_id)
-        .await
+        
         .unwrap()
         .expect("the delete of an unseen edge creates the tombstone");
     assert!(ghost.is_deleted);
     assert_eq!(ghost.last_changed_ns, 4_000);
     store
         .set_relation(&assignment(ghost_id.clone(), "admin", 3_500, ULID_B))
-        .await
+        
         .unwrap();
     let ghost = store
         .relation(RelationKind::Assigned, &ghost_id)
-        .await
+        
         .unwrap()
         .expect("the stale recreation reads the tombstone");
     assert!(ghost.is_deleted, "the stale recreation stays deleted");
@@ -236,15 +236,15 @@ async fn relation_settlements_follow_the_convergent_order() {
     // over the earlier settlement regardless of the transaction ids.
     store
         .set_relation(&assignment(edge_id.clone(), "older", 1_000, ULID_B))
-        .await
+        
         .unwrap();
     store
         .set_relation(&assignment(edge_id.clone(), "newer", 1_001, ULID_A))
-        .await
+        
         .unwrap();
     let edge = store
         .relation(RelationKind::Assigned, &edge_id)
-        .await
+        
         .unwrap()
         .expect("the stepped edge");
     assert_eq!(edge.key, "newer");
@@ -254,26 +254,26 @@ async fn relation_settlements_follow_the_convergent_order() {
     // arrival orders.
     store
         .set_relation(&assignment(edge_id.clone(), "tie-a", 2_000, ULID_A))
-        .await
+        
         .unwrap();
     store
         .set_relation(&assignment(edge_id.clone(), "tie-b", 2_000, ULID_B))
-        .await
+        
         .unwrap();
     let edge = store
         .relation(RelationKind::Assigned, &edge_id)
-        .await
+        
         .unwrap()
         .expect("the tied edge");
     assert_eq!(edge.key, "tie-b", "the later ULID wins the equal version");
 
     store
         .set_relation(&assignment(edge_id.clone(), "tie-a-again", 2_000, ULID_A))
-        .await
+        
         .unwrap();
     let edge = store
         .relation(RelationKind::Assigned, &edge_id)
-        .await
+        
         .unwrap()
         .expect("the tied edge after the stale arrival");
     assert_eq!(edge.key, "tie-b", "the stale equal-version write loses");
@@ -281,11 +281,11 @@ async fn relation_settlements_follow_the_convergent_order() {
     // A stale delete never tombstones a newer settlement.
     store
         .delete_relation(&assignment(edge_id.clone(), "stale-delete", 1_999, ULID_C))
-        .await
+        
         .unwrap();
     let edge = store
         .relation(RelationKind::Assigned, &edge_id)
-        .await
+        
         .unwrap()
         .expect("the edge after the stale delete");
     assert!(!edge.is_deleted, "the stale delete never lands");
@@ -302,11 +302,11 @@ async fn the_relation_tables_reopen_with_their_edges() {
         let store = RecordCache::open_at(&dir).await.unwrap();
         store
             .set_relation(&assignment(edge_id.clone(), "admin", 1_000, ULID_A))
-            .await
+            
             .unwrap();
         store
             .delete_relation(&assignment(gone_id.clone(), "admin", 1_100, ULID_B))
-            .await
+            
             .unwrap();
     }
     // The reopen re-runs the same additive DDL against a database that
@@ -315,14 +315,14 @@ async fn the_relation_tables_reopen_with_their_edges() {
     let reopened = RecordCache::open_at(&dir).await.unwrap();
     let edge = reopened
         .relation(RelationKind::Assigned, &edge_id)
-        .await
+        
         .unwrap()
         .expect("the edge survives the reopen");
     assert!(!edge.is_deleted);
     assert_eq!(edge.key, "admin");
     let gone = reopened
         .relation(RelationKind::Assigned, &gone_id)
-        .await
+        
         .unwrap()
         .expect("the tombstone survives the reopen");
     assert!(gone.is_deleted);
@@ -337,11 +337,11 @@ async fn the_relation_tables_reopen_with_their_edges() {
             1_200,
             ULID_C,
         ))
-        .await
+        
         .unwrap();
     let related = reopened
         .relation(RelationKind::Related, &["tenant-a".into(), "rel-1".into()])
-        .await
+        
         .unwrap()
         .expect("the related edge after the reopen");
     assert!(!related.is_deleted);

@@ -54,11 +54,11 @@ async fn attributes_preserve_clear_replace() {
     // A supplied bag stores on the first write.
     store
         .set_fact(&instance(&id, 1_000, ULID_A, Some(serde_json::json!({"env": "prod"}))))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Instance, &id)
-        .await
+        
         .unwrap()
         .expect("the instance fact");
     assert_eq!(row.attributes, Some(serde_json::json!({"env": "prod"})));
@@ -70,11 +70,11 @@ async fn attributes_preserve_clear_replace() {
     // still moves the convergence columns.
     store
         .set_fact(&instance(&id, 2_000, ULID_B, None))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Instance, &id)
-        .await
+        
         .unwrap()
         .expect("the instance fact after the absent input");
     assert_eq!(
@@ -88,11 +88,11 @@ async fn attributes_preserve_clear_replace() {
     // An empty object clears the stored bag.
     store
         .set_fact(&instance(&id, 3_000, ULID_C, Some(serde_json::json!({}))))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Instance, &id)
-        .await
+        
         .unwrap()
         .expect("the instance fact after the empty object");
     assert_eq!(
@@ -110,11 +110,11 @@ async fn attributes_preserve_clear_replace() {
             ULID_A,
             Some(serde_json::json!({"env": "staging", "tier": 3})),
         ))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Instance, &id)
-        .await
+        
         .unwrap()
         .expect("the instance fact after the replacement");
     assert_eq!(
@@ -127,11 +127,11 @@ async fn attributes_preserve_clear_replace() {
     let bare = vec!["document".to_string(), "456".to_string()];
     store
         .set_fact(&instance(&bare, 1_000, ULID_A, None))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Instance, &bare)
-        .await
+        
         .unwrap()
         .expect("the bare instance fact");
     assert_eq!(row.attributes, None, "a write without a bag stores none");
@@ -148,18 +148,18 @@ async fn the_delete_clears_the_bag_and_keeps_the_tombstone() {
             ULID_A,
             Some(serde_json::json!({"email": "a@example.com"})),
         ))
-        .await
+        
         .unwrap();
 
     // The delete carries no bag: the tombstone moves in place and the
     // stored bag clears with it.
     store
         .delete_fact(&actor(&id, 2_000, ULID_B, None))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Actor, &id)
-        .await
+        
         .unwrap()
         .expect("the tombstoned fact stays readable");
     assert!(row.is_deleted);
@@ -169,11 +169,11 @@ async fn the_delete_clears_the_bag_and_keeps_the_tombstone() {
     // The recreation never inherits the deleted bag.
     store
         .set_fact(&actor(&id, 3_000, ULID_C, None))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Actor, &id)
-        .await
+        
         .unwrap()
         .expect("the recreated fact");
     assert!(!row.is_deleted, "the recreation clears the tombstone");
@@ -188,11 +188,11 @@ async fn the_delete_clears_the_bag_and_keeps_the_tombstone() {
     let ghost = vec!["88".to_string()];
     store
         .delete_fact(&actor(&ghost, 1_000, ULID_A, None))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Actor, &ghost)
-        .await
+        
         .unwrap()
         .expect("the delete of an unseen fact creates the tombstone");
     assert!(row.is_deleted);
@@ -208,15 +208,15 @@ async fn the_fact_settlements_follow_the_convergent_order() {
     // the winning absent input still preserves the stored bag.
     store
         .set_fact(&instance(&id, 1_000, ULID_B, Some(serde_json::json!({"n": 1}))))
-        .await
+        
         .unwrap();
     store
         .set_fact(&instance(&id, 1_001, ULID_A, None))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Instance, &id)
-        .await
+        
         .unwrap()
         .expect("the stepped fact");
     assert_eq!(row.attributes, Some(serde_json::json!({"n": 1})));
@@ -226,15 +226,15 @@ async fn the_fact_settlements_follow_the_convergent_order() {
     // arrival orders.
     store
         .set_fact(&instance(&id, 2_000, ULID_A, Some(serde_json::json!({"t": "a"}))))
-        .await
+        
         .unwrap();
     store
         .set_fact(&instance(&id, 2_000, ULID_B, Some(serde_json::json!({"t": "b"}))))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Instance, &id)
-        .await
+        
         .unwrap()
         .expect("the tied fact");
     assert_eq!(
@@ -244,11 +244,11 @@ async fn the_fact_settlements_follow_the_convergent_order() {
     );
     store
         .set_fact(&instance(&id, 2_000, ULID_A, Some(serde_json::json!({"t": "a-again"}))))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Instance, &id)
-        .await
+        
         .unwrap()
         .expect("the tied fact after the stale arrival");
     assert_eq!(
@@ -261,11 +261,11 @@ async fn the_fact_settlements_follow_the_convergent_order() {
     // clears its bag.
     store
         .delete_fact(&instance(&id, 1_999, ULID_C, None))
-        .await
+        
         .unwrap();
     let row = store
         .fact(FactKind::Instance, &id)
-        .await
+        
         .unwrap()
         .expect("the fact after the stale delete");
     assert!(!row.is_deleted, "the stale delete never lands");

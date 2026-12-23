@@ -37,22 +37,22 @@ impl super::records::RecordCache {
     ///
     /// # Errors
     /// Returns the error of the edge read.
-    pub async fn assigned_from(
+    pub fn assigned_from(
         &self,
         source: &RelationEndpoint,
     ) -> Result<Vec<RelationTriple>, SyncError> {
-        self.triples("in", source).await
+        self.triples("in", source)
     }
 
     /// The live assigned edges that point at one instance endpoint.
     ///
     /// # Errors
     /// Returns the error of the edge read.
-    pub async fn assigned_to(
+    pub fn assigned_to(
         &self,
         target: &RelationEndpoint,
     ) -> Result<Vec<RelationTriple>, SyncError> {
-        self.triples("out", target).await
+        self.triples("out", target)
     }
 
     /// The live related edges that touch one instance endpoint on either
@@ -60,7 +60,7 @@ impl super::records::RecordCache {
     ///
     /// # Errors
     /// Returns the error of the edge read.
-    pub async fn related_touching(
+    pub fn related_touching(
         &self,
         endpoint: &RelationEndpoint,
     ) -> Result<Vec<RelationTriple>, SyncError> {
@@ -90,7 +90,7 @@ impl super::records::RecordCache {
     ///
     /// # Errors
     /// Returns the error of the fact read.
-    pub async fn live_facts(&self, kind: FactKind) -> Result<Vec<FactSnapshot>, SyncError> {
+    pub fn live_facts(&self, kind: FactKind) -> Result<Vec<FactSnapshot>, SyncError> {
         let mut response = super::records::poll_on_deep_stack("the live-fact read failed", || {
             Box::pin(async {
                 self.engine
@@ -111,7 +111,7 @@ impl super::records::RecordCache {
 
     /// The live edges of one relation table on one side of one endpoint:
     /// the shared shape of the assigned reads.
-    async fn triples(
+    fn triples(
         &self,
         side: &str,
         endpoint: &RelationEndpoint,

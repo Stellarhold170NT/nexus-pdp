@@ -157,7 +157,7 @@ impl RecordCache {
     /// # Errors
     /// Returns the error of the heartbeat namespace activation or the
     /// heartbeat table initialization.
-    pub async fn heartbeat_client(&self) -> Result<Surreal<Db>, SyncError> {
+    pub fn heartbeat_client(&self) -> Result<Surreal<Db>, SyncError> {
         let heartbeat = self.engine.clone();
         poll_on_deep_stack("the heartbeat namespace did not activate", || {
             Box::pin(async {
@@ -187,7 +187,7 @@ impl RecordCache {
     ///
     /// # Errors
     /// Returns the error of the namespace activation.
-    pub async fn facts_client(&self) -> Result<Surreal<Db>, SyncError> {
+    pub fn facts_client(&self) -> Result<Surreal<Db>, SyncError> {
         let facts = self.engine.clone();
         poll_on_deep_stack("the database namespace did not activate", || {
             Box::pin(async {
@@ -208,7 +208,7 @@ impl RecordCache {
     ///
     /// # Errors
     /// Returns the error of the record read.
-    pub async fn get(&self, record: &str) -> Result<Option<serde_json::Value>, SyncError> {
+    pub fn get(&self, record: &str) -> Result<Option<serde_json::Value>, SyncError> {
         let key = RecordKey::parse(record).reconstruct();
         let mut response = poll_on_deep_stack("the record read failed", || {
             Box::pin(async {
@@ -231,7 +231,7 @@ impl RecordCache {
     ///
     /// # Errors
     /// Returns the error of the record listing.
-    pub async fn list(&self) -> Result<BTreeMap<String, serde_json::Value>, SyncError> {
+    pub fn list(&self) -> Result<BTreeMap<String, serde_json::Value>, SyncError> {
         let mut response = poll_on_deep_stack("the record listing failed", || {
             Box::pin(async {
                 self.engine
@@ -251,7 +251,7 @@ impl RecordCache {
     ///
     /// # Errors
     /// Returns the error of the applied-position read.
-    pub async fn applied(&self) -> Result<Option<u64>, SyncError> {
+    pub fn applied(&self) -> Result<Option<u64>, SyncError> {
         let mut response = poll_on_deep_stack("the applied position read failed", || {
             Box::pin(async {
                 self.engine
@@ -270,7 +270,7 @@ impl RecordCache {
 
     /// Whether the transaction was already settled (CONTRACT §8: a replay
     /// carries the same transaction id).
-    async fn settled(&self, transaction: &ChangeTransaction) -> Result<bool, SyncError> {
+    fn settled(&self, transaction: &ChangeTransaction) -> Result<bool, SyncError> {
         let mut response = poll_on_deep_stack("the transaction lookup failed", || {
             Box::pin(async {
                 self.engine
@@ -292,7 +292,7 @@ impl RecordCache {
     /// reads as version 0 with no writer. The key resolves through the
     /// composite record identity, so the classification reads the row the
     /// write landed on.
-    async fn stored_state(&self, record: &str) -> Result<(u64, Option<String>), SyncError> {
+    fn stored_state(&self, record: &str) -> Result<(u64, Option<String>), SyncError> {
         let key = RecordKey::parse(record).reconstruct();
         let mut response = poll_on_deep_stack("the version lookup failed", || {
             Box::pin(async {
@@ -315,7 +315,7 @@ impl RecordCache {
     /// Settles the transaction without touching records: only the
     /// transaction row and the applied position move. Every stale write
     /// settles, so the stream position advances past it (CONTRACT §8).
-    async fn settle_without_effect(
+    fn settle_without_effect(
         &self,
         transaction: &ChangeTransaction,
     ) -> Result<ApplyOutcome, SyncError> {
@@ -347,7 +347,7 @@ impl RecordCache {
     /// nanosecond version first, the transaction ULID as the tiebreak —
     /// so two stores that applied the same set of transactions hold the
     /// same records (CONTRACT §8).
-    async fn apply_atomically(
+    fn apply_atomically(
         &self,
         transaction: &ChangeTransaction,
     ) -> Result<ApplyOutcome, SyncError> {
@@ -413,7 +413,7 @@ impl RecordCache {
     ///
     /// # Errors
     /// Returns the error of a batch transaction that did not settle.
-    pub async fn import(&self, records: &[SnapshotRecord]) -> Result<(), SyncError> {
+    pub fn import(&self, records: &[SnapshotRecord]) -> Result<(), SyncError> {
         for batch in records.chunks(IMPORT_BATCH) {
             let mut script = String::from("BEGIN TRANSACTION; ");
             let mut bindings: Vec<(String, serde_json::Value)> =
@@ -462,8 +462,8 @@ impl RecordCache {
     /// # Errors
     /// Returns the error of the heartbeat namespace activation or the
     /// heartbeat write.
-    pub async fn write_heartbeat(&self) -> Result<Duration, SyncError> {
-        let heartbeat = self.heartbeat_client().await?;
+    pub fn write_heartbeat(&self) -> Result<Duration, SyncError> {
+        let heartbeat = self.heartbeat_client()?;
         let started = std::time::Instant::now();
         poll_on_deep_stack("the heartbeat write failed", || {
             Box::pin(async {
@@ -687,12 +687,12 @@ impl ChangeApplier for RecordCache {
         // The apply path is serialized: the settled check, the version
         // classification, and the atomic write must observe one state.
         let _guard = self.apply_lock.lock().await;
-        if self.settled(transaction).await? {
+        if self.settled(transaction)? {
             return Ok(ApplyOutcome::Replayed);
         }
         let mut would_apply = false;
         for op in &transaction.operations {
-            let (stored_version, stored_writer) = self.stored_state(&op.record).await?;
+            let (stored_version, stored_writer) = self.stored_state(&op.record)?;
             // The convergent merge (CONTRACT §8): the nanosecond version
             // decides first, the transaction ULID breaks equal-version
             // ties, so every store converges on the same (version, id)
@@ -708,14 +708,14 @@ impl ChangeApplier for RecordCache {
             }
         }
         if would_apply {
-            self.apply_atomically(transaction).await
+            self.apply_atomically(transaction)
         } else {
-            self.settle_without_effect(transaction).await
+            self.settle_without_effect(transaction)
         }
     }
 
     async fn applied_position(&self) -> Result<Option<u64>, SyncError> {
-        self.applied().await
+        self.applied()
     }
 }
 

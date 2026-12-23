@@ -164,7 +164,7 @@ impl EdgeStore {
     /// # Errors
     /// Returns the error of the record read.
     pub async fn get(&self, record: &str) -> Result<Option<serde_json::Value>, SyncError> {
-        self.active.lock().await.cache.get(record).await
+        self.active.lock().await.cache.get(record)
     }
 
     /// The records the store serves, tombstones skipped.
@@ -174,7 +174,7 @@ impl EdgeStore {
     pub async fn list(
         &self,
     ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, SyncError> {
-        self.active.lock().await.cache.list().await
+        self.active.lock().await.cache.list()
     }
 
     /// Writes one relation edge as alive: the assigned edge from an actor
@@ -187,7 +187,7 @@ impl EdgeStore {
         &self,
         settlement: &RelationSettlement,
     ) -> Result<(), SyncError> {
-        self.active.lock().await.cache.set_relation(settlement).await
+        self.active.lock().await.cache.set_relation(settlement)
     }
 
     /// Marks one relation edge deleted: the tombstone moves in place on
@@ -204,7 +204,6 @@ impl EdgeStore {
             .await
             .cache
             .delete_relation(settlement)
-            .await
     }
 
     /// The stored state of one relation edge, tombstones included, or
@@ -217,7 +216,7 @@ impl EdgeStore {
         kind: RelationKind,
         edge_id: &[String],
     ) -> Result<Option<RelationEdge>, SyncError> {
-        self.active.lock().await.cache.relation(kind, edge_id).await
+        self.active.lock().await.cache.relation(kind, edge_id)
     }
 
     /// Writes one fact as alive: the actor or instance row at the
@@ -229,7 +228,7 @@ impl EdgeStore {
     /// # Errors
     /// Returns the error of the fact write.
     pub async fn set_fact(&self, settlement: &FactSettlement) -> Result<(), SyncError> {
-        self.active.lock().await.cache.set_fact(settlement).await
+        self.active.lock().await.cache.set_fact(settlement)
     }
 
     /// Marks one fact deleted: the tombstone moves in place on the
@@ -243,7 +242,6 @@ impl EdgeStore {
             .await
             .cache
             .delete_fact(settlement)
-            .await
     }
 
     /// The stored state of one fact, tombstones included, or `None` when
@@ -252,7 +250,7 @@ impl EdgeStore {
     /// # Errors
     /// Returns the error of the fact read.
     pub async fn fact(&self, kind: FactKind, id: &[String]) -> Result<Option<FactRow>, SyncError> {
-        self.active.lock().await.cache.fact(kind, id).await
+        self.active.lock().await.cache.fact(kind, id)
     }
 
     /// The live assigned edges that point from one actor endpoint: the
@@ -264,7 +262,7 @@ impl EdgeStore {
         &self,
         source: &RelationEndpoint,
     ) -> Result<Vec<RelationTriple>, SyncError> {
-        self.active.lock().await.cache.assigned_from(source).await
+        self.active.lock().await.cache.assigned_from(source)
     }
 
     /// The live assigned edges that point at one instance endpoint: the
@@ -276,7 +274,7 @@ impl EdgeStore {
         &self,
         target: &RelationEndpoint,
     ) -> Result<Vec<RelationTriple>, SyncError> {
-        self.active.lock().await.cache.assigned_to(target).await
+        self.active.lock().await.cache.assigned_to(target)
     }
 
     /// The live related edges that touch one instance endpoint on either
@@ -293,7 +291,6 @@ impl EdgeStore {
             .await
             .cache
             .related_touching(endpoint)
-            .await
     }
 
     /// The live facts of one table with their attribute bags (CONTRACT
@@ -302,7 +299,7 @@ impl EdgeStore {
     /// # Errors
     /// Returns the error of the fact read.
     pub async fn live_facts(&self, kind: FactKind) -> Result<Vec<FactSnapshot>, SyncError> {
-        self.active.lock().await.cache.live_facts(kind).await
+        self.active.lock().await.cache.live_facts(kind)
     }
 
     /// The generation that serves right now.
@@ -323,7 +320,7 @@ impl EdgeStore {
     pub async fn heartbeat_writer(
         &self,
     ) -> Result<impl HeartbeatWrite + use<>, SyncError> {
-        let client = self.active.lock().await.cache.heartbeat_client().await?;
+        let client = self.active.lock().await.cache.heartbeat_client()?;
         Ok(EngineHeartbeat { client })
     }
 
@@ -388,7 +385,7 @@ impl ChangeApplier for EdgeStore {
     /// the first live transaction settles (CONTRACT §8).
     async fn applied_position(&self) -> Result<Option<u64>, SyncError> {
         let active = self.active.lock().await;
-        let settled = active.cache.applied().await?;
+        let settled = active.cache.applied()?;
         Ok(match (settled, active.covered_through) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -426,7 +423,7 @@ impl GenerationBuilder for EdgeStore {
             SyncError::Io(format!("generation directory {}: {e}", dir.display()))
         })?;
         let fresh = RecordCache::open_at(&dir).await?;
-        fresh.import(&records).await?;
+        fresh.import(&records)?;
         drop(fresh);
         generations::write_sidecar_files(&dir, envelope)?;
         Ok(generation)

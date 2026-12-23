@@ -183,11 +183,11 @@ impl super::records::RecordCache {
     /// # Errors
     /// Returns the error of the write transaction, including the
     /// direction mismatch the table declaration rejects.
-    pub async fn set_relation(
+    pub fn set_relation(
         &self,
         settlement: &RelationSettlement,
     ) -> Result<(), SyncError> {
-        self.write_relation(settlement, false).await
+        self.write_relation(settlement, false)
     }
 
     /// Marks one edge deleted: the tombstone flag moves in place on the
@@ -198,11 +198,11 @@ impl super::records::RecordCache {
     /// # Errors
     /// Returns the error of the write transaction, including the
     /// direction mismatch the table declaration rejects.
-    pub async fn delete_relation(
+    pub fn delete_relation(
         &self,
         settlement: &RelationSettlement,
     ) -> Result<(), SyncError> {
-        self.write_relation(settlement, true).await
+        self.write_relation(settlement, true)
     }
 
     /// The stored state of one edge, tombstones included, or `None` when
@@ -210,7 +210,7 @@ impl super::records::RecordCache {
     ///
     /// # Errors
     /// Returns the error of the edge read.
-    pub async fn relation(
+    pub fn relation(
         &self,
         kind: RelationKind,
         edge_id: &[String],
@@ -239,7 +239,7 @@ impl super::records::RecordCache {
     /// One settlement of one edge: the create and update branches of the
     /// embedded relation functions, with `alive` deciding whether the
     /// settlement writes or clears the tombstone flag.
-    async fn write_relation(
+    fn write_relation(
         &self,
         settlement: &RelationSettlement,
         alive: bool,

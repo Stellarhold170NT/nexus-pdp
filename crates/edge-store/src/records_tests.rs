@@ -36,10 +36,10 @@ async fn applies_a_new_record_and_reads_it_back() {
         .unwrap();
     assert_eq!(outcome, ApplyOutcome::Applied);
     assert_eq!(
-        store.get("actor:1").await.unwrap(),
+        store.get("actor:1").unwrap(),
         Some(serde_json::json!({"v": 100}))
     );
-    assert_eq!(store.applied().await.unwrap(), Some(1));
+    assert_eq!(store.applied().unwrap(), Some(1));
 }
 
 #[tokio::test]
@@ -57,10 +57,10 @@ async fn convergent_merge_drops_older_writes() {
     // The strictly newer value survives an out-of-order arrival, and the
     // stream position settles past the stale write (CONTRACT §8).
     assert_eq!(
-        store.get("actor:1").await.unwrap(),
+        store.get("actor:1").unwrap(),
         Some(serde_json::json!({"v": 2_000}))
     );
-    assert_eq!(store.applied().await.unwrap(), Some(2));
+    assert_eq!(store.applied().unwrap(), Some(2));
 }
 
 #[tokio::test]
@@ -76,9 +76,9 @@ async fn replays_settle_without_effect() {
         .await
         .unwrap();
     assert_eq!(replay, ApplyOutcome::Replayed);
-    assert_eq!(store.applied().await.unwrap(), Some(1));
+    assert_eq!(store.applied().unwrap(), Some(1));
     assert_eq!(
-        store.get("actor:1").await.unwrap(),
+        store.get("actor:1").unwrap(),
         Some(serde_json::json!({"v": 100}))
     );
 }
@@ -94,13 +94,13 @@ async fn a_delete_becomes_a_tombstone_that_blocks_older_writes() {
         .apply(&tx(2, "t2", vec![op("actor:1", OperationAction::Delete, 20)]))
         .await
         .unwrap();
-    assert_eq!(store.get("actor:1").await.unwrap(), None);
+    assert_eq!(store.get("actor:1").unwrap(), None);
     let stale_resurrection = store
         .apply(&tx(3, "t3", vec![op("actor:1", OperationAction::Set, 15)]))
         .await
         .unwrap();
     assert_eq!(stale_resurrection, ApplyOutcome::Stale);
-    assert_eq!(store.get("actor:1").await.unwrap(), None);
+    assert_eq!(store.get("actor:1").unwrap(), None);
 }
 
 #[tokio::test]
@@ -119,7 +119,7 @@ async fn a_newer_set_revives_a_tombstoned_record() {
         .await
         .unwrap();
     assert_eq!(
-        store.get("actor:1").await.unwrap(),
+        store.get("actor:1").unwrap(),
         Some(serde_json::json!({"v": 30}))
     );
 }
@@ -142,13 +142,13 @@ async fn the_store_transaction_is_atomic() {
         .await
         .unwrap();
     assert!(!response.take_errors().is_empty());
-    assert_eq!(store.get("actor:atomic").await.unwrap(), None);
+    assert_eq!(store.get("actor:atomic").unwrap(), None);
 }
 
 #[tokio::test]
 async fn get_of_a_missing_record_is_none() {
     let store = cache().await;
-    assert_eq!(store.get("actor:missing").await.unwrap(), None);
+    assert_eq!(store.get("actor:missing").unwrap(), None);
 }
 
 #[tokio::test]
@@ -174,14 +174,14 @@ async fn import_applies_records_with_the_merge() {
             deleted: true,
         },
     ];
-    store.import(&records).await.unwrap();
+    store.import(&records).unwrap();
     // Within one payload the convergent merge keeps the newest version.
     assert_eq!(
-        store.get("actor:1").await.unwrap(),
+        store.get("actor:1").unwrap(),
         Some(serde_json::json!({"v": 9}))
     );
     // A tombstone in the payload stays a tombstone.
-    assert_eq!(store.get("actor:2").await.unwrap(), None);
+    assert_eq!(store.get("actor:2").unwrap(), None);
     // A live write older than an imported tombstone never revives it.
     let outcome = store
         .apply(&tx(1, "t1", vec![op("actor:2", OperationAction::Set, 6)]))
@@ -202,9 +202,9 @@ async fn the_persistent_cache_survives_a_reopen() {
             .unwrap();
     }
     let reopened = RecordCache::open_at(&dir).await.unwrap();
-    assert_eq!(reopened.applied().await.unwrap(), Some(1));
+    assert_eq!(reopened.applied().unwrap(), Some(1));
     assert_eq!(
-        reopened.get("actor:1").await.unwrap(),
+        reopened.get("actor:1").unwrap(),
         Some(serde_json::json!({"v": 100}))
     );
     // A replay after the reopen still carries no effect.
@@ -218,11 +218,11 @@ async fn the_persistent_cache_survives_a_reopen() {
 #[tokio::test]
 async fn the_heartbeat_lives_in_its_own_namespace() {
     let store = cache().await;
-    store.write_heartbeat().await.unwrap();
+    store.write_heartbeat().unwrap();
     // The record data namespace holds no heartbeat rows.
-    assert!(store.list().await.unwrap().is_empty());
+    assert!(store.list().unwrap().is_empty());
     // The heartbeat namespace holds the row.
-    let heartbeat = store.heartbeat_client().await.unwrap();
+    let heartbeat = store.heartbeat_client().unwrap();
     let mut response = heartbeat.query("SELECT VALUE at FROM heartbeat;").await.unwrap();
     let rows: Vec<serde_json::Value> = response.take(0).unwrap();
     assert_eq!(rows.len(), 1);
@@ -242,7 +242,7 @@ async fn listings_skip_tombstones_and_carry_the_values() {
         .apply(&tx(2, "t2", vec![op("actor:2", OperationAction::Delete, 30)]))
         .await
         .unwrap();
-    let listed = store.list().await.unwrap();
+    let listed = store.list().unwrap();
     assert_eq!(
         listed.get("actor:1"),
         Some(&serde_json::json!({"v": 10}))
@@ -280,7 +280,7 @@ async fn an_equal_version_tie_settles_on_the_larger_transaction_ulid() {
     for order in [[&smaller, &larger], [&larger, &smaller]] {
         let store = converge(order[0], order[1]).await;
         assert_eq!(
-            store.get("actor:1").await.unwrap(),
+            store.get("actor:1").unwrap(),
             Some(serde_json::json!({"winner": "larger"}))
         );
     }
@@ -290,7 +290,7 @@ async fn an_equal_version_tie_settles_on_the_larger_transaction_ulid() {
     let outcome = store.apply(&smaller).await.unwrap();
     assert_eq!(outcome, ApplyOutcome::Stale);
     assert_eq!(
-        store.get("actor:1").await.unwrap(),
+        store.get("actor:1").unwrap(),
         Some(serde_json::json!({"winner": "larger"}))
     );
 }
@@ -301,7 +301,7 @@ async fn an_equal_version_delete_with_a_larger_ulid_wins_and_blocks() {
     let delete = tx(2, ULID_NEWER, vec![marked_op(OperationAction::Delete, 1_000, "delete")]);
     for order in [[&set, &delete], [&delete, &set]] {
         let store = converge(order[0], order[1]).await;
-        assert_eq!(store.get("actor:1").await.unwrap(), None);
+        assert_eq!(store.get("actor:1").unwrap(), None);
     }
 }
 
@@ -312,7 +312,7 @@ async fn an_equal_version_set_with_a_larger_ulid_revives_a_tombstone() {
     for order in [[&delete, &set], [&set, &delete]] {
         let store = converge(order[0], order[1]).await;
         assert_eq!(
-            store.get("actor:1").await.unwrap(),
+            store.get("actor:1").unwrap(),
             Some(serde_json::json!({"winner": "revived"}))
         );
     }
@@ -325,7 +325,7 @@ async fn a_higher_nanosecond_version_outranks_a_larger_ulid() {
     for order in [[&higher_ns, &larger_ulid], [&larger_ulid, &higher_ns]] {
         let store = converge(order[0], order[1]).await;
         assert_eq!(
-            store.get("actor:1").await.unwrap(),
+            store.get("actor:1").unwrap(),
             Some(serde_json::json!({"winner": "higher-ns"}))
         );
     }
