@@ -55,12 +55,15 @@ work item. A missing, skipped, cancelled or failing check blocks completion. Kee
 the item open on any discrepancy. Re-run on the final commit before release.
 See ../COPYBARA-PLAN.md for the observable storage contract.
 
-Status 2026-12-22: storage-path wiring of `edge-store`, `edge-sync` and `edge-query`
-into `edge-pdp` is implemented and review-gated on `feat/wiring-040` through
-`0d2ecb0` (independent review verdicts on record; `cargo test -p edge-pdp` 23/23, clippy
-`-D warnings` clean; close-path handles bundled per ADR-009). Remaining for the
-S3 gate: sync-mode wiring completion (ITEM-041), the storage acceptance dispatch
-of this section (ITEM-042) and `vanguard check execution-plan --strict --run-bindings`.
+Status 2026-12-23: storage-path wiring of `edge-store`, `edge-sync` and `edge-query`
+into `edge-pdp` is implemented, review-gated and merged to `main` through `274f1b5`
+(ITEM-041, ITEM-042 closed). ITEM-056 remediation round 2 is complete: bounded storage
+close with a dedicated engine task runtime (`274f1b5`) and restored stale-limit readiness
+drop (`3957784`, both independently review-approved). Independent verification at
+`3957784` default stack: edge-health 17/17, storage_live 10/10 including `index_lifecycle`
+unfiltered, boot_persistence 1/1, edge-sync 79 passed/1 ignored, clippy `-D warnings`
+clean across the five store-adjacent crates. Remaining for the S3 gate: the storage
+acceptance dispatch of this section and `vanguard check execution-plan --strict --run-bindings`.
 
 ## 3. Dependency graph (`blocked_by`) and stage gates
 
