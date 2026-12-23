@@ -15,22 +15,36 @@
 // unwraps), not test assertions.
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
+pub mod archive;
+pub mod bundle;
 pub mod coldstart;
 pub mod detector;
+pub mod hub;
 pub mod import;
 pub mod ingest;
+pub mod leaf;
 pub mod offline;
 pub mod rebuild;
 pub mod retention;
+pub mod signup;
 pub mod source;
 pub mod types;
 
+pub use archive::{ingest_archive, is_zstd_archive, SnapshotStorage};
+pub use bundle::BootstrapCredsBundle;
 pub use coldstart::{
     assemble, parse_envelope, payload_sha256, verify_payload, SnapshotChunk, SnapshotEnvelope,
 };
 pub use detector::{detect, Gap, GapDetector};
+pub use hub::{
+    classify_leafz, offline_verdict, probe_leaf_link, run_pipeline, run_signup_phase,
+    GateSet, HubPipelineConfig, HubReporter, LeafLink, ServedState, SignupPhase,
+    DEFAULT_LEAFZ_POLL, GATING_COMPONENTS, HUB_COMPONENTS, LOCAL_COMPONENTS,
+    MONITOR_PROBE_TIMEOUT,
+};
 pub use import::{SnapshotImporter, SnapshotManifest};
 pub use ingest::{ChangeApplier, IngestSummary, Ingestor};
+pub use leaf::{leaf_config, leaf_creds_file, write_leaf_config, write_leaf_creds};
 pub use offline::{
     evaluate_offline_start, ActiveMarker, FreshMarker, OfflineInput, OfflineVerdict,
     ReconnectBackoff, ServeCap, SignupRecord, StopReason, HEAL_INACTIVITY, HEAL_WARM_WINDOW,
@@ -40,6 +54,9 @@ pub use rebuild::{
     RebuildOutcome, RebuildReporter,
 };
 pub use retention::{Retention, RetentionView, WalPurge};
+pub use signup::{
+    probe_hub, HubAddress, HubReachability, SignupClient, SignupOutcome, HUB_PROBE_TIMEOUT,
+};
 pub use source::{ChangeSource, MemorySource};
 pub use types::{
     ApplyOutcome, ChangeOperation, ChangeTransaction, OperationAction, SyncError, TransactionId,

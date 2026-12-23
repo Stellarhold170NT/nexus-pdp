@@ -87,6 +87,9 @@ pub enum SyncError {
     Snapshot(String),
     /// Retention could not reclaim changes.
     Retention(String),
+    /// The hub-dependent pipeline failed: the bootstrap bundle, the signup
+    /// round trip, or the leaf-link configuration (CONTRACT §7.3).
+    Hub(String),
     /// Local I/O failed.
     Io(String),
 }
@@ -105,6 +108,7 @@ impl core::fmt::Display for SyncError {
             ),
             SyncError::Snapshot(msg) => write!(f, "snapshot error: {msg}"),
             SyncError::Retention(msg) => write!(f, "retention error: {msg}"),
+            SyncError::Hub(msg) => write!(f, "hub error: {msg}"),
             SyncError::Io(msg) => write!(f, "i/o error: {msg}"),
         }
     }

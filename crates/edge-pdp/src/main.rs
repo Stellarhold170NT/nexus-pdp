@@ -18,6 +18,7 @@ use edge_config::{Config, ConfigError};
 use edge_health::{Component, ComponentStatus, HealthState};
 use edge_health::health_router;
 use edge_supervisor::{ChildSpec, Supervisor, SupervisorOptions};
+use edge_sync::GateSet;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -201,26 +202,27 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     // query-loopback, and bundle-server components are never faked — the
     // embedded database and the two loopback servers above run for real
     // in both modes.
-    let supervisor = if options.dev_fake_data_plane {
-        Supervisor::fake_healthy(&state);
-        for component in [
-            Component::HubLink,
-            Component::WalMirror,
-            Component::KvSource,
-            Component::PolicyFilesSource,
-            Component::PolicyDataSource,
-        ] {
-            state.set_component(component, ComponentStatus::Up);
-        }
-        None
-    } else {
-        let specs = vec![ChildSpec::opa(&config), ChildSpec::nats(&config)];
-        Some(Supervisor::start(
-            Arc::clone(&state),
-            specs,
-            supervisor_options(&config),
-        ))
-    };
+    //
+    // The real mode establishes the identity first (CONTRACT §7.3): the
+    // bootstrap bundle inside `PDP_API_KEY` decides the leaf credentials
+    // and the signup. A bundle that fails validation is a configuration
+    // error — the reference refuses the boot with exit code 1. The leaf
+    // credentials and the leafnodes config ride the runtime directory
+    // (CONTRACT §5.2) and reach the nats child through `--config`
+    // appended at this wiring site: the sync path owns the leaf
+    // credentials (edge-supervisor spec.rs).
+    let (hub_supervisor, hub_task, gate_rx, stop_rx) =
+        match boot_hub_side(&config, &state, Arc::clone(&store), options.dev_fake_data_plane).await
+        {
+            Ok(handles) => handles,
+            Err(err) => {
+                tracing::error!("configuration error: establish identity: {err}");
+                state.set_shutting_down();
+                shutdown_storage(Arc::clone(&store), heartbeat).await;
+                shutdown_health(&health_close_tx, &mut health_task).await;
+                return ExitCode::from(1);
+            }
+        };
 
     // The close-path handles: everything the ADR-008 shutdown order
     // drives once the cold start ends. Bundled as one unit so the close
@@ -229,24 +231,37 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         store,
         heartbeat,
         loopbacks,
-        supervisor,
+        supervisor: hub_supervisor,
+        hub_task,
         health_close_tx,
         health_task,
     };
 
     // Port 7000 opens only once every gating component this binary wires —
-    // the supervised children, the embedded database, and the two loopback
-    // servers behind OPA — reports up; before that, connections are
-    // refused. The hub-dependent sync-path components join the gate when
-    // their wiring lands, at which point the gate is the full readiness
-    // verdict (R2). A termination signal during cold start follows the
-    // same shutdown order without ever opening the port, and a start
-    // whose gate never opens exits with code 1 at the startup readiness
-    // deadline (CONTRACT §7.3).
+    // the supervised children, the hub-dependent sync-path components, the
+    // embedded database, and the two loopback servers behind OPA — reports
+    // up; before that, connections are refused. An offline serve (the hub
+    // unreachable, the volume qualified, CONTRACT §7.3) drops the
+    // hub-dependent components from the gate. A termination signal during
+    // cold start follows the same shutdown order without ever opening the
+    // port, a hub stop (the serve cap, CONTRACT §7.4) and a start whose
+    // gate never opens exit with code 1 at the startup readiness deadline
+    // (CONTRACT §7.3).
     let readiness_deadline = boot_readiness_deadline(&config);
-    match wait_for_cold_start(&state, signal_rx.clone(), readiness_deadline).await {
+    match wait_for_cold_start(
+        &state,
+        signal_rx.clone(),
+        stop_rx.clone(),
+        gate_rx,
+        readiness_deadline,
+    )
+    .await
+    {
         ColdStart::Terminated => {
             return cold_start_shutdown(&state, handles, ExitCode::SUCCESS).await;
+        }
+        ColdStart::HubStopped => {
+            return cold_start_shutdown(&state, handles, ExitCode::from(1)).await;
         }
         ColdStart::DeadlineElapsed => {
             tracing::error!(
@@ -258,7 +273,200 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         ColdStart::Ready => {}
     }
 
-    serve_public(state, &config, signal_rx, handles).await
+    serve_public(state, &config, signal_rx, stop_rx, handles).await
+}
+
+/// Boots the hub-dependent path in real mode: the identity bundle, the
+/// leaf-link wiring of the nats child, and the pipeline task (CONTRACT
+/// §7.3). Returns the pipeline task with the watch surfaces the
+/// cold-start gate and the serve loop consume. Errors here are
+/// configuration errors: the boot is refused before any child runs.
+async fn boot_hub(
+    config: &Config,
+    state: &Arc<HealthState>,
+    store: Arc<edge_store::EdgeStore>,
+) -> Result<
+    (
+        Supervisor,
+        tokio::task::JoinHandle<()>,
+        watch::Receiver<GateSet>,
+        watch::Receiver<bool>,
+    ),
+    String,
+> {
+    let api_key = config.credentials.api_key.as_ref().ok_or_else(|| {
+        "the real data plane requires the PDP_API_KEY bootstrap bundle".to_string()
+    })?;
+    let bundle = edge_sync::BootstrapCredsBundle::decode(api_key.expose())
+        .map_err(|e| e.to_string())?;
+    let environment = bundle.env_hex().map_err(|e| e.to_string())?;
+    tracing::info!(
+        environment = %environment,
+        hub = %bundle.nats_url,
+        "the bootstrap bundle establishes the served identity"
+    );
+
+    // The leaf credentials and the leafnodes config ride the runtime
+    // directory; the config file names the creds path only, so no
+    // credential material lands in the child's arguments (CONTRACT §5.2).
+    let creds_path = edge_sync::write_leaf_creds(&config.storage.runtime_dir, &bundle)
+        .map_err(|e| e.to_string())?;
+    let leaf_config_path =
+        edge_sync::write_leaf_config(&config.storage.runtime_dir, &bundle, &creds_path)
+            .map_err(|e| e.to_string())?;
+
+    // The served-generation state the offline verdict compares the ACTIVE
+    // marker against (CONTRACT §7.3): the store just opened, so this is
+    // what the volume actually serves.
+    let served = match (
+        edge_store::markers::read_active(&config.storage.db_path),
+        store.generation().await,
+        store.covered_through().await,
+    ) {
+        (Ok(Some(active)), Some(generation), covered_through) => {
+            Some(edge_sync::ServedState {
+                generation,
+                marker_position: active.position,
+                covered_through: covered_through.unwrap_or(0),
+            })
+        }
+        _ => None,
+    };
+    let fresh_at_millis = edge_store::markers::read_fresh(&config.storage.db_path)
+        .map_err(|e| e.to_string())?
+        .map(|fresh| fresh.at_millis);
+
+    let pipeline_config = edge_sync::HubPipelineConfig {
+        bundle,
+        backend_url: config.credentials.backend_url.clone(),
+        monitor_port: config.storage.nats_monitor_port,
+        leafz_poll: config
+            .inventory
+            .leafz_poll
+            .filter(|poll| !poll.is_zero())
+            .unwrap_or(edge_sync::DEFAULT_LEAFZ_POLL),
+        data_dir: config.storage.data_dir.clone(),
+        signup_max_age: config.offline.signup_record_max_age,
+        max_stale: config.offline.max_stale,
+        served,
+        fresh_at_millis,
+    };
+
+    // The nats child receives the leafnodes config through `--config`
+    // appended at this wiring site (the sync path owns the leaf link,
+    // edge-supervisor spec.rs); the CLI flags the spec carries keep
+    // precedence over the config file for the ports.
+    let mut nats_spec = ChildSpec::nats(config);
+    nats_spec.args.push("--config".to_string());
+    nats_spec
+        .args
+        .push(leaf_config_path.display().to_string());
+    let specs = vec![ChildSpec::opa(config), nats_spec];
+    let supervisor = Supervisor::start(Arc::clone(state), specs, supervisor_options(config));
+
+    // The pipeline: signup once, then the leafz poll loop (CONTRACT
+    // §7.3). The reporter maps onto the health state, the gate watch, and
+    // the stop signal (the serve cap, CONTRACT §7.4).
+    let (gate_tx, gate_rx) = watch::channel(GateSet::Online);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let reporter = HubHealthReporter {
+        state: Arc::clone(state),
+        gate_tx,
+        stop_tx,
+    };
+    let task = tokio::spawn(async move {
+        if let Err(err) = edge_sync::run_pipeline(&pipeline_config, &reporter).await {
+            tracing::error!("the hub pipeline stopped: {err}");
+        }
+    });
+    Ok((supervisor, task, gate_rx, stop_rx))
+}
+
+/// The supervised children: the development flag skips the spawn and
+/// stands in the hub-dependent pipeline components so the wiring runs
+/// without a control plane (IMAGE-FOOTPRINT §6.7); the embedded-db,
+/// query-loopback, and bundle-server components are never faked — the
+/// embedded database and the two loopback servers run for real in both
+/// modes.
+///
+/// The real mode establishes the identity first (CONTRACT §7.3): the
+/// bootstrap bundle inside `PDP_API_KEY` decides the leaf credentials
+/// and the signup. A bundle that fails validation is a configuration
+/// error — the reference refuses the boot with exit code 1. The leaf
+/// credentials and the leafnodes config ride the runtime directory
+/// (CONTRACT §5.2) and reach the nats child through `--config`
+/// appended at the wiring site: the sync path owns the leaf
+/// credentials (edge-supervisor spec.rs).
+///
+/// # Errors
+/// Returns the identity-establishment error of [`boot_hub`] for the
+/// caller's fatal close path.
+async fn boot_hub_side(
+    config: &Config,
+    state: &Arc<HealthState>,
+    store: Arc<edge_store::EdgeStore>,
+    dev_fake_data_plane: bool,
+) -> Result<
+    (
+        Option<Supervisor>,
+        Option<tokio::task::JoinHandle<()>>,
+        watch::Receiver<GateSet>,
+        watch::Receiver<bool>,
+    ),
+    String,
+> {
+    if dev_fake_data_plane {
+        Supervisor::fake_healthy(state);
+        for component in edge_sync::HUB_COMPONENTS {
+            state.set_component(component, ComponentStatus::Up);
+        }
+        Ok((
+            None,
+            None,
+            watch::channel(GateSet::Offline).1,
+            watch::channel(false).1,
+        ))
+    } else {
+        boot_hub(config, state, store)
+            .await
+            .map(|(supervisor, task, gate_rx, stop_rx)| {
+                (Some(supervisor), Some(task), gate_rx, stop_rx)
+            })
+    }
+}
+
+/// The pipeline reporter: component statuses onto the health state, the
+/// gate set onto the cold-start gate, and a stop reason onto the ADR-008
+/// shutdown signal (CONTRACT §7.3, §7.4).
+struct HubHealthReporter {
+    state: Arc<HealthState>,
+    gate_tx: watch::Sender<GateSet>,
+    stop_tx: watch::Sender<bool>,
+}
+
+impl edge_sync::HubReporter for HubHealthReporter {
+    fn report(&self, component: Component, status: ComponentStatus) {
+        self.state.set_component(component, status);
+    }
+
+    fn gate(&self, gate: GateSet) {
+        if gate == GateSet::Offline {
+            // The offline serve is stale from the first serve moment
+            // (CONTRACT §7.3): the episode starts here.
+            self.state.begin_stale_episode();
+        } else {
+            // Back online: the stale episode ends (CONTRACT §7.5: INFO
+            // "no longer serving stale" territory); a later link loss
+            // reopens it through the component transition.
+            self.state.end_stale_episode();
+        }
+        let _ = self.gate_tx.send(gate);
+    }
+
+    fn stop(&self, reason: &str) {
+        tracing::error!("{reason}");
+        let _ = self.stop_tx.send(true);
+    }
 }
 
 /// Binds the health port 7001 and serves it until the close signal fires.
@@ -297,6 +505,9 @@ struct ClosePathHandles {
     heartbeat: tokio::task::JoinHandle<()>,
     loopbacks: loopback::LoopbackHandles,
     supervisor: Option<Supervisor>,
+    /// The hub pipeline task; aborted with the close path (ADR-008: the
+    /// sync path stops with the serving surface).
+    hub_task: Option<tokio::task::JoinHandle<()>>,
     health_close_tx: watch::Sender<bool>,
     health_task: tokio::task::JoinHandle<()>,
 }
@@ -310,6 +521,7 @@ async fn serve_public(
     state: Arc<HealthState>,
     config: &Config,
     signal_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
     mut handles: ClosePathHandles,
 ) -> ExitCode {
     let public_addr = SocketAddr::from(([0, 0, 0, 0], config.storage.public_port));
@@ -341,7 +553,13 @@ async fn serve_public(
     // its crate; served decisions report into the health state for the
     // serving-stale tolerance.
 
-    signal_wait(signal_rx).await;
+    // The serve loop ends on the termination signal or on a hub stop (the
+    // offline serve cap, CONTRACT §7.4): the hub stop runs the same
+    // ADR-008 order and exits with code 1.
+    let exit = tokio::select! {
+        () = signal_wait(signal_rx) => ExitCode::SUCCESS,
+        () = stop_wait(stop_rx) => ExitCode::from(1),
+    };
 
     state.set_shutting_down();
     let _ = public_close_tx.send(true);
@@ -359,10 +577,13 @@ async fn serve_public(
         supervisor.terminate().await;
     }
     handles.loopbacks.close().await;
+    if let Some(task) = handles.hub_task {
+        task.abort();
+    }
     shutdown_storage(handles.store, handles.heartbeat).await;
     shutdown_health(&handles.health_close_tx, &mut handles.health_task).await;
 
-    ExitCode::SUCCESS
+    exit
 }
 
 /// Closes the storage layer inside the ADR-008 shutdown order: the
@@ -399,6 +620,9 @@ async fn cold_start_shutdown(
         supervisor.terminate().await;
     }
     handles.loopbacks.close().await;
+    if let Some(task) = handles.hub_task {
+        task.abort();
+    }
     shutdown_storage(handles.store, handles.heartbeat).await;
     shutdown_health(&handles.health_close_tx, &mut handles.health_task).await;
     exit
@@ -417,49 +641,56 @@ fn boot_readiness_deadline(config: &Config) -> Duration {
         ))
 }
 
-/// The gating components the cold-start gate waits for: the supervised
-/// children, the embedded database, and the two loopback servers behind
-/// OPA — every component this binary wires. The hub-dependent sync-path
-/// components join the gate as their wiring lands; /ready keeps mirroring
-/// the full readiness verdict.
-const COLD_START_GATE: [Component; 5] = [
-    Component::Opa,
-    Component::NatsLeaf,
-    Component::EmbeddedDb,
-    Component::QueryLoopback,
-    Component::BundleServer,
-];
-
 /// How the cold start ended.
+///
+/// The gating components the cold-start gate waits for follow the hub
+/// pipeline's gate set (CONTRACT §7.3): all ten in an online start, the
+/// five local components in an offline serve (edge-sync
+/// `GATING_COMPONENTS`/`LOCAL_COMPONENTS`).
 enum ColdStart {
-    /// The supervised children report up: port 7000 may open.
+    /// Every gated component reports up: port 7000 may open.
     Ready,
-    /// A termination signal arrived before the children came up.
+    /// A termination signal arrived before the gate opened.
     Terminated,
-    /// The startup readiness deadline elapsed without the children coming
-    /// up (CONTRACT §7.3): exit with code 1.
+    /// The hub pipeline requested the stop (the offline serve cap,
+    /// CONTRACT §7.4): exit with code 1.
+    HubStopped,
+    /// The startup readiness deadline elapsed without the gate opening
+    /// (CONTRACT §7.3): exit with code 1.
     DeadlineElapsed,
 }
 
-/// Waits for the supervised children to come up, a termination signal, or
-/// the startup readiness deadline, whichever comes first.
+/// Waits for the cold-start gate to open, a termination signal, a hub
+/// stop, or the startup readiness deadline, whichever comes first.
 async fn wait_for_cold_start(
     state: &HealthState,
     signal_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
+    gate_rx: watch::Receiver<GateSet>,
     deadline: Duration,
 ) -> ColdStart {
     tokio::select! {
         () = signal_wait(signal_rx) => ColdStart::Terminated,
-        up = wait_for_children_up(state, deadline) => {
+        () = stop_wait(stop_rx) => ColdStart::HubStopped,
+        up = wait_for_gate(state, gate_rx, deadline) => {
             if up { ColdStart::Ready } else { ColdStart::DeadlineElapsed }
         }
     }
 }
 
-/// Whether every component of the cold-start gate reports up.
-fn cold_start_gate_open(state: &HealthState) -> bool {
+async fn stop_wait(mut rx: watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            // The sender went away without a stop: never stop on that.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Whether every component of the current gate set reports up.
+fn cold_start_gate_open(state: &HealthState, gate: GateSet) -> bool {
     let report = state.health_report();
-    COLD_START_GATE.iter().all(|component| {
+    gate.components().iter().all(|component| {
         report
             .components
             .iter()
@@ -468,16 +699,22 @@ fn cold_start_gate_open(state: &HealthState) -> bool {
 }
 
 /// Waits for the cold-start gate to open, answering `false` at the
-/// deadline.
-async fn wait_for_children_up(state: &HealthState, deadline: Duration) -> bool {
+/// deadline. The gate set follows the pipeline: an offline serve drops
+/// the hub-dependent components from the gate (CONTRACT §7.3).
+async fn wait_for_gate(
+    state: &HealthState,
+    mut gate_rx: watch::Receiver<GateSet>,
+    deadline: Duration,
+) -> bool {
     let expires = tokio::time::sleep(deadline);
     tokio::pin!(expires);
     loop {
-        if cold_start_gate_open(state) {
+        if cold_start_gate_open(state, gate_rx.borrow().clone()) {
             return true;
         }
         tokio::select! {
             () = &mut expires => return false,
+            _ = gate_rx.changed() => {}
             () = tokio::time::sleep(Duration::from_millis(200)) => {}
         }
     }
@@ -514,6 +751,7 @@ async fn wait_for_termination() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use edge_sync::HubReporter as _;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().copied().map(str::to_string).collect()
@@ -637,7 +875,14 @@ mod tests {
         let (signal_tx, signal_rx) = watch::channel(false);
         let _ = signal_tx.send(true);
         assert!(matches!(
-            wait_for_cold_start(&state, signal_rx, Duration::from_secs(5)).await,
+            wait_for_cold_start(
+                &state,
+                signal_rx,
+                watch::channel(false).1,
+                watch::channel(GateSet::Online).1,
+                Duration::from_secs(5)
+            )
+            .await,
             ColdStart::Terminated
         ));
     }
@@ -645,27 +890,97 @@ mod tests {
     #[tokio::test]
     async fn the_cold_start_wait_reports_the_deadline_when_never_ready() {
         let state = HealthState::new(None);
-        let (_signal_tx, signal_rx) = watch::channel(false);
         assert!(matches!(
-            wait_for_cold_start(&state, signal_rx, Duration::from_millis(50)).await,
+            wait_for_cold_start(
+                &state,
+                watch::channel(false).1,
+                watch::channel(false).1,
+                watch::channel(GateSet::Online).1,
+                Duration::from_millis(50)
+            )
+            .await,
             ColdStart::DeadlineElapsed
         ));
     }
 
     #[tokio::test]
-    async fn the_cold_start_gate_opens_when_the_children_the_store_and_the_loopbacks_report_up() {
+    async fn the_cold_start_wait_reports_a_hub_stop_with_code_one_semantics() {
         let state = HealthState::new(None);
-        for component in COLD_START_GATE {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let _ = stop_tx.send(true);
+        assert!(matches!(
+            wait_for_cold_start(
+                &state,
+                watch::channel(false).1,
+                stop_rx,
+                watch::channel(GateSet::Online).1,
+                Duration::from_secs(5)
+            )
+            .await,
+            ColdStart::HubStopped
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_online_gate_opens_only_when_all_ten_components_report_up() {
+        let state = HealthState::new(None);
+        // The five local components alone do not open the online gate.
+        for component in edge_sync::LOCAL_COMPONENTS {
             state.set_component(component, ComponentStatus::Up);
         }
-        assert!(wait_for_children_up(&state, Duration::from_secs(5)).await);
+        assert!(!wait_for_gate(
+            &state,
+            watch::channel(GateSet::Online).1,
+            Duration::from_millis(80)
+        )
+        .await);
+        // The five hub-dependent components complete it.
+        for component in edge_sync::HUB_COMPONENTS {
+            state.set_component(component, ComponentStatus::Up);
+        }
+        assert!(wait_for_gate(
+            &state,
+            watch::channel(GateSet::Online).1,
+            Duration::from_secs(5)
+        )
+        .await);
+    }
+
+    #[tokio::test]
+    async fn the_offline_gate_opens_on_the_local_components_and_follows_the_pipeline_gate_set() {
+        let state = HealthState::new(None);
+        for component in edge_sync::LOCAL_COMPONENTS {
+            state.set_component(component, ComponentStatus::Up);
+        }
+        let (gate_tx, gate_rx) = watch::channel(GateSet::Online);
+        // The online gate stays closed while the hub components are down.
+        assert!(!wait_for_gate(
+            &state,
+            gate_rx.clone(),
+            Duration::from_millis(80)
+        )
+        .await);
+        // The pipeline drops to the offline gate set: the same local five
+        // now open the gate (CONTRACT §7.3).
+        let _ = gate_tx.send(GateSet::Offline);
+        assert!(wait_for_gate(
+            &state,
+            gate_rx,
+            Duration::from_secs(5)
+        )
+        .await);
     }
 
     #[tokio::test]
     async fn the_cold_start_gate_stays_closed_until_every_supervised_child_is_up() {
         let state = HealthState::new(None);
         state.set_component(Component::Opa, ComponentStatus::Up);
-        assert!(!wait_for_children_up(&state, Duration::from_millis(50)).await);
+        assert!(!wait_for_gate(
+            &state,
+            watch::channel(GateSet::Offline).1,
+            Duration::from_millis(50)
+        )
+        .await);
     }
 
     #[tokio::test]
@@ -673,7 +988,12 @@ mod tests {
         let state = HealthState::new(None);
         state.set_component(Component::Opa, ComponentStatus::Up);
         state.set_component(Component::NatsLeaf, ComponentStatus::Up);
-        assert!(!wait_for_children_up(&state, Duration::from_millis(50)).await);
+        assert!(!wait_for_gate(
+            &state,
+            watch::channel(GateSet::Offline).1,
+            Duration::from_millis(50)
+        )
+        .await);
     }
 
     #[tokio::test]
@@ -687,12 +1007,53 @@ mod tests {
         ] {
             state.set_component(component, ComponentStatus::Up);
         }
-        assert!(!wait_for_children_up(&state, Duration::from_millis(50)).await);
+        assert!(!wait_for_gate(
+            &state,
+            watch::channel(GateSet::Offline).1,
+            Duration::from_millis(50)
+        )
+        .await);
     }
 
     #[tokio::test]
     async fn the_cold_start_gate_answers_false_at_the_deadline() {
         let state = HealthState::new(None);
-        assert!(!wait_for_children_up(&state, Duration::from_millis(50)).await);
+        assert!(!wait_for_gate(
+            &state,
+            watch::channel(GateSet::Online).1,
+            Duration::from_millis(50)
+        )
+        .await);
+    }
+
+    #[tokio::test]
+    async fn the_hub_reporter_maps_onto_the_health_state_the_gate_and_the_stop_signal() {
+        let state = Arc::new(HealthState::new(None));
+        let (gate_tx, mut gate_rx) = watch::channel(GateSet::Online);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let reporter = HubHealthReporter {
+            state: Arc::clone(&state),
+            gate_tx,
+            stop_tx,
+        };
+        reporter.report(Component::HubLink, ComponentStatus::Up);
+        assert_eq!(
+            state
+                .health_report()
+                .components
+                .iter()
+                .find(|c| c.name == Component::HubLink.name())
+                .map(|c| c.status),
+            Some(ComponentStatus::Up)
+        );
+        reporter.gate(GateSet::Offline);
+        assert!(matches!(
+            gate_rx.borrow_and_update().clone(),
+            GateSet::Offline
+        ));
+        // The offline gate set begins the stale episode (CONTRACT §7.3).
+        assert!(state.detail_report().stale_on.is_some());
+        reporter.stop("this edge booted offline and has not caught up with the hub since");
+        assert!(*stop_rx.borrow_and_update());
     }
 }

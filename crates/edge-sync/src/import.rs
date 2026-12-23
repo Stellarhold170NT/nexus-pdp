@@ -16,9 +16,11 @@ use crate::types::SyncError;
 
 /// The manifest of a snapshot archive (CONTRACT §8): the description the
 /// control plane publishes beside the chunk messages. The field names and
-/// shapes follow the captured `LOCAL_SNAP` manifest; fields this path does
-/// not consume (`env_hex`, `unpacked_bytes`, `entry_count`, `storage`,
-/// `migration_version`) are ignored, so a newer manifest still parses.
+/// shapes follow the captured `LOCAL_SNAP` manifest. The
+/// `schema_version: 2` fields the current hub exports (`unpacked_bytes`,
+/// `entry_count`, `storage`, `migration_version`, COMPAT-MATRIX §3.1) are
+/// carried and validated by the archive path
+/// ([`crate::archive`]); a v1 manifest without them still parses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotManifest {
     /// The archive schema the hub exported; informational — the payload
@@ -38,6 +40,20 @@ pub struct SnapshotManifest {
     pub total_bytes: u64,
     /// The SHA-256 of the assembled payload, lowercase hex.
     pub sha256: String,
+    /// The byte size of the archive once decompressed (`schema_version` 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpacked_bytes: Option<u64>,
+    /// The member count the hub exported (`schema_version` 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_count: Option<u64>,
+    /// The embedded migration level of the snapshot (`schema_version` 2;
+    /// `6` on the current hub).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_version: Option<u64>,
+    /// The engine and version that wrote the snapshot (`schema_version` 2;
+    /// `surrealkv`/`4.0.1` on the current hub).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<crate::archive::SnapshotStorage>,
 }
 
 /// One cold-start import (CONTRACT §8): the manifest plus its chunk
@@ -112,16 +128,9 @@ impl<B: GenerationBuilder + ?Sized, S: GenerationSwapper + ?Sized> SnapshotImpor
         // The digest gates the parse: an archive that fails it is never
         // looked at as a snapshot (CONTRACT §8).
         verify_payload(&payload, &manifest.sha256)?;
-        let envelope = parse_envelope(&payload)?;
-        if envelope.position != manifest.wal_seq {
-            return Err(SyncError::Snapshot(format!(
-                "the manifest covers position {}, the snapshot carries {}",
-                manifest.wal_seq, envelope.position
-            )));
-        }
-        // The pass re-checks the digest and re-parses the envelope as its
-        // own gate; the reuse keeps one build-and-swap path, one reporting
-        // shape, and the served generation untouched on every failure.
+        // A schema_version 2 archive arrives as a zstd-compressed tar; the
+        // v1 form is the JSON envelope. The gate follows the payload, not
+        // the manifest label (COMPAT-MATRIX §3.1).
         let pass = RebuildOrchestrator::new(
             self.builder.clone(),
             self.swapper.clone(),
@@ -129,7 +138,21 @@ impl<B: GenerationBuilder + ?Sized, S: GenerationSwapper + ?Sized> SnapshotImpor
             Some(manifest.sha256.clone()),
             self.db_path_on_own_volume,
         );
-        pass.run_once(&payload).await
+        if crate::archive::is_zstd_archive(&payload) {
+            let envelope = crate::archive::ingest_archive(manifest, &payload)?;
+            return pass.run_envelope(&envelope, payload.len() as u64).await;
+        }
+        let envelope = parse_envelope(&payload)?;
+        if envelope.position != manifest.wal_seq {
+            return Err(SyncError::Snapshot(format!(
+                "the manifest covers position {}, the snapshot carries {}",
+                manifest.wal_seq, envelope.position
+            )));
+        }
+        // The pass consumes the parsed envelope; the digest check already
+        // ran above, and one build-and-swap path keeps one reporting
+        // shape with the served generation untouched on every failure.
+        pass.run_envelope(&envelope, payload.len() as u64).await
     }
 }
 

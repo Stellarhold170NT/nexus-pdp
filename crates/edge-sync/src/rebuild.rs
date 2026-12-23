@@ -155,7 +155,23 @@ impl<B: GenerationBuilder + ?Sized, S: GenerationSwapper + ?Sized> RebuildOrches
             Ok(envelope) => envelope,
             Err(e) => return self.fail(e),
         };
-        let required = required_free_bytes(payload.len() as u64, self.db_path_on_own_volume);
+        self.run_envelope(&envelope, payload.len() as u64).await
+    }
+
+    /// One rebuild pass from a parsed envelope. The importer calls this
+    /// directly: a `schema_version 2` archive is parsed by the archive
+    /// path before the build-and-swap pass runs, and the headroom gate
+    /// still keys on the wire size the snapshot cost (CONTRACT §8).
+    ///
+    /// # Errors
+    /// Returns the builder or swapper error of the failed pass; the served
+    /// generation stays untouched.
+    pub async fn run_envelope(
+        &self,
+        envelope: &SnapshotEnvelope,
+        payload_len: u64,
+    ) -> Result<RebuildOutcome, SyncError> {
+        let required = required_free_bytes(payload_len, self.db_path_on_own_volume);
         let free = match self.builder.free_bytes() {
             Ok(free) => free,
             Err(e) => return self.fail(e),
@@ -183,7 +199,7 @@ impl<B: GenerationBuilder + ?Sized, S: GenerationSwapper + ?Sized> RebuildOrches
             rebuilding: true,
             ..RebuildDetail::default()
         });
-        let built = self.builder.build(&envelope).await;
+        let built = self.builder.build(envelope).await;
         let generation = match built {
             Ok(generation) => generation,
             Err(e) => return self.fail(e),
