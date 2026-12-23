@@ -181,10 +181,6 @@ mod forward_plane {
             })
             .collect();
 
-        if facts_scope_unknown(&path, &state.project, &state.environment) {
-            return forward_error_answer(ForwardError::ProjectUnavailable);
-        }
-
         let outbound = match plan_forward(
             &method,
             &path,
@@ -200,6 +196,15 @@ mod forward_plane {
             Ok(ForwardPlan::Local) => return StatusCode::NOT_FOUND.into_response(),
             Err(error) => return forward_error_answer(error),
         };
+
+        // The `/facts` families substitute the served identity; before the
+        // PDP knows it, they answer PROJECT_UNAVAILABLE and forward nothing
+        // (CONTRACT §4). `/cloud` needs no identity. The route-map errors
+        // above are about the request itself and win over the readiness of
+        // the identity.
+        if facts_scope_unknown(&path, &state.project, &state.environment) {
+            return forward_error_answer(ForwardError::ProjectUnavailable);
+        }
 
         // The in-flight cap: over 64 concurrent forwards the answer is
         // `503 PROXY_BUSY` and nothing is sent (CONTRACT §4). The permit
@@ -416,11 +421,11 @@ mod forward_plane {
 
         #[tokio::test]
         async fn cloud_routes_do_not_need_the_identity() {
-            // `/cloud` plans an outbound request even without the served
-            // identity; the answer here is the upstream being unreachable
-            // (the default target is not serving), which proves the plane
-            // got past the identity gate.
-            let router = plane(&config(&[]));
+            // `/cloud` plans and executes an outbound request even without
+            // the served identity: against a dead loopback target the
+            // answer is API_UNREACHABLE, which proves the plane attempted
+            // the hop instead of refusing it for the missing identity.
+            let router = plane(&config(&[("PDP_BACKEND_URL", "http://127.0.0.1:9")]));
             let response = answer(router, "GET", "/cloud/services", Some("nexus-key")).await;
             assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
             let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
