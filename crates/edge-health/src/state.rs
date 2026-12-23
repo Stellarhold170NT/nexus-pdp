@@ -424,9 +424,19 @@ impl HealthState {
         inner.stale_anchor.map(wall_seconds_since)
     }
 
+    /// Whether the stale episode has run past `max_stale`. The elapsed
+    /// duration is compared at full resolution: truncating it to whole
+    /// seconds first would never pass a sub-second limit, so a zero limit
+    /// (the no-tolerance setting) would not fire while the episode is
+    /// still under a second old.
     fn stale_limit_exceeded(inner: &Inner, max_stale: Option<Duration>) -> bool {
         match (inner.stale_anchor, max_stale) {
-            (Some(anchor), Some(limit)) => wall_seconds_since(anchor) > limit.as_secs(),
+            (Some(anchor), Some(limit)) => SystemTime::now()
+                .duration_since(anchor)
+                .map(|elapsed| elapsed > limit)
+                // A moment ahead of the container clock (CONTRACT §7.3)
+                // counts as no staleness yet.
+                .unwrap_or(false),
             _ => false,
         }
     }
