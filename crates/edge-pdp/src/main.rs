@@ -22,6 +22,708 @@ use edge_sync::GateSet;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+mod forward_plane {
+    //! The forwarding plane of port 7000 (CONTRACT §4): the `/cloud/{path}`,
+    //! `/facts/{path}`, and `/v2/facts/{project}/{environment}/{path}` hop
+    //! families toward the Permit API. The route map, the outbound reshaping,
+    //! and the response shaping are the `edge-forward` logic; this module
+    //! mounts them as bearer-guarded routes and executes the hop.
+    //!
+    //! The plane adds no cold-start gate component (CONTRACT §6): it runs
+    //! inside this binary with no supervised child behind it, so the ten
+    //! gating components (`nats_leaf` … `bundle_server`) are unchanged and
+    //! port 7000 opens for the whole surface at once.
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::extract::{DefaultBodyLimit, Request, State};
+    use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+    use axum::http::{Method, StatusCode};
+    use axum::middleware::{self, Next};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::any;
+    use axum::Router;
+    use edge_config::Config;
+    use edge_forward::forward::{
+        plan_forward, shape_response_headers, ForwardError, ForwardPlan, OutboundRequest,
+        API_TIMEOUT_SECS, MAX_BODY_BYTES, MAX_INFLIGHT_REQUESTS,
+    };
+    use edge_health::BearerVerifier;
+    use tokio::sync::Semaphore;
+
+    /// The plane's shared state: the outbound client, the bearer verifier
+    /// over the Nexus PDP API key, the forward target with the served
+    /// identity, and the in-flight cap.
+    pub(crate) struct ForwardState {
+        http: reqwest::Client,
+        verifier: Arc<dyn BearerVerifier>,
+        api_url: Option<String>,
+        project: String,
+        environment: String,
+        inflight: Arc<Semaphore>,
+    }
+
+    impl ForwardState {
+        /// Builds the plane from the configuration: the forward target is
+        /// `PDP_BACKEND_URL` (CONTRACT §5.1), the served identity is the
+        /// active credential scope (`PDP_ACTIVE_PROJECT`, `PDP_ACTIVE_ENV`)
+        /// the store markers carry, and the verifier is the constant-time
+        /// check over the Nexus PDP API key (CONTRACT §2, R5).
+        ///
+        /// # Errors
+        /// Returns the outbound client build failure (a TLS stack that
+        /// cannot start) — the caller refuses the boot.
+        pub(crate) fn from_config(config: &Config) -> Result<Self, String> {
+            // A proxy does not follow redirects: the Permit API's answer,
+            // redirects included, belongs to the client (CONTRACT §4).
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|err| err.to_string())?;
+            Ok(Self {
+                http,
+                verifier: crate::wiring::bearer_verifier(config),
+                api_url: Some(config.credentials.backend_url.clone()),
+                project: config.credentials.active_project.clone().unwrap_or_default(),
+                environment: config.credentials.active_env.clone().unwrap_or_default(),
+                inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS)),
+            })
+        }
+    }
+
+    /// The forwarding routes, merged beside the health and decision
+    /// endpoints (ARCH-BLUEPRINT §3). All patterns of the three route
+    /// families land in one handler that reads the raw request path, so the
+    /// route map's escape checks see the encoded form.
+    pub(crate) fn forward_router(state: Arc<ForwardState>) -> Router {
+        Router::new()
+            .route("/cloud", any(forward_hop))
+            .route("/cloud/{*path}", any(forward_hop))
+            .route("/facts", any(forward_hop))
+            .route("/facts/{*path}", any(forward_hop))
+            .route("/v2/facts", any(forward_hop))
+            .route("/v2/facts/{project}", any(forward_hop))
+            .route("/v2/facts/{project}/{environment}", any(forward_hop))
+            .route(
+                "/v2/facts/{project}/{environment}/{*path}",
+                any(forward_hop),
+            )
+            .layer(middleware::from_fn_with_state(
+                Arc::clone(&state),
+                require_forward_bearer,
+            ))
+            .layer(DefaultBodyLimit::disable())
+            .with_state(state)
+    }
+
+    /// The bearer gate of the forwarded routes (R6): without the expected
+    /// Nexus PDP API key the answer is 401 with no body and nothing is
+    /// forwarded — the check runs before the body is read.
+    async fn require_forward_bearer(
+        State(state): State<Arc<ForwardState>>,
+        request: Request,
+        next: Next,
+    ) -> Response {
+        let presented = request
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(bearer_token);
+        if presented.is_some_and(|token| state.verifier.verify(token)) {
+            next.run(request).await
+        } else {
+            StatusCode::UNAUTHORIZED.into_response()
+        }
+    }
+
+    /// Splits `Bearer <token>` / `bearer <token>`; any other scheme or
+    /// capitalization carries no token (CONTRACT §2, [A9]).
+    fn bearer_token(value: &str) -> Option<&str> {
+        let (scheme, rest) = value.split_once(' ')?;
+        if scheme != "Bearer" && scheme != "bearer" {
+            return None;
+        }
+        let token = rest.trim();
+        if token.is_empty() {
+            None
+        } else {
+            Some(token)
+        }
+    }
+
+    /// Whether the request path belongs to a family whose target embeds the
+    /// served identity, and the identity is not known: `/facts` before the
+    /// project is read answers `503 PROJECT_UNAVAILABLE` and forwards
+    /// nothing (CONTRACT §4). `/cloud` needs no identity.
+    fn facts_scope_unknown(path: &str, project: &str, environment: &str) -> bool {
+        let needs_identity = path == "/facts"
+            || path.starts_with("/facts/")
+            || path == "/v2/facts"
+            || path.starts_with("/v2/facts/");
+        needs_identity && (project.is_empty() || environment.is_empty())
+    }
+
+    /// One hop: resolve the route, cap the in-flight count, read the body
+    /// under its 10 MiB limit, and answer with the Permit API's own response
+    /// minus its hop-by-hop headers (CONTRACT §4).
+    async fn forward_hop(State(state): State<Arc<ForwardState>>, request: Request) -> Response {
+        let method = request.method().as_str().to_string();
+        let path = request.uri().path().to_string();
+        let query = request.uri().query().map(str::to_string);
+        let headers: Vec<(String, String)> = request
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                let value = value.to_str().ok()?;
+                Some((name.as_str().to_string(), value.to_string()))
+            })
+            .collect();
+
+        if facts_scope_unknown(&path, &state.project, &state.environment) {
+            return forward_error_answer(ForwardError::ProjectUnavailable);
+        }
+
+        let outbound = match plan_forward(
+            &method,
+            &path,
+            query.as_deref(),
+            &headers,
+            state.api_url.as_deref(),
+            &state.project,
+            &state.environment,
+        ) {
+            Ok(ForwardPlan::Outbound(outbound)) => outbound,
+            // Only `/sdk` plans local and no `/sdk` route is mounted here;
+            // a local plan inside the forward router is unreachable.
+            Ok(ForwardPlan::Local) => return StatusCode::NOT_FOUND.into_response(),
+            Err(error) => return forward_error_answer(error),
+        };
+
+        // The in-flight cap: over 64 concurrent forwards the answer is
+        // `503 PROXY_BUSY` and nothing is sent (CONTRACT §4). The permit
+        // lives until the hop ends.
+        let _permit = match state.inflight.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return forward_error_answer(ForwardError::ProxyBusy),
+        };
+
+        let request_id = outbound
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+
+        // The forwarded body is capped at 10 MiB: a larger body answers
+        // `413 BODY_TOO_LARGE` and is not forwarded (CONTRACT §4).
+        let body = match axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES).await {
+            Ok(body) => body,
+            Err(_) => return forward_error_answer(ForwardError::BodyTooLarge),
+        };
+
+        forward_outbound(&state, &outbound, body, &request_id).await
+    }
+
+    /// Executes the reshaped request and shapes the answer. The 75-second
+    /// deadline covers the time until the Permit API starts its answer
+    /// (`send` resolves once the answer's headers exist); the body then
+    /// streams without the deadline, like the reference's passthrough.
+    async fn forward_outbound(
+        state: &ForwardState,
+        outbound: &OutboundRequest,
+        body: axum::body::Bytes,
+        request_id: &str,
+    ) -> Response {
+        let method = match Method::from_bytes(outbound.method.as_bytes()) {
+            Ok(method) => method,
+            Err(_) => return forward_error_answer(ForwardError::MethodNotAllowed),
+        };
+        let mut request = state.http.request(method, &outbound.url);
+        for (name, value) in &outbound.headers {
+            request = request.header(name, value);
+        }
+        request = request.body(body);
+
+        let sent =
+            tokio::time::timeout(Duration::from_secs(API_TIMEOUT_SECS), request.send()).await;
+        let response = match sent {
+            Ok(Ok(response)) => response,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "the Permit API is unreachable");
+                return forward_error_answer(ForwardError::ApiUnreachable);
+            }
+            Err(_) => return forward_error_answer(ForwardError::ApiTimeout),
+        };
+
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                let value = value.to_str().ok()?;
+                Some((name.as_str().to_string(), value.to_string()))
+            })
+            .collect();
+        let shaped = shape_response_headers(&headers, request_id);
+        let mut answer = Response::builder().status(response.status());
+        for (name, value) in shaped {
+            answer = answer.header(name, value);
+        }
+        match answer.body(Body::from_stream(response.bytes_stream())) {
+            Ok(answer) => answer,
+            Err(err) => {
+                tracing::error!("the forwarded answer could not be shaped: {err}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    }
+
+    /// The self-answered forward error (CONTRACT §4): the mapped status
+    /// with the JSON `error_code`/`message` body, except the method answer
+    /// which has no body.
+    fn forward_error_answer(error: ForwardError) -> Response {
+        let status =
+            StatusCode::from_u16(error.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        match error.json_body() {
+            Some(body) => (status, [(CONTENT_TYPE, "application/json")], body).into_response(),
+            None => status.into_response(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::Arc as StdArc;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Mutex;
+        use tower::ServiceExt;
+
+        use super::*;
+
+        fn config(vars: &[(&str, &str)]) -> Config {
+            let mut env = edge_config::EnvMap::default();
+            env.0.insert("PDP_API_KEY".to_string(), "nexus-key".to_string());
+            for (name, value) in vars {
+                env.0.insert((*name).to_string(), (*value).to_string());
+            }
+            edge_config::Config::load(&mut env, || Some(8 * 1024 * 1024 * 1024)).unwrap()
+        }
+
+        fn plane(config: &Config) -> Router {
+            forward_router(Arc::new(ForwardState::from_config(config).unwrap()))
+        }
+
+        async fn answer(
+            router: Router,
+            method: &str,
+            path: &str,
+            bearer: Option<&str>,
+        ) -> axum::http::Response<Body> {
+            let mut builder = axum::http::Request::builder()
+                .method(method)
+                .uri(path);
+            if let Some(token) = bearer {
+                builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+            }
+            router
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn forwarded_routes_answer_401_with_no_body_without_a_bearer() {
+            let router = plane(&config(&[]));
+            for (method, path) in [
+                ("POST", "/facts/users"),
+                ("PUT", "/facts/users/u1"),
+                ("GET", "/v2/facts/p/e/role_assignments"),
+                ("GET", "/cloud/services"),
+            ] {
+                let response = answer(router.clone(), method, path, None).await;
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+                let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+                assert!(bytes.is_empty(), "{method} {path} must answer 401 with no body");
+            }
+        }
+
+        #[tokio::test]
+        async fn forwarded_routes_reject_other_schemes_and_wrong_keys() {
+            let router = plane(&config(&[]));
+            for header in ["Basic nexus-key", "BEARER nexus-key", "Bearer wrong"] {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("GET")
+                            .uri("/facts/users")
+                            .header(AUTHORIZATION, header)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{header}");
+            }
+        }
+
+        #[tokio::test]
+        async fn unsupported_methods_answer_405_with_no_body_after_the_bearer() {
+            let router = plane(&config(&[]));
+            let response = answer(router, "TRACE", "/facts/users", Some("nexus-key")).await;
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+            assert!(bytes.is_empty(), "the 405 answer has no body");
+        }
+
+        #[tokio::test]
+        async fn paths_that_escape_the_route_answer_400_path_outside_route() {
+            let router = plane(&config(&[]));
+            for path in ["/cloud/../secret", "/facts/a%2Fb", "/v2/facts/p/../x"] {
+                let response = answer(router.clone(), "GET", path, Some("nexus-key")).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+                let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                    serde_json::json!({
+                        "error_code": "PATH_OUTSIDE_ROUTE",
+                        "message": "request path escapes its route"
+                    })
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn facts_before_the_identity_answers_503_project_unavailable() {
+            // No `PDP_ACTIVE_PROJECT` / `PDP_ACTIVE_ENV`: the served
+            // identity is not known, so the `/facts` families answer
+            // PROJECT_UNAVAILABLE and forward nothing (CONTRACT §4).
+            let router = plane(&config(&[]));
+            for path in ["/facts/users", "/v2/facts/other/env2/users"] {
+                let response = answer(router.clone(), "POST", path, Some("nexus-key")).await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+                let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                    serde_json::json!({
+                        "error_code": "PROJECT_UNAVAILABLE",
+                        "message": "the project is not available yet"
+                    })
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn cloud_routes_do_not_need_the_identity() {
+            // `/cloud` plans an outbound request even without the served
+            // identity; the answer here is the upstream being unreachable
+            // (the default target is not serving), which proves the plane
+            // got past the identity gate.
+            let router = plane(&config(&[]));
+            let response = answer(router, "GET", "/cloud/services", Some("nexus-key")).await;
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({
+                    "error_code": "API_UNREACHABLE",
+                    "message": "the Permit API is unreachable"
+                })
+            );
+        }
+
+        #[tokio::test]
+        async fn without_a_forward_target_the_answer_is_503_api_url_unknown() {
+            // The 0.8.5+ situation: no target named until the control plane
+            // names one; the PDP answers 503 and sends nothing (CONTRACT §4).
+            let config = config(&[
+                ("PDP_ACTIVE_PROJECT", "acme"),
+                ("PDP_ACTIVE_ENV", "prod"),
+            ]);
+            let state = ForwardState {
+                http: reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .unwrap(),
+                verifier: crate::wiring::bearer_verifier(&config),
+                api_url: None,
+                project: "acme".to_string(),
+                environment: "prod".to_string(),
+                inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS)),
+            };
+            let response = answer(
+                forward_router(Arc::new(state)),
+                "GET",
+                "/facts/users",
+                Some("nexus-key"),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({
+                    "error_code": "API_URL_UNKNOWN",
+                    "message": "no forward target is named"
+                })
+            );
+        }
+
+        #[tokio::test]
+        async fn over_the_body_limit_answers_413_body_too_large() {
+            let router = plane(&config(&[
+                ("PDP_ACTIVE_PROJECT", "acme"),
+                ("PDP_ACTIVE_ENV", "prod"),
+                ("PDP_BACKEND_URL", "http://127.0.0.1:9"),
+            ]));
+            let body = vec![b'x'; MAX_BODY_BYTES + 1];
+            let response = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/facts/users")
+                        .header(AUTHORIZATION, "Bearer nexus-key")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                serde_json::json!({
+                    "error_code": "BODY_TOO_LARGE",
+                    "message": "request body exceeds 10 MiB"
+                })
+            );
+        }
+
+        /// One captured upstream hop: the raw request head and body.
+        struct CapturedHop {
+            request_line: String,
+            raw: String,
+        }
+
+        /// Reads one HTTP/1.1 request from the mock upstream: the head up
+        /// to the blank line, then the `content-length` body.
+        async fn read_hop(socket: &mut tokio::net::TcpStream) -> CapturedHop {
+            let mut buffer = Vec::new();
+            let mut chunk = [0u8; 2048];
+            let head_end = loop {
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "the client closed before the request head");
+                buffer.extend_from_slice(&chunk[..read]);
+                if let Some(position) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break position;
+                }
+            };
+            let head = String::from_utf8_lossy(&buffer[..head_end]).to_string();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            let body_start = head_end + 4;
+            while buffer.len() < body_start + content_length {
+                let read = socket.read(&mut chunk).await.unwrap();
+                assert!(read > 0, "the client closed before the request body");
+                buffer.extend_from_slice(&chunk[..read]);
+            }
+            CapturedHop {
+                request_line: head.lines().next().unwrap_or_default().to_string(),
+                raw: String::from_utf8_lossy(&buffer).to_string(),
+            }
+        }
+
+        /// Answers one upstream hop like a Permit API stub: 200 with a
+        /// JSON body, a passthrough header, and no `X-Request-ID` (the PDP
+        /// adds its own).
+        async fn answer_hop(socket: &mut tokio::net::TcpStream) {
+            const BODY: &str = "{\"faceted\":1}";
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 x-backend-id: up1\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{BODY}",
+                BODY.len(),
+            );
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+        }
+
+        /// The integration surface: the real router served on a loopback
+        /// port, with the forward target pointing at the mock plane above.
+        struct LivePlane {
+            pdp_addr: std::net::SocketAddr,
+            captures: StdArc<Mutex<Vec<CapturedHop>>>,
+            server: tokio::task::JoinHandle<()>,
+            mock: tokio::task::JoinHandle<()>,
+        }
+
+        async fn boot_live_plane(hops: usize) -> LivePlane {
+            let upstream = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let upstream_addr = upstream.local_addr().unwrap();
+            let captures: StdArc<Mutex<Vec<CapturedHop>>> = StdArc::default();
+            let mock = tokio::spawn({
+                let captures = StdArc::clone(&captures);
+                async move {
+                    for _ in 0..hops {
+                        let (mut socket, _) = upstream.accept().await.unwrap();
+                        captures.lock().await.push(read_hop(&mut socket).await);
+                        answer_hop(&mut socket).await;
+                    }
+                }
+            });
+
+            let mut env = edge_config::EnvMap::default();
+            env.0.insert("PDP_API_KEY".to_string(), "nexus-key".to_string());
+            env.0.insert(
+                "PDP_BACKEND_URL".to_string(),
+                format!("http://{upstream_addr}"),
+            );
+            env.0.insert("PDP_ACTIVE_PROJECT".to_string(), "acme".to_string());
+            env.0.insert("PDP_ACTIVE_ENV".to_string(), "prod".to_string());
+            let config =
+                edge_config::Config::load(&mut env, || Some(8 * 1024 * 1024 * 1024)).unwrap();
+            let state = Arc::new(edge_health::HealthState::new(None));
+            let forward = ForwardState::from_config(&config).unwrap();
+            let router = crate::wiring::public_router(Arc::clone(&state), &config)
+                .merge(forward_router(Arc::new(forward)));
+            let pdp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let pdp_addr = pdp.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(pdp, router).await;
+            });
+            LivePlane {
+                pdp_addr,
+                captures,
+                server,
+                mock,
+            }
+        }
+
+        fn client() -> reqwest::Client {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn the_loopback_api_serves_a_real_facts_upsert_through_the_plane() {
+            let plane = boot_live_plane(3).await;
+            let http = client();
+            let base = format!("http://{}", plane.pdp_addr);
+
+            // A real fact upsert with the bearer: the PDP forwards to the
+            // substituted facts target and answers with the backend's own
+            // response, shaped (2xx passthrough; `X-Request-ID` added when
+            // the backend carried none).
+            let response = http
+                .post(format!("{base}/facts/users"))
+                .header(AUTHORIZATION, "Bearer nexus-key")
+                .header(CONTENT_TYPE, "application/json")
+                .header("cookie", "steal=me")
+                .body(r#"{"email":"u@example.io","roles":["admin"]}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let headers = response.headers().clone();
+            assert_eq!(response.text().await.unwrap(), "{\"faceted\":1}");
+            assert_eq!(headers.get("x-backend-id").unwrap(), "up1");
+            let request_id = headers.get("x-request-id").unwrap().to_str().unwrap();
+            assert_eq!(request_id.len(), 32);
+
+            // The hop the backend saw: only `Authorization` and
+            // `Content-Type` ride along besides the generated request id,
+            // toward the substituted `/v2/facts/{project}/{environment}`
+            // target; the cookie never leaves the PDP.
+            let hops = plane.captures.lock().await;
+            let upsert = &hops[0];
+            assert_eq!(
+                upsert.request_line,
+                "POST /v2/facts/acme/prod/users HTTP/1.1"
+            );
+            assert!(upsert.raw.contains("authorization: Bearer nexus-key"));
+            assert!(upsert.raw.contains("content-type: application/json"));
+            assert!(upsert.raw.contains("email"));
+            assert!(!upsert.raw.contains("cookie"), "cookies are not forwarded");
+            drop(hops);
+
+            // The `/v2/facts/{proj}/{env}` form substitutes the PDP's own
+            // project and environment for whatever the URL carries.
+            let response = http
+                .get(format!("{base}/v2/facts/other/env2/role_assignments"))
+                .header(AUTHORIZATION, "Bearer nexus-key")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            // The `/cloud/{path}` passthrough maps onto the `/v1` family.
+            let response = http
+                .get(format!("{base}/cloud/services?page=2"))
+                .header(AUTHORIZATION, "Bearer nexus-key")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let hops = plane.captures.lock().await;
+            assert_eq!(hops.len(), 3);
+            assert_eq!(
+                hops[1].request_line,
+                "GET /v2/facts/acme/prod/role_assignments HTTP/1.1"
+            );
+            assert_eq!(
+                hops[2].request_line,
+                "GET /v1/services?page=2 HTTP/1.1"
+            );
+            drop(hops);
+
+            plane.server.abort();
+            plane.mock.abort();
+        }
+
+        #[tokio::test]
+        async fn the_loopback_api_answers_401_with_no_body_without_a_bearer() {
+            // The mock never accepts a connection: a bearer-less upsert
+            // must be refused before anything is forwarded.
+            let plane = boot_live_plane(0).await;
+            let http = client();
+            let base = format!("http://{}", plane.pdp_addr);
+
+            let response = http
+                .post(format!("{base}/facts/users"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(r#"{"email":"u@example.io"}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401);
+            assert!(
+                response.text().await.unwrap().is_empty(),
+                "forwarded routes answer 401 with no body (R6)"
+            );
+            assert!(plane.captures.lock().await.is_empty());
+
+            let response = http
+                .get(format!("{base}/cloud/services"))
+                .header(AUTHORIZATION, "Bearer wrong")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 401);
+
+            plane.server.abort();
+            plane.mock.abort();
+        }
+    }
+}
+
 mod loopback;
 mod storage;
 mod wiring;
@@ -558,7 +1260,21 @@ async fn serve_public(
         }
     };
     let (public_close_tx, mut public_close_rx) = watch::channel(false);
-    let public_router = wiring::public_router(Arc::clone(&state), config);
+    // The forwarding plane (CONTRACT §4) merges beside the health and
+    // decision endpoints, bearer-guarded over the same Nexus PDP API key
+    // (R5, R6). It adds no cold-start gate component (CONTRACT §6): the
+    // plane runs inside this binary with no supervised child behind it, so
+    // the ten gating components are unchanged and port 7000 opens for the
+    // whole surface at once.
+    let forward = forward_plane::ForwardState::from_config(config);
+    let public_router = match forward {
+        Ok(forward) => wiring::public_router(Arc::clone(&state), config)
+            .merge(forward_plane::forward_router(Arc::new(forward))),
+        Err(err) => {
+            tracing::error!("failed to build the forwarding plane: {err}");
+            return cold_start_shutdown(&state, handles, ExitCode::from(1)).await;
+        }
+    };
     let mut public_task = tokio::spawn(async move {
         if let Err(err) = axum::serve(public_listener, public_router)
             .with_graceful_shutdown(async move {
@@ -574,9 +1290,9 @@ async fn serve_public(
         "the public port is open after the supervised children report up"
     );
 
-    // The forwarding routes mount here once the forward client lands with
-    // its crate; served decisions report into the health state for the
-    // serving-stale tolerance.
+    // Served decisions report into the health state for the serving-stale
+    // tolerance; the forwarding plane above shares the same serve loop and
+    // drain budget.
 
     // The serve loop ends on the termination signal or on a hub stop (the
     // offline serve cap, CONTRACT §7.4): the hub stop runs the same

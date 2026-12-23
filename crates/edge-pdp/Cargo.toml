@@ -13,11 +13,20 @@ axum.workspace = true
 edge-auth.workspace = true
 edge-authz.workspace = true
 edge-config.workspace = true
+edge-forward.workspace = true
 edge-health.workspace = true
 edge-query.workspace = true
 edge-store.workspace = true
 edge-supervisor.workspace = true
 edge-sync.workspace = true
+# The forward hop toward the Permit API (CONTRACT section 4): rustls like the
+# sync path's hub client, streaming so the backend answer passes through.
+reqwest = { version = "0.13", default-features = false, features = [
+    "http2",
+    "rustls",
+    "rustls-native-certs",
+    "stream",
+] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
