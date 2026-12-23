@@ -373,6 +373,7 @@ async fn boot_hub(
         state: Arc::clone(state),
         gate_tx,
         stop_tx,
+        fresh_anchor: fresh_at_millis,
     };
     let task = tokio::spawn(async move {
         if let Err(err) = edge_sync::run_pipeline(&pipeline_config, &reporter).await {
@@ -442,6 +443,17 @@ struct HubHealthReporter {
     state: Arc<HealthState>,
     gate_tx: watch::Sender<GateSet>,
     stop_tx: watch::Sender<bool>,
+    /// The `FRESH` time of the served data (CONTRACT §7.3): an offline
+    /// start's stale episode begins there, not at the boot moment.
+    fresh_anchor: Option<i64>,
+}
+
+/// The wall-clock moment `millis` since the Unix epoch names.
+fn unix_millis_to_system_time(millis: i64) -> std::time::SystemTime {
+    let Ok(millis) = u64::try_from(millis.max(0)) else {
+        return std::time::UNIX_EPOCH;
+    };
+    std::time::UNIX_EPOCH + Duration::from_millis(millis)
 }
 
 impl edge_sync::HubReporter for HubHealthReporter {
@@ -450,15 +462,28 @@ impl edge_sync::HubReporter for HubHealthReporter {
     }
 
     fn gate(&self, gate: GateSet) {
-        if gate == GateSet::Offline {
-            // The offline serve is stale from the first serve moment
-            // (CONTRACT §7.3): the episode starts here.
-            self.state.begin_stale_episode();
-        } else {
-            // Back online: the stale episode ends (CONTRACT §7.5: INFO
-            // "no longer serving stale" territory); a later link loss
-            // reopens it through the component transition.
-            self.state.end_stale_episode();
+        match gate {
+            GateSet::Offline => {
+                // The offline serve is stale from the `FRESH` time of the
+                // served data (CONTRACT §7.1: an offline start's episode
+                // begins there), and the hub link reads down with
+                // `"local_only": true` in `/health/detail` (CONTRACT
+                // §7.3).
+                match self.fresh_anchor {
+                    Some(millis) => {
+                        self.state.begin_stale_episode_at(unix_millis_to_system_time(millis))
+                    }
+                    None => self.state.begin_stale_episode(),
+                }
+                self.state.set_hub_local_only(true);
+            }
+            GateSet::Online => {
+                // Back online: the stale episode ends (CONTRACT §7.5: INFO
+                // "no longer serving stale" territory); a later link loss
+                // reopens it through the component transition.
+                self.state.end_stale_episode();
+                self.state.set_hub_local_only(false);
+            }
         }
         let _ = self.gate_tx.send(gate);
     }
@@ -1031,10 +1056,18 @@ mod tests {
         let state = Arc::new(HealthState::new(None));
         let (gate_tx, mut gate_rx) = watch::channel(GateSet::Online);
         let (stop_tx, mut stop_rx) = watch::channel(false);
+        // The served data went FRESH 90 seconds before this boot.
+        let fresh = std::time::SystemTime::now() - Duration::from_secs(90);
+        let fresh_millis = fresh
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .unwrap_or(0);
         let reporter = HubHealthReporter {
             state: Arc::clone(&state),
             gate_tx,
             stop_tx,
+            fresh_anchor: Some(fresh_millis),
         };
         reporter.report(Component::HubLink, ComponentStatus::Up);
         assert_eq!(
@@ -1046,13 +1079,33 @@ mod tests {
                 .map(|c| c.status),
             Some(ComponentStatus::Up)
         );
+        reporter.report(Component::HubLink, ComponentStatus::Down);
         reporter.gate(GateSet::Offline);
         assert!(matches!(
             gate_rx.borrow_and_update().clone(),
             GateSet::Offline
         ));
-        // The offline gate set begins the stale episode (CONTRACT §7.3).
-        assert!(state.detail_report().stale_on.is_some());
+        // The offline gate set anchors the stale episode at the FRESH
+        // time (CONTRACT §7.1) and marks the down hub link local-only in
+        // the detail (CONTRACT §7.3).
+        let detail = state.detail_report();
+        assert_eq!(detail.stale_seconds, Some(90));
+        let hub = detail
+            .components
+            .iter()
+            .find(|c| c.name == Component::HubLink.name())
+            .unwrap();
+        assert_eq!(hub.local_only, Some(true));
+        // Back online: the episode ends and the marker clears.
+        reporter.gate(GateSet::Online);
+        let detail = state.detail_report();
+        assert!(detail.stale_on.is_none());
+        let hub = detail
+            .components
+            .iter()
+            .find(|c| c.name == Component::HubLink.name())
+            .unwrap();
+        assert_eq!(hub.local_only, None);
         reporter.stop("this edge booted offline and has not caught up with the hub since");
         assert!(*stop_rx.borrow_and_update());
     }

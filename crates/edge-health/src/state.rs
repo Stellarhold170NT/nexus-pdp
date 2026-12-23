@@ -177,6 +177,12 @@ pub struct HealthReport {
 pub struct ComponentReport {
     pub name: &'static str,
     pub status: ComponentStatus,
+    /// The offline-start marker of CONTRACT §7.3: the hub link reads down
+    /// with `"local_only": true` while the PDP serves only the local
+    /// volume's data. `/health/detail` carries it for the `hub_link`
+    /// entry; `/health` does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_only: Option<bool>,
 }
 
 /// The `/health/detail` body: staleness fields, child restarts, stream
@@ -221,7 +227,11 @@ pub struct IngestReport {
 struct Inner {
     components: Vec<(Component, ComponentStatus)>,
     served_once: bool,
-    stale_started: Option<Instant>,
+    /// The wall-clock moment the stale episode began (CONTRACT §7.1):
+    /// the first loss of the control plane, or, for an offline start,
+    /// the `FRESH` time of the served data. Wall clock, not a monotonic
+    /// instant, because an offline start's anchor lies in the past.
+    stale_anchor: Option<SystemTime>,
     stale_on: Option<String>,
     shutting_down: bool,
     last_component_change: Instant,
@@ -230,11 +240,26 @@ struct Inner {
     decision_log_shipping: bool,
     write_stall: WriteStall,
     cold_rebuild: ColdRebuild,
+    /// Whether the PDP currently serves only the local volume's data
+    /// after an offline start (CONTRACT §7.3); `/health/detail` marks
+    /// the `hub_link` entry with `"local_only": true` while it reads
+    /// down.
+    hub_local_only: bool,
 }
 
 fn start_episode(inner: &mut Inner) {
-    inner.stale_started = Some(Instant::now());
-    inner.stale_on = Some(rfc3339_now());
+    let anchor = SystemTime::now();
+    inner.stale_anchor = Some(anchor);
+    inner.stale_on = Some(rfc3339(anchor));
+}
+
+/// The whole seconds since `anchor`, clamped at zero: a moment ahead of
+/// the container clock (CONTRACT §7.3) reads as no staleness yet.
+fn wall_seconds_since(anchor: SystemTime) -> u64 {
+    SystemTime::now()
+        .duration_since(anchor)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// The one owner of readiness and staleness (ADR-007). The supervisor, the
@@ -256,7 +281,7 @@ impl HealthState {
                     .map(|c| (*c, ComponentStatus::Down))
                     .collect(),
                 served_once: false,
-                stale_started: None,
+                stale_anchor: None,
                 stale_on: None,
                 shutting_down: false,
                 last_component_change: Instant::now(),
@@ -265,6 +290,7 @@ impl HealthState {
                 decision_log_shipping: false,
                 write_stall: WriteStall::default(),
                 cold_rebuild: ColdRebuild::default(),
+                hub_local_only: false,
             }),
         }
     }
@@ -289,7 +315,7 @@ impl HealthState {
         if inner.served_once
             && was_up
             && component.staleness_tolerable()
-            && inner.stale_started.is_none()
+            && inner.stale_anchor.is_none()
         {
             start_episode(&mut inner);
         }
@@ -305,17 +331,37 @@ impl HealthState {
     /// Starts the stale episode at the first loss of the control plane
     /// (CONTRACT §7.1); later calls inside the same episode change nothing.
     pub fn begin_stale_episode(&self) {
+        self.begin_stale_episode_at(SystemTime::now());
+    }
+
+    /// Starts the stale episode anchored at `anchor` (CONTRACT §7.1): an
+    /// offline start's episode begins at the `FRESH` time of the served
+    /// data, which lies in the past, so `stale_on` and the stale seconds
+    /// count from that moment. Later calls inside the same episode change
+    /// nothing.
+    pub fn begin_stale_episode_at(&self, anchor: SystemTime) {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inner.stale_started.is_none() {
-            start_episode(&mut inner);
+        if inner.stale_anchor.is_none() {
+            inner.stale_anchor = Some(anchor);
+            inner.stale_on = Some(rfc3339(anchor));
         }
     }
 
     /// Ends the stale episode; the PDP is current again.
     pub fn end_stale_episode(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.stale_started = None;
+        inner.stale_anchor = None;
         inner.stale_on = None;
+    }
+
+    /// Reports whether the PDP serves only the local volume's data after
+    /// an offline start (CONTRACT §7.3); `/health/detail` marks the
+    /// `hub_link` entry with `"local_only": true` while it reads down,
+    /// and the offline boot clears the report when the pipeline returns
+    /// to the online gate.
+    pub fn set_hub_local_only(&self, local_only: bool) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.hub_local_only = local_only;
     }
 
     /// Marks the shutdown transition of ADR-008.
@@ -375,14 +421,12 @@ impl HealthState {
     /// (CONTRACT §7.1); the value is not recomputed mid-request.
     pub fn snapshot_stale_seconds(&self) -> Option<u64> {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner
-            .stale_started
-            .map(|started| started.elapsed().as_secs())
+        inner.stale_anchor.map(wall_seconds_since)
     }
 
     fn stale_limit_exceeded(inner: &Inner, max_stale: Option<Duration>) -> bool {
-        match (inner.stale_started, max_stale) {
-            (Some(started), Some(limit)) => started.elapsed() > limit,
+        match (inner.stale_anchor, max_stale) {
+            (Some(anchor), Some(limit)) => wall_seconds_since(anchor) > limit.as_secs(),
             _ => false,
         }
     }
@@ -405,7 +449,7 @@ impl HealthState {
             .map(|(c, _)| *c)
             .collect();
 
-        let stale_active = inner.stale_started.is_some();
+        let stale_active = inner.stale_anchor.is_some();
         let limit_hit = Self::stale_limit_exceeded(inner, self.max_stale);
 
         let state = if rejected {
@@ -468,6 +512,9 @@ impl HealthState {
                 .map(|(c, s)| ComponentReport {
                     name: c.name(),
                     status: *s,
+                    // `/health` carries the status only; the offline-start
+                    // marker belongs to `/health/detail` (CONTRACT §7.3).
+                    local_only: None,
                 })
                 .collect(),
         }
@@ -477,7 +524,7 @@ impl HealthState {
     pub fn detail_report(&self) -> DetailReport {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let verdict = self.evaluate(&inner);
-        let stale_seconds = inner.stale_started.map(|s| s.elapsed().as_secs());
+        let stale_seconds = inner.stale_anchor.map(wall_seconds_since);
         let ingest_up = !inner.write_stall.stalled();
         let ingest = IngestReport {
             up: ingest_up,
@@ -499,6 +546,12 @@ impl HealthState {
                 .map(|(c, s)| ComponentReport {
                     name: c.name(),
                     status: *s,
+                    // The offline-start marker rides the `hub_link` entry
+                    // while it reads down (CONTRACT §7.3).
+                    local_only: (c == &Component::HubLink
+                        && inner.hub_local_only
+                        && *s == ComponentStatus::Down)
+                        .then_some(true),
                 })
                 .collect(),
             children: inner
@@ -518,11 +571,11 @@ impl HealthState {
     }
 }
 
-/// RFC 3339 UTC timestamp for the wall-clock fields of CONTRACT §6
-/// (`stale_on`, `stalled_since`); std has no formatter, so the calendar
+/// RFC 3339 UTC timestamp for the wall-clock fields of CONTRACT §6 and
+/// §7 (`stale_on`, `stalled_since`); std has no formatter, so the calendar
 /// conversion is explicit.
-fn rfc3339_now() -> String {
-    let secs = SystemTime::now()
+fn rfc3339(at: SystemTime) -> String {
+    let secs = at
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
@@ -535,6 +588,10 @@ fn rfc3339_now() -> String {
         (rem % 3_600) / 60,
         rem % 60
     )
+}
+
+fn rfc3339_now() -> String {
+    rfc3339(SystemTime::now())
 }
 
 /// Howard Hinnant's civil-from-days conversion.
@@ -628,6 +685,84 @@ mod tests {
         state.end_stale_episode();
         assert_eq!(state.readiness().state, HealthStateValue::Ready);
         assert_eq!(state.snapshot_stale_seconds(), None);
+    }
+
+    #[test]
+    fn an_offline_start_anchors_the_stale_episode_at_the_fresh_time() {
+        // An offline start's episode begins at the FRESH time of the
+        // served data (CONTRACT §7.1): the anchor lies in the past, and
+        // the stale seconds count from it, not from the boot moment.
+        let state = HealthState::new(None);
+        for c in GATING_COMPONENTS {
+            state.set_component(c, ComponentStatus::Up);
+        }
+        let fresh = SystemTime::now() - Duration::from_secs(90);
+        state.begin_stale_episode_at(fresh);
+        let detail = state.detail_report();
+        assert_eq!(detail.stale_seconds, Some(90));
+        assert_eq!(detail.stale_on.as_deref(), Some(rfc3339(fresh).as_str()));
+        assert_eq!(state.snapshot_stale_seconds(), Some(90));
+        // A later begin inside the same episode changes nothing.
+        state.begin_stale_episode();
+        let detail = state.detail_report();
+        assert_eq!(detail.stale_on.as_deref(), Some(rfc3339(fresh).as_str()));
+        // A FRESH time ahead of the container clock does not count as
+        // staleness (CONTRACT §7.3): the seconds clamp at zero.
+        let state = HealthState::new(None);
+        state.begin_stale_episode_at(SystemTime::now() + Duration::from_secs(600));
+        assert_eq!(state.detail_report().stale_seconds, Some(0));
+    }
+
+    #[test]
+    fn the_detail_report_marks_the_down_hub_link_local_only_while_offline() {
+        // The offline-start observable of CONTRACT §7.3: `hub_link` reads
+        // down with `"local_only": true` in `/health/detail`, the marker
+        // disappears when the link leaves down, and `/health` never
+        // carries it.
+        let state = HealthState::new(None);
+        for c in GATING_COMPONENTS {
+            state.set_component(c, ComponentStatus::Up);
+        }
+        state.set_hub_local_only(true);
+        state.set_component(Component::HubLink, ComponentStatus::Down);
+        let detail = state.detail_report();
+        let hub = detail
+            .components
+            .iter()
+            .find(|c| c.name == "hub_link")
+            .unwrap();
+        assert_eq!(hub.status, ComponentStatus::Down);
+        assert_eq!(hub.local_only, Some(true));
+        // The other entries stay clean, and /health carries no marker.
+        assert!(detail
+            .components
+            .iter()
+            .filter(|c| c.name != "hub_link")
+            .all(|c| c.local_only.is_none()));
+        assert!(state
+            .health_report()
+            .components
+            .iter()
+            .all(|c| c.local_only.is_none()));
+        // A link that left down is not local-only anymore.
+        state.set_component(Component::HubLink, ComponentStatus::Up);
+        let hub = state
+            .detail_report()
+            .components
+            .into_iter()
+            .find(|c| c.name == "hub_link")
+            .unwrap();
+        assert_eq!(hub.local_only, None);
+        // Back online: the offline boot clears the report.
+        state.set_hub_local_only(false);
+        state.set_component(Component::HubLink, ComponentStatus::Down);
+        let hub = state
+            .detail_report()
+            .components
+            .into_iter()
+            .find(|c| c.name == "hub_link")
+            .unwrap();
+        assert_eq!(hub.local_only, None);
     }
 
     #[test]

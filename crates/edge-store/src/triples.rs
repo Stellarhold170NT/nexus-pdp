@@ -64,17 +64,21 @@ impl super::records::RecordCache {
         &self,
         endpoint: &RelationEndpoint,
     ) -> Result<Vec<RelationTriple>, SyncError> {
-        let mut response = self
-            .engine
-            .query(
-                "SELECT VALUE [key, record::id(in), record::id(out)] FROM related \
-                 WHERE (in = type::record($kind, $parts) \
-                     OR out = type::record($kind, $parts)) AND is_deleted = false;",
-            )
-            .bind(("kind", endpoint.kind.as_str()))
-            .bind(("parts", endpoint.id.clone()))
-            .await
-            .map_err(engine_error("the related-edge read failed"))?;
+        let mut response =
+            super::records::poll_on_deep_stack("the related-edge read failed", || {
+                Box::pin(async {
+                    self.engine
+                        .query(
+                            "SELECT VALUE [key, record::id(in), record::id(out)] FROM related \
+                             WHERE (in = type::record($kind, $parts) \
+                                 OR out = type::record($kind, $parts)) AND is_deleted = false;",
+                        )
+                        .bind(("kind", endpoint.kind.as_str()))
+                        .bind(("parts", endpoint.id.clone()))
+                        .await
+                        .map_err(engine_error("the related-edge read failed"))
+                })
+            })?;
         let rows: Vec<Value> = response
             .take(0)
             .map_err(engine_error("the related-edge read failed"))?;
@@ -87,15 +91,18 @@ impl super::records::RecordCache {
     /// # Errors
     /// Returns the error of the fact read.
     pub async fn live_facts(&self, kind: FactKind) -> Result<Vec<FactSnapshot>, SyncError> {
-        let mut response = self
-            .engine
-            .query(
-                "SELECT VALUE [record::id(id), attributes] FROM type::table($table) \
-                 WHERE is_deleted = false ORDER BY id;",
-            )
-            .bind(("table", kind.table()))
-            .await
-            .map_err(engine_error("the live-fact read failed"))?;
+        let mut response = super::records::poll_on_deep_stack("the live-fact read failed", || {
+            Box::pin(async {
+                self.engine
+                    .query(
+                        "SELECT VALUE [record::id(id), attributes] FROM type::table($table) \
+                         WHERE is_deleted = false ORDER BY id;",
+                    )
+                    .bind(("table", kind.table()))
+                    .await
+                    .map_err(engine_error("the live-fact read failed"))
+            })
+        })?;
         let rows: Vec<Value> = response
             .take(0)
             .map_err(engine_error("the live-fact read failed"))?;
@@ -113,13 +120,16 @@ impl super::records::RecordCache {
             "SELECT VALUE [key, record::id(in), record::id(out)] FROM assigned \
              WHERE {side} = type::record($kind, $parts) AND is_deleted = false;"
         );
-        let mut response = self
-            .engine
-            .query(script)
-            .bind(("kind", endpoint.kind.as_str()))
-            .bind(("parts", endpoint.id.clone()))
-            .await
-            .map_err(engine_error("the assigned-edge read failed"))?;
+        let mut response = super::records::poll_on_deep_stack("the assigned-edge read failed", || {
+            Box::pin(async {
+                self.engine
+                    .query(script)
+                    .bind(("kind", endpoint.kind.as_str()))
+                    .bind(("parts", endpoint.id.clone()))
+                    .await
+                    .map_err(engine_error("the assigned-edge read failed"))
+            })
+        })?;
         let rows: Vec<Value> = response
             .take(0)
             .map_err(engine_error("the assigned-edge read failed"))?;

@@ -215,16 +215,19 @@ impl super::records::RecordCache {
         kind: RelationKind,
         edge_id: &[String],
     ) -> Result<Option<RelationEdge>, SyncError> {
-        let mut response = self
-            .engine
-            .query(
-                "SELECT key, is_deleted, last_changed_ns, last_tx_ulid, in, out \
-                 FROM ONLY type::record($kind, $parts);",
-            )
-            .bind(("kind", kind.table()))
-            .bind(("parts", edge_id.to_vec()))
-            .await
-            .map_err(engine_error("the relation read failed"))?;
+        let mut response = super::records::poll_on_deep_stack("the relation read failed", || {
+            Box::pin(async {
+                self.engine
+                    .query(
+                        "SELECT key, is_deleted, last_changed_ns, last_tx_ulid, in, out \
+                         FROM ONLY type::record($kind, $parts);",
+                    )
+                    .bind(("kind", kind.table()))
+                    .bind(("parts", edge_id.to_vec()))
+                    .await
+                    .map_err(engine_error("the relation read failed"))
+            })
+        })?;
         let row: Option<Value> = response
             .take(0)
             .map_err(engine_error("the relation read failed"))?;
@@ -242,21 +245,24 @@ impl super::records::RecordCache {
         alive: bool,
     ) -> Result<(), SyncError> {
         let kind = settlement.kind;
-        let mut response = self
-            .engine
-            .query(WRITE_RELATION)
-            .bind(("kind", kind.table()))
-            .bind(("parts", settlement.edge_id.clone()))
-            .bind(("source_kind", settlement.source.kind.as_str()))
-            .bind(("source_parts", settlement.source.id.clone()))
-            .bind(("target_kind", settlement.target.kind.as_str()))
-            .bind(("target_parts", settlement.target.id.clone()))
-            .bind(("key", settlement.key.as_str()))
-            .bind(("alive", alive))
-            .bind(("ts", settlement.last_changed_ns))
-            .bind(("txid", settlement.last_tx_ulid.as_str()))
-            .await
-            .map_err(engine_error("the relation write failed"))?;
+        let mut response = super::records::poll_on_deep_stack("the relation write failed", || {
+            Box::pin(async {
+                self.engine
+                    .query(WRITE_RELATION)
+                    .bind(("kind", kind.table()))
+                    .bind(("parts", settlement.edge_id.clone()))
+                    .bind(("source_kind", settlement.source.kind.as_str()))
+                    .bind(("source_parts", settlement.source.id.clone()))
+                    .bind(("target_kind", settlement.target.kind.as_str()))
+                    .bind(("target_parts", settlement.target.id.clone()))
+                    .bind(("key", settlement.key.as_str()))
+                    .bind(("alive", alive))
+                    .bind(("ts", settlement.last_changed_ns))
+                    .bind(("txid", settlement.last_tx_ulid.as_str()))
+                    .await
+                    .map_err(engine_error("the relation write failed"))
+            })
+        })?;
         raise_first(&mut response, "the relation write failed")
     }
 }

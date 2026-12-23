@@ -12,6 +12,7 @@
 //! outlives its fact and a recreation of the same key never inherits it.
 
 use edge_sync::types::SyncError;
+use std::future::IntoFuture;
 use surrealdb::types::Value;
 
 /// Which facts table a settlement addresses: the authorization actors or
@@ -107,16 +108,19 @@ impl super::records::RecordCache {
     /// # Errors
     /// Returns the error of the fact read.
     pub async fn fact(&self, kind: FactKind, id: &[String]) -> Result<Option<FactRow>, SyncError> {
-        let mut response = self
-            .engine
-            .query(
-                "SELECT is_deleted, attributes, last_changed_ns, last_tx_ulid \
-                 FROM ONLY type::record($kind, $parts);",
-            )
-            .bind(("kind", kind.table()))
-            .bind(("parts", id.to_vec()))
-            .await
-            .map_err(engine_error("the fact read failed"))?;
+        let mut response = super::records::poll_on_deep_stack("the fact read failed", || {
+            Box::pin(async {
+                self.engine
+                    .query(
+                        "SELECT is_deleted, attributes, last_changed_ns, last_tx_ulid \
+                         FROM ONLY type::record($kind, $parts);",
+                    )
+                    .bind(("kind", kind.table()))
+                    .bind(("parts", id.to_vec()))
+                    .await
+                    .map_err(engine_error("the fact read failed"))
+            })
+        })?;
         let row: Option<Value> = response
             .take(0)
             .map_err(engine_error("the fact read failed"))?;
@@ -160,20 +164,25 @@ impl super::records::RecordCache {
              }}; \
              COMMIT;"
         );
-        let mut query = self
-            .engine
-            .query(&script)
-            .bind(("kind", settlement.kind.table()))
-            .bind(("parts", settlement.id.clone()))
-            .bind(("deleted", deleted))
-            .bind(("ts", settlement.last_changed_ns))
-            .bind(("txid", settlement.last_tx_ulid.as_str()));
-        if let Some(bag) = &settlement.attributes {
-            query = query.bind(("attrs", bag.clone()));
-        }
-        let mut response = query
-            .await
-            .map_err(engine_error("the fact write failed"))?;
+        let mut response =
+            super::records::poll_on_deep_stack("the fact write failed", || {
+                Box::pin(async {
+                    let mut query = self
+                        .engine
+                        .query(&script)
+                        .bind(("kind", settlement.kind.table()))
+                        .bind(("parts", settlement.id.clone()))
+                        .bind(("deleted", deleted))
+                        .bind(("ts", settlement.last_changed_ns))
+                        .bind(("txid", settlement.last_tx_ulid.as_str()));
+                    if let Some(bag) = &settlement.attributes {
+                        query = query.bind(("attrs", bag.clone()));
+                    }
+                    query
+                        .await
+                        .map_err(engine_error("the fact write failed"))
+                })
+            })?;
         raise_first(&mut response, "the fact write failed")
     }
 }

@@ -9,7 +9,7 @@
 //! already-settled transaction has no effect.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -20,6 +20,14 @@ use surrealdb::types::SurrealValue;
 use surrealdb::{IndexedResults, Surreal};
 
 use crate::record_key::RecordKey;
+
+/// The stack one engine open polls on. The embedded engines hand their
+/// open back as one boxed future whose poll nests far deeper than the
+/// default thread stack the runtime and the test runner hand out, and a
+/// poll on such a stack overflows the thread. The engines' own embedded
+/// documentation runs on 10 MiB worker stacks; 16 MiB holds the open with
+/// headroom on top of the frame the poll itself occupies.
+const ENGINE_OPEN_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// The namespace the record cache owns inside the embedded engine. The
 /// heartbeat writer works in its own namespace beside this one (CONTRACT
@@ -85,10 +93,16 @@ impl RecordCache {
     /// Returns the error of the engine open or the namespace
     /// configuration.
     pub async fn open_in_memory() -> Result<Self, SyncError> {
-        let engine = Surreal::new::<Mem>(())
-            .await
-            .map_err(engine_error("the in-memory database did not open"))?;
-        Self::configure(engine).await
+        open_on_deep_stack(
+            async {
+                let engine = Surreal::new::<Mem>(())
+                    .await
+                    .map_err(engine_error("the in-memory database did not open"))?;
+                Self::configure(engine).await
+            },
+            "the in-memory database did not open",
+        )
+        .await
     }
 
     /// Opens a persistent cache over a generation directory.
@@ -97,33 +111,15 @@ impl RecordCache {
     /// Returns the error of the engine open after the bounded lock-retry
     /// window, or of the namespace configuration.
     pub async fn open_at(path: &Path) -> Result<Self, SyncError> {
-        let mut last_err = None;
-        for attempt in 0..20 {
-            match Surreal::new::<SurrealKv>(path).await {
-                Ok(engine) => return Self::configure(engine).await,
-                Err(err) => {
-                    let msg = err.to_string();
-                    let is_lock_race = msg.contains("locked")
-                        || msg.contains("LOCK")
-                        || msg.contains("os error 33")
-                        || msg.contains("Resource temporarily unavailable");
-                    if is_lock_race && attempt < 19 {
-                        last_err = Some(err);
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                        continue;
-                    }
-                    return Err(engine_error(&format!(
-                        "the database at {} did not open",
-                        path.display()
-                    ))(err));
-                }
-            }
-        }
-        Err(SyncError::Apply(format!(
-            "the database at {} did not open: {}",
-            path.display(),
-            last_err.map_or_else(|| "lock timeout".into(), |e| e.to_string())
-        )))
+        let path = path.to_path_buf();
+        open_on_deep_stack(
+            async move {
+                let engine = open_kv_with_lock_retry(path).await?;
+                Self::configure(engine).await
+            },
+            "the persistent database did not open",
+        )
+        .await
     }
 
     async fn configure(engine: Surreal<Db>) -> Result<Self, SyncError> {
@@ -163,15 +159,25 @@ impl RecordCache {
     /// heartbeat table initialization.
     pub async fn heartbeat_client(&self) -> Result<Surreal<Db>, SyncError> {
         let heartbeat = self.engine.clone();
-        heartbeat
-            .use_ns(HEARTBEAT_NAMESPACE)
-            .use_db(HEARTBEAT_DATABASE)
-            .await
-            .map_err(engine_error("the heartbeat namespace did not activate"))?;
-        heartbeat
-            .query("DEFINE TABLE IF NOT EXISTS heartbeat SCHEMALESS;")
-            .await
-            .map_err(engine_error("the heartbeat table did not initialize"))?;
+        poll_on_deep_stack("the heartbeat namespace did not activate", || {
+            Box::pin(async {
+                heartbeat
+                    .use_ns(HEARTBEAT_NAMESPACE)
+                    .use_db(HEARTBEAT_DATABASE)
+                    .await
+                    .map_err(engine_error("the heartbeat namespace did not activate"))
+            })
+        })
+        .map(|_| ())?;
+        poll_on_deep_stack("the heartbeat table did not initialize", || {
+            Box::pin(async {
+                heartbeat
+                    .query("DEFINE TABLE IF NOT EXISTS heartbeat SCHEMALESS;")
+                    .await
+                    .map_err(engine_error("the heartbeat table did not initialize"))
+            })
+        })
+        .map(|_| ())?;
         Ok(heartbeat)
     }
 
@@ -183,11 +189,16 @@ impl RecordCache {
     /// Returns the error of the namespace activation.
     pub async fn facts_client(&self) -> Result<Surreal<Db>, SyncError> {
         let facts = self.engine.clone();
-        facts
-            .use_ns(DATA_NAMESPACE)
-            .use_db(DATA_DATABASE)
-            .await
-            .map_err(engine_error("the database namespace did not activate"))?;
+        poll_on_deep_stack("the database namespace did not activate", || {
+            Box::pin(async {
+                facts
+                    .use_ns(DATA_NAMESPACE)
+                    .use_db(DATA_DATABASE)
+                    .await
+                    .map_err(engine_error("the database namespace did not activate"))
+            })
+        })
+        .map(|_| ())?;
         Ok(facts)
     }
 
@@ -199,13 +210,16 @@ impl RecordCache {
     /// Returns the error of the record read.
     pub async fn get(&self, record: &str) -> Result<Option<serde_json::Value>, SyncError> {
         let key = RecordKey::parse(record).reconstruct();
-        let mut response = self
-            .engine
-            .query("SELECT `value`, deleted FROM type::record($table, $key);")
-            .bind((BIND_TABLE, RECORD_TABLE))
-            .bind((BIND_KEY, key))
-            .await
-            .map_err(engine_error("the record read failed"))?;
+        let mut response = poll_on_deep_stack("the record read failed", || {
+            Box::pin(async {
+                self.engine
+                    .query("SELECT `value`, deleted FROM type::record($table, $key);")
+                    .bind((BIND_TABLE, RECORD_TABLE))
+                    .bind((BIND_KEY, key))
+                    .await
+                    .map_err(engine_error("the record read failed"))
+            })
+        })?;
         let row: Option<RecordRow> = response
             .take(0)
             .map_err(engine_error("the record read failed"))?;
@@ -218,11 +232,14 @@ impl RecordCache {
     /// # Errors
     /// Returns the error of the record listing.
     pub async fn list(&self) -> Result<BTreeMap<String, serde_json::Value>, SyncError> {
-        let mut response = self
-            .engine
-            .query("SELECT key, `value` FROM record WHERE deleted = false;")
-            .await
-            .map_err(engine_error("the record listing failed"))?;
+        let mut response = poll_on_deep_stack("the record listing failed", || {
+            Box::pin(async {
+                self.engine
+                    .query("SELECT key, `value` FROM record WHERE deleted = false;")
+                    .await
+                    .map_err(engine_error("the record listing failed"))
+            })
+        })?;
         let rows: Vec<ListedRecord> = response
             .take(0)
             .map_err(engine_error("the record listing failed"))?;
@@ -235,13 +252,16 @@ impl RecordCache {
     /// # Errors
     /// Returns the error of the applied-position read.
     pub async fn applied(&self) -> Result<Option<u64>, SyncError> {
-        let mut response = self
-            .engine
-            .query("SELECT VALUE applied FROM type::record($table, $key);")
-            .bind((BIND_TABLE, META_TABLE))
-            .bind((BIND_KEY, META_STREAM_KEY))
-            .await
-            .map_err(engine_error("the applied position read failed"))?;
+        let mut response = poll_on_deep_stack("the applied position read failed", || {
+            Box::pin(async {
+                self.engine
+                    .query("SELECT VALUE applied FROM type::record($table, $key);")
+                    .bind((BIND_TABLE, META_TABLE))
+                    .bind((BIND_KEY, META_STREAM_KEY))
+                    .await
+                    .map_err(engine_error("the applied position read failed"))
+            })
+        })?;
         let applied: Vec<u64> = response
             .take(0)
             .map_err(engine_error("the applied position read failed"))?;
@@ -251,13 +271,16 @@ impl RecordCache {
     /// Whether the transaction was already settled (CONTRACT §8: a replay
     /// carries the same transaction id).
     async fn settled(&self, transaction: &ChangeTransaction) -> Result<bool, SyncError> {
-        let mut response = self
-            .engine
-            .query("SELECT VALUE position FROM type::record($table, $key);")
-            .bind((BIND_TABLE, TX_TABLE))
-            .bind((BIND_KEY, transaction.transaction_id.0.as_str()))
-            .await
-            .map_err(engine_error("the transaction lookup failed"))?;
+        let mut response = poll_on_deep_stack("the transaction lookup failed", || {
+            Box::pin(async {
+                self.engine
+                    .query("SELECT VALUE position FROM type::record($table, $key);")
+                    .bind((BIND_TABLE, TX_TABLE))
+                    .bind((BIND_KEY, transaction.transaction_id.0.as_str()))
+                    .await
+                    .map_err(engine_error("the transaction lookup failed"))
+            })
+        })?;
         let found: Vec<u64> = response
             .take(0)
             .map_err(engine_error("the transaction lookup failed"))?;
@@ -271,13 +294,16 @@ impl RecordCache {
     /// write landed on.
     async fn stored_state(&self, record: &str) -> Result<(u64, Option<String>), SyncError> {
         let key = RecordKey::parse(record).reconstruct();
-        let mut response = self
-            .engine
-            .query("SELECT version, `tx` FROM type::record($table, $key);")
-            .bind((BIND_TABLE, RECORD_TABLE))
-            .bind((BIND_KEY, key))
-            .await
-            .map_err(engine_error("the version lookup failed"))?;
+        let mut response = poll_on_deep_stack("the version lookup failed", || {
+            Box::pin(async {
+                self.engine
+                    .query("SELECT version, `tx` FROM type::record($table, $key);")
+                    .bind((BIND_TABLE, RECORD_TABLE))
+                    .bind((BIND_KEY, key))
+                    .await
+                    .map_err(engine_error("the version lookup failed"))
+            })
+        })?;
         let rows: Vec<StoredState> = response
             .take(0)
             .map_err(engine_error("the version lookup failed"))?;
@@ -293,22 +319,25 @@ impl RecordCache {
         &self,
         transaction: &ChangeTransaction,
     ) -> Result<ApplyOutcome, SyncError> {
-        let mut response = self
-            .engine
-            .query(
-                "BEGIN TRANSACTION; \
-                 CREATE type::record($tx_table, $tx_id) SET position = $position; \
-                 UPSERT type::record($meta_table, $meta_key) SET applied = $position \
-                 WHERE applied IS NONE OR applied < $position; \
-                 COMMIT;",
-            )
-            .bind((BIND_TX_TABLE, TX_TABLE))
-            .bind((BIND_TX_ID, transaction.transaction_id.0.as_str()))
-            .bind((BIND_POSITION, transaction.position))
-            .bind((BIND_META_TABLE, META_TABLE))
-            .bind((BIND_META_KEY, META_STREAM_KEY))
-            .await
-            .map_err(engine_error("the settlement failed"))?;
+        let mut response = poll_on_deep_stack("the settlement failed", || {
+            Box::pin(async {
+                self.engine
+                    .query(
+                        "BEGIN TRANSACTION; \
+                         CREATE type::record($tx_table, $tx_id) SET position = $position; \
+                         UPSERT type::record($meta_table, $meta_key) SET applied = $position \
+                         WHERE applied IS NONE OR applied < $position; \
+                         COMMIT;",
+                    )
+                    .bind((BIND_TX_TABLE, TX_TABLE))
+                    .bind((BIND_TX_ID, transaction.transaction_id.0.as_str()))
+                    .bind((BIND_POSITION, transaction.position))
+                    .bind((BIND_META_TABLE, META_TABLE))
+                    .bind((BIND_META_KEY, META_STREAM_KEY))
+                    .await
+                    .map_err(engine_error("the settlement failed"))
+            })
+        })?;
         raise_first(&mut response, "the settlement failed")?;
         Ok(ApplyOutcome::Stale)
     }
@@ -372,7 +401,9 @@ impl RecordCache {
             script.push_str(&statement);
         }
         script.push_str("COMMIT;");
-        let mut response = bind_all(self.engine.query(&script), bindings).await?;
+        let mut response = poll_on_deep_stack("the transaction failed", || {
+            Box::pin(bind_all(self.engine.query(&script), bindings))
+        })?;
         raise_first(&mut response, "the transaction failed")?;
         Ok(ApplyOutcome::Applied)
     }
@@ -417,7 +448,9 @@ impl RecordCache {
                 script.push_str(&statement);
             }
             script.push_str("COMMIT;");
-            let mut response = bind_all(self.engine.query(&script), bindings).await?;
+            let mut response = poll_on_deep_stack("the snapshot import failed", || {
+                Box::pin(bind_all(self.engine.query(&script), bindings))
+            })?;
             raise_first(&mut response, "the snapshot import failed")?;
         }
         Ok(())
@@ -432,19 +465,148 @@ impl RecordCache {
     pub async fn write_heartbeat(&self) -> Result<Duration, SyncError> {
         let heartbeat = self.heartbeat_client().await?;
         let started = std::time::Instant::now();
-        heartbeat
-            .query("CREATE type::record($table, $key) SET at = time::now();")
-            .bind((BIND_TABLE, HEARTBEAT_TABLE))
-            .bind((
-                BIND_KEY,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or_else(|_| String::new(), |d| d.as_millis().to_string()),
-            ))
-            .await
-            .map_err(engine_error("the heartbeat write failed"))?;
+        poll_on_deep_stack("the heartbeat write failed", || {
+            Box::pin(async {
+                heartbeat
+                    .query("CREATE type::record($table, $key) SET at = time::now();")
+                    .bind((BIND_TABLE, HEARTBEAT_TABLE))
+                    .bind((
+                        BIND_KEY,
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or_else(|_| String::new(), |d| d.as_millis().to_string()),
+                    ))
+                    .await
+                    .map_err(engine_error("the heartbeat write failed"))
+            })
+        })
+        .map(|_| ())?;
         Ok(started.elapsed())
     }
+}
+
+/// Opens the `SurrealKv` engine with the bounded lock-retry window: a
+/// concurrent opener of the same directory (a rebuild swap, a probe)
+/// holds the lock briefly, and the retry outlives that window.
+///
+/// # Errors
+/// Returns the mapped open error of a failed attempt, or the lock-timeout
+/// error after the window closes.
+async fn open_kv_with_lock_retry(path: PathBuf) -> Result<Surreal<Db>, SyncError> {
+    let mut last_err = None;
+    for attempt in 0..20 {
+        match Surreal::new::<SurrealKv>(path.clone()).await {
+            Ok(engine) => return Ok(engine),
+            Err(err) => {
+                let msg = err.to_string();
+                let is_lock_race = msg.contains("locked")
+                    || msg.contains("LOCK")
+                    || msg.contains("os error 33")
+                    || msg.contains("Resource temporarily unavailable");
+                if is_lock_race && attempt < 19 {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+                return Err(engine_error(&format!(
+                    "the database at {} did not open",
+                    path.display()
+                ))(err));
+            }
+        }
+    }
+    Err(SyncError::Apply(format!(
+        "the database at {} did not open: {}",
+        path.display(),
+        last_err.map_or_else(|| "lock timeout".into(), |e| e.to_string())
+    )))
+}
+
+/// Polls one engine-open future to completion on a dedicated thread with
+/// a stack deep enough for the nested open of the embedded engine. The
+/// caller's runtime handle enters the open thread, so every task the open
+/// spawns (the session and maintenance tasks of the engine) still lands
+/// on the caller's runtime and stays driven by it; the async caller only
+/// awaits the result.
+///
+/// # Errors
+/// Returns [`SyncError::Apply`] when the open thread cannot start or
+/// finishes without a result, and the open's own error otherwise.
+async fn open_on_deep_stack<T>(
+    open: impl std::future::Future<Output = Result<T, SyncError>> + Send + 'static,
+    what: &str,
+) -> Result<T, SyncError>
+where
+    T: Send + 'static,
+{
+    let runtime = tokio::runtime::Handle::current();
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("surrealdb-engine-open".to_string())
+        .stack_size(ENGINE_OPEN_STACK_BYTES)
+        .spawn(move || {
+            let _ = result_tx.send(runtime.block_on(open));
+        })
+        .map_err(|err| {
+            SyncError::Apply(format!("{what}: the engine open did not start: {err}"))
+        })?;
+    match result_rx.await {
+        Ok(Ok(engine)) => Ok(engine),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err(SyncError::Apply(format!(
+            "{what}: the engine open did not finish"
+        ))),
+    }
+}
+
+/// Polls one engine operation to completion on a dedicated thread with a
+/// stack deep enough for the engine's nested futures (the same stack the
+/// engine open runs on), on that thread's own single-thread runtime. The
+/// operation's future borrows the engine, so the closure that builds it
+/// runs on the deep thread inside the scoped join; the caller blocks
+/// until the operation settles, exactly like the engine open it sits
+/// beside. The engine's detached tasks spawn onto whichever runtime the
+/// poll runs under, so everything one operation needs stays on the deep
+/// thread.
+///
+/// # Errors
+/// Returns [`SyncError::Apply`] when the deep thread cannot start, its
+/// runtime cannot start, or the join fails, and the operation's own
+/// error otherwise.
+pub(crate) fn poll_on_deep_stack<'env, T>(
+    what: &str,
+    build: impl FnOnce()
+              -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<T, SyncError>> + Send + 'env>,
+    > + Send
+        + 'env,
+) -> Result<T, SyncError>
+where
+    T: Send,
+{
+    std::thread::scope(|scope| {
+        let joined = std::thread::Builder::new()
+            .name("surrealdb-engine-poll".to_string())
+            .stack_size(ENGINE_OPEN_STACK_BYTES)
+            .spawn_scoped(scope, move || -> Result<T, SyncError> {
+                let what = what.to_string();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|err| {
+                        SyncError::Apply(format!(
+                            "{what}: the engine runtime did not start: {err}"
+                        ))
+                    })?;
+                runtime.block_on(build())
+            })
+            .map_err(|_| {
+                SyncError::Apply(format!("{what}: the engine operation did not start"))
+            })?;
+        joined
+            .join()
+            .map_err(|_| SyncError::Apply(format!("{what}: the engine operation did not finish")))?
+    })
 }
 
 /// Binds every variable of one transaction script; the bind order of the
