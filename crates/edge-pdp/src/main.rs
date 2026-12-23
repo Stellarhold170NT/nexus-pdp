@@ -471,7 +471,7 @@ impl edge_sync::HubReporter for HubHealthReporter {
                 // §7.3).
                 match self.fresh_anchor {
                     Some(millis) => {
-                        self.state.begin_stale_episode_at(unix_millis_to_system_time(millis))
+                        self.state.begin_stale_episode_at(unix_millis_to_system_time(millis));
                     }
                     None => self.state.begin_stale_episode(),
                 }

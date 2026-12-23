@@ -1268,7 +1268,7 @@ macro_rules! active_indexes {
 
 /// Settles the three actors the index lifecycle reads: two rows under
 /// one transaction ULID and one under another, each with a bag.
-async fn settle_the_index_actors(cache: &RecordCache) {
+fn settle_the_index_actors(cache: &RecordCache) {
     for (id, ns, tx, bag) in [
         (
             "42",
@@ -1297,7 +1297,6 @@ async fn settle_the_index_actors(cache: &RecordCache) {
                 last_tx_ulid: tx.to_string(),
                 attributes: bag,
             })
-            .await
             .unwrap();
     }
 }
@@ -1305,7 +1304,7 @@ async fn settle_the_index_actors(cache: &RecordCache) {
 /// The FLEXIBLE attribute bag keeps its three-state lifecycle while the
 /// index state moves: an absent input preserves the stored bag, an empty
 /// object clears it, a supplied object replaces it.
-async fn the_bag_lifecycle_keeps_its_three_states(cache: &RecordCache) {
+fn the_bag_lifecycle_keeps_its_three_states(cache: &RecordCache) {
     for (ns, bag, expected) in [
         (
             2_000,
@@ -1327,11 +1326,9 @@ async fn the_bag_lifecycle_keeps_its_three_states(cache: &RecordCache) {
                 last_tx_ulid: ULID_B.to_string(),
                 attributes: bag,
             })
-            .await
             .unwrap();
         let row = cache
             .fact(FactKind::Actor, &["44".to_string()])
-            .await
             .unwrap()
             .expect("the bag lifecycle row reads back");
         assert_eq!(row.attributes, expected, "the bag lifecycle at {ns}");
@@ -1347,8 +1344,8 @@ async fn the_bag_lifecycle_keeps_its_three_states(cache: &RecordCache) {
 #[tokio::test]
 async fn index_lifecycle() {
     let cache = RecordCache::open_in_memory().await.unwrap();
-    settle_the_index_actors(&cache).await;
-    let client = cache.facts_client().await.unwrap();
+    settle_the_index_actors(&cache);
+    let client = cache.facts_client().unwrap();
 
     // The boot leaves the facts tables without an index of their own:
     // the recorded active index set starts empty, the recorded plan
@@ -1365,7 +1362,7 @@ async fn index_lifecycle() {
         serde_json::json!({}),
         "the recorded active index set after the boot"
     );
-    the_bag_lifecycle_keeps_its_three_states(&cache).await;
+    the_bag_lifecycle_keeps_its_three_states(&cache);
 
     // The built index stands alone in the recorded active set and the
     // recorded plan names it; the recorded query returns the same rows.
