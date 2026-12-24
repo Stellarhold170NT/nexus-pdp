@@ -209,23 +209,20 @@ mod forward_plane {
         // The in-flight cap: over 64 concurrent forwards the answer is
         // `503 PROXY_BUSY` and nothing is sent (CONTRACT §4). The permit
         // lives until the hop ends.
-        let _permit = match state.inflight.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => return forward_error_answer(ForwardError::ProxyBusy),
+        let Ok(_permit) = state.inflight.clone().try_acquire_owned() else {
+            return forward_error_answer(ForwardError::ProxyBusy);
         };
 
         let request_id = outbound
             .headers
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
-            .map(|(_, value)| value.clone())
-            .unwrap_or_default();
+            .map_or_else(String::new, |(_, value)| value.clone());
 
         // The forwarded body is capped at 10 MiB: a larger body answers
         // `413 BODY_TOO_LARGE` and is not forwarded (CONTRACT §4).
-        let body = match axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES).await {
-            Ok(body) => body,
-            Err(_) => return forward_error_answer(ForwardError::BodyTooLarge),
+        let Ok(body) = axum::body::to_bytes(request.into_body(), MAX_BODY_BYTES).await else {
+            return forward_error_answer(ForwardError::BodyTooLarge);
         };
 
         forward_outbound(&state, &outbound, body, &request_id).await
@@ -241,9 +238,8 @@ mod forward_plane {
         body: axum::body::Bytes,
         request_id: &str,
     ) -> Response {
-        let method = match Method::from_bytes(outbound.method.as_bytes()) {
-            Ok(method) => method,
-            Err(_) => return forward_error_answer(ForwardError::MethodNotAllowed),
+        let Ok(method) = Method::from_bytes(outbound.method.as_bytes()) else {
+            return forward_error_answer(ForwardError::MethodNotAllowed);
         };
         let mut request = state.http.request(method, &outbound.url);
         for (name, value) in &outbound.headers {
