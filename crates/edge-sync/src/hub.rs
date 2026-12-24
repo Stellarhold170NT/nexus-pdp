@@ -1,6 +1,7 @@
-//! The hub-dependent pipeline (CONTRACT §7.3, §7.4): the identity signup,
-//! the leaf-link status of the local NATS child, and the component
-//! statuses of the five hub-dependent components.
+//! The hub-dependent pipeline (CONTRACT §7.3, §7.4): the identity signup
+//! (a NATS request/reply on `opal.signup.<sub>` with the bundle's
+//! bootstrap user JWT), the leaf-link status of the local NATS child, and
+//! the component statuses of the five hub-dependent components.
 //!
 //! The leaf-link signal is the local nats-server child's `/leafz`
 //! monitoring endpoint (CONTRACT §1: the monitoring port is loopback): a
@@ -223,18 +224,32 @@ pub enum SignupPhase {
     /// The hub was unreachable and the volume does not qualify: the start
     /// is refused with the reason of the five-conditions check.
     Refused { reason: String },
+    /// The hub is reachable, but this build cannot perform the exchange
+    /// it demands — a secured NATS URL (`ws://`/`wss://`/`tls://`) or the
+    /// NKEY-signed `INFO` nonce proof, both dependency-gated by the
+    /// frozen workspace lock. The deterministic local gap is neither a
+    /// refusal (the hub never saw the signup) nor unreachability (the
+    /// probe answered): the signup record stays, the gate stays closed,
+    /// no retry can change the condition, and the startup readiness
+    /// deadline stops the boot.
+    Unsupported { reason: String },
 }
 
 /// Runs the signup phase once (CONTRACT §7.3): the TCP reachability probe
 /// first (unreachable means: no byte before refused, reset, closed, or
-/// five seconds of silence), then the signup round trip. On
+/// five seconds of silence), then the signup round trip — a NATS
+/// request/reply on `opal.signup.<the JWT's sub claim>` with the bundle's
+/// bootstrap user JWT, answered by the hub's status document. On
 /// unreachability the five volume conditions decide offline serve or
-/// refusal.
+/// refusal; on an exchange this build cannot perform (a secured NATS URL
+/// or the NKEY nonce proof, both dependency-gated) the phase is the
+/// deterministic [`SignupPhase::Unsupported`].
 ///
 /// # Errors
 /// Returns [`SyncError::Hub`] when the local volume state cannot be read
 /// (a malformed signup record must not silently authorize offline
-/// serving) or the bundle identity cannot be parsed.
+/// serving), the bundle identity cannot be parsed, or the exchange
+/// failed without a hub answer.
 pub async fn run_signup_phase(config: &HubPipelineConfig) -> Result<SignupPhase, SyncError> {
     let address = HubAddress::of(&config.bundle)?;
     if let HubReachability::Unreachable { reason } = probe_hub(&address).await {
@@ -282,7 +297,7 @@ pub async fn run_signup_phase(config: &HubPipelineConfig) -> Result<SignupPhase,
             }
         });
     }
-    let client = SignupClient::new(&config.backend_url, &config.bundle);
+    let client = SignupClient::new(&config.bundle);
     match client.signup().await? {
         SignupOutcome::SignedUp => {
             let record = SignupRecord {
@@ -306,6 +321,19 @@ pub async fn run_signup_phase(config: &HubPipelineConfig) -> Result<SignupPhase,
             Ok(SignupPhase::Refused {
                 reason: format!("the hub refused the signup with status {status}"),
             })
+        }
+        SignupOutcome::Unsupported { reason } => {
+            // The probe answered, so the hub is reachable; the exchange
+            // itself needs a dependency this build does not carry. Not a
+            // refusal (the hub never saw the signup: the record stays)
+            // and not unreachable (the offline path never applies): the
+            // gate stays closed, no retry can change the condition, and
+            // the startup readiness deadline stops the boot.
+            tracing::error!(
+                %reason,
+                "this build cannot perform the hub signup"
+            );
+            Ok(SignupPhase::Unsupported { reason })
         }
     }
 }
@@ -514,10 +542,13 @@ fn apply_signup_phase(phase: &SignupPhase, reporter: &dyn HubReporter) {
                 reporter.report(component, ComponentStatus::Up);
             }
         }
-        SignupPhase::Refused { .. } => {
+        SignupPhase::Refused { .. } | SignupPhase::Unsupported { .. } => {
             // The refusal reason is logged at the decision site (the
-            // CONTRACT §7.5 ERROR/WARN prefixes); the gate stays closed and
-            // the startup readiness deadline stops the boot.
+            // CONTRACT §7.5 ERROR/WARN prefixes); the gate stays closed
+            // and the startup readiness deadline stops the boot. The
+            // unsupported exchange additionally never retries: the
+            // condition is deterministic (a missing dependency), so the
+            // pipeline loop arms no signup re-run for it.
         }
     }
 }
@@ -699,6 +730,54 @@ mod tests {
             } => assert!(serves_offline_for_secs <= 60),
             other => panic!("expected offline serve, got {other:?}"),
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_wss_bundle_boots_to_the_deterministic_unsupported_phase() {
+        // A live TCP peer answers the probe (the hub is reachable), but
+        // the secured NATS URL is a transport this build does not carry:
+        // the phase is the deterministic Unsupported, the signup record
+        // stays, and the gate never opens.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, _)) = listener.accept().await {
+                    drop(stream);
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("hub-pipeline-wss-{}", std::process::id()));
+        let mut bundle = crate::signup::test_support::valid_bundle();
+        bundle.nats_url = format!("wss://127.0.0.1:{port}");
+        let record = SignupRecord {
+            environment: bundle.env_hex().unwrap(),
+            account: bundle.account_pub.clone(),
+            at_millis: now_millis(),
+        };
+        record.write(&dir).unwrap();
+        let config = HubPipelineConfig {
+            bundle,
+            backend_url: "http://127.0.0.1:1".into(),
+            monitor_port: 1,
+            leafz_poll: Duration::from_millis(10),
+            data_dir: dir.clone(),
+            signup_max_age: Duration::from_secs(60),
+            max_stale: None,
+            served: None,
+            fresh_at_millis: None,
+        };
+        let phase = run_signup_phase(&config).await.unwrap();
+        match phase {
+            SignupPhase::Unsupported { reason } => {
+                assert!(reason.contains("TLS"), "{reason}");
+            }
+            other => panic!("expected the deterministic unsupported phase, got {other:?}"),
+        }
+        // Not a refusal: the hub never saw the signup, so the record the
+        // volume holds stays (the offline path never applies either).
+        assert!(SignupRecord::read(&dir).unwrap().is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 

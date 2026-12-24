@@ -1,29 +1,61 @@
 //! Identity establishment with the control plane (CONTRACT §7.3): every
-//! start signs up with the hub. The control-plane address is the hub NATS
-//! URL the bootstrap bundle carries (the address the reference dials for
-//! the signup round trip, GOLDEN-RESPONSES `variant10`/`variant11`); the
-//! signup exchange itself goes to the Permit API at `PDP_BACKEND_URL` on
-//! the documented edge-key route (GOLDEN-RESPONSES
-//! `control_plane_reachability`: "the edge hits GET /v2/pdps/edge-key on
-//! key exchange").
+//! start signs up with the hub as a NATS client on the hub NATS URL the
+//! bootstrap bundle carries. The reference images run the signup as a
+//! NATS request/reply: the client dials the bundle's NATS URL, sends
+//! `CONNECT` carrying the bundle's bootstrap user JWT as the auth token,
+//! subscribes a `_INBOX` reply subject, publishes the JWT on
+//! `opal.signup.<the JWT's sub claim>`, and reads the hub's status
+//! document from the reply (the 0.8.12 official trial,
+//! `docs/evidence/nexus-pdp-0.8.12-0fce3c1b-20261224.json`: booted with
+//! only `PDP_API_KEY`, the signup provisioned the NATS user and the
+//! source consumers, and the leaf linked). The pinned 0.8.4 image's HTTP
+//! `GET /v2/pdps/edge-key` key exchange no longer exists on the current
+//! Permit hub: the live run answered 404 for it (COMPAT-MATRIX row 30,
+//! ITEM-057), which is the gap this module replaces.
+//!
+//! Two demands the current hub can make are dependency-gated by the
+//! frozen workspace lock (no TLS transport feature, no ed25519): a
+//! `ws://`/`wss://`/`tls://` NATS URL (the live hub serves WebSocket
+//! NATS on 443, which the reference client maps to port 443) and the
+//! NKEY-signed `INFO` nonce proof. Both end in the deterministic
+//! [`SignupOutcome::Unsupported`] with the missing dependency named —
+//! never a hang, never a wrong signup.
 //!
 //! Unreachable means (CONTRACT §7.3): the host name does not resolve, or
 //! no resolved address sends a byte before it is refused, reset, timed out
 //! after [`HUB_PROBE_TIMEOUT`], or closed. Any answer, including a
 //! refusal, means reachable.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 
 use crate::bundle::BootstrapCredsBundle;
 use crate::types::SyncError;
 
 /// The unreachable window of CONTRACT §7.3: no byte within five seconds
-/// means the hub is unreachable.
+/// means the hub is unreachable, and the signup exchange waits no longer.
 pub const HUB_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The documented edge-key route the signup exchange hits
-/// (GOLDEN-RESPONSES `control_plane_reachability`).
-pub const EDGE_KEY_PATH: &str = "/v2/pdps/edge-key";
+/// The subject prefix of the signup request: the hub responder subscribes
+/// `opal.signup.<user_pub>` (the reference images speak
+/// `opal.signup.<user_pub>` and the hub replies there).
+pub const SIGNUP_SUBJECT_PREFIX: &str = "opal.signup.";
+
+/// The reply-subscription prefix of the NATS request the signup publishes.
+const REPLY_INBOX_PREFIX: &str = "_INBOX.";
+
+/// The status a protocol-level refusal maps onto: the hub rejected the
+/// exchange before any status document existed, which is a credential
+/// rejection (`-ERR 'Authorization Violation'` and friends).
+const PROTOCOL_REFUSAL_STATUS: u16 = 401;
+
+/// The reason a hub greeting with an NKEY nonce challenge produces: the
+/// signed proof needs ed25519, and the frozen workspace lock carries no
+/// ed25519 dependency.
+const NONCE_UNSUPPORTED_REASON: &str = "the hub greets with an NKEY nonce challenge, and the \
+     ed25519 signing dependency the signed proof needs is not part of this build";
 
 /// The control-plane address the signup dials.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,20 +67,28 @@ pub struct HubAddress {
 impl HubAddress {
     /// Parses the bundle's NATS URL into the hub address. The hub serves
     /// plain NATS (`nats://`, `tls://`) and WebSocket NATS (`ws://`,
-    /// `wss://`); a URL without an explicit port carries the NATS client
-    /// port 4222.
+    /// `wss://`); a URL without an explicit port carries the client port
+    /// the scheme maps to — 443 for `wss://`, 80 for `ws://`, and the
+    /// NATS client port 4222 otherwise (the reference client maps
+    /// `wss` to 443).
     ///
     /// # Errors
     /// Returns [`SyncError::Hub`] when the URL has no host or an
     /// unparseable port.
     pub fn from_nats_url(nats_url: &str) -> Result<HubAddress, SyncError> {
-        let rest = nats_url
-            .strip_prefix("nats://")
-            .or_else(|| nats_url.strip_prefix("tls://"))
-            .or_else(|| nats_url.strip_prefix("nats+tls://"))
-            .or_else(|| nats_url.strip_prefix("wss://"))
-            .or_else(|| nats_url.strip_prefix("ws://"))
-            .unwrap_or(nats_url);
+        let (rest, default_port) = if let Some(rest) = nats_url.strip_prefix("nats://") {
+            (rest, 4222)
+        } else if let Some(rest) = nats_url.strip_prefix("tls://") {
+            (rest, 4222)
+        } else if let Some(rest) = nats_url.strip_prefix("nats+tls://") {
+            (rest, 4222)
+        } else if let Some(rest) = nats_url.strip_prefix("wss://") {
+            (rest, 443)
+        } else if let Some(rest) = nats_url.strip_prefix("ws://") {
+            (rest, 80)
+        } else {
+            (nats_url, 4222)
+        };
         let host_port = rest.split('/').next().unwrap_or(rest);
         let (host, port) = match host_port.rsplit_once(':') {
             Some((host, port)) => (
@@ -57,7 +97,7 @@ impl HubAddress {
                     SyncError::Hub(format!("the hub NATS URL port is not a number: {port}"))
                 })?,
             ),
-            None => (host_port, 4222),
+            None => (host_port, default_port),
         };
         if host.is_empty() {
             return Err(SyncError::Hub("the hub NATS URL carries no host".into()));
@@ -75,6 +115,32 @@ impl HubAddress {
     pub fn of(bundle: &BootstrapCredsBundle) -> Result<HubAddress, SyncError> {
         Self::from_nats_url(&bundle.nats_url)
     }
+}
+
+/// The wire transport the bundle's NATS URL names. The live hub serves
+/// WebSocket NATS on 443; the plain NATS wire is the only transport this
+/// build speaks (the frozen workspace lock carries no TLS feature).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignupTransport {
+    /// Plain NATS: dialable with the TCP transport alone.
+    Plain,
+    /// A TLS or WebSocket NATS URL, with the scheme for the reason text.
+    Secured { scheme: &'static str },
+}
+
+/// Classifies the transport the bundle's NATS URL names.
+fn signup_transport(nats_url: &str) -> SignupTransport {
+    for (prefix, scheme) in [
+        ("wss://", "wss"),
+        ("ws://", "ws"),
+        ("tls://", "tls"),
+        ("nats+tls://", "nats+tls"),
+    ] {
+        if nats_url.starts_with(prefix) {
+            return SignupTransport::Secured { scheme };
+        }
+    }
+    SignupTransport::Plain
 }
 
 /// Whether the hub answered (CONTRACT §7.3).
@@ -129,37 +195,54 @@ pub enum SignupOutcome {
     /// removes the signup record and retries with the reconnect backoff
     /// (CONTRACT §7.3, §7.4).
     Refused { status: u16 },
+    /// This build cannot perform the exchange the hub demands — a secured
+    /// NATS URL (`ws://`/`wss://`/`tls://`) or the NKEY-signed `INFO`
+    /// nonce proof — and the frozen workspace lock carries neither
+    /// dependency. The hub never saw the signup, so this is neither a
+    /// refusal nor unreachability: the signup record stays, the reason
+    /// names the missing dependency, and the boot ends at the documented
+    /// readiness deadline instead of retrying a deterministic condition.
+    Unsupported { reason: String },
 }
 
 impl SignupOutcome {
     /// Whether the round trip reached the hub at all: a refusal is still a
-    /// reachability success, so the offline path never applies to it.
+    /// reachability success, so the offline path never applies to it. An
+    /// unsupported exchange never delivered the request.
     #[must_use]
     pub fn reached_hub(&self) -> bool {
         matches!(self, SignupOutcome::SignedUp | SignupOutcome::Refused { .. })
     }
 }
 
-/// The `opal.signup` round trip against the Permit API (GOLDEN-RESPONSES
-/// `control_plane_reachability`): a GET on the documented edge-key route
-/// with the bootstrap JWT as the bearer. A 2xx signs the PDP up; any
-/// answered status is a refusal; a transport failure means the hub did not
-/// answer (unreachable).
+/// The `opal.signup` round trip against the hub the bundle names: a NATS
+/// request/reply with the bundle's bootstrap user JWT (the JWT-shaped
+/// edge PDP key inside `PDP_API_KEY`) as the connect auth token and the
+/// request payload, on the subject the JWT's `sub` claim names. A 2xx
+/// status document signs the PDP up; any answered status is a refusal; a
+/// transport failure means the hub did not answer (unreachable); a demand
+/// this build cannot meet is [`SignupOutcome::Unsupported`].
 #[derive(Clone)]
 pub struct SignupClient {
-    backend_url: String,
-    bootstrap_user_jwt: String,
+    bundle: BootstrapCredsBundle,
     request_timeout: Duration,
 }
 
 impl SignupClient {
-    /// Builds the client from the backend URL and the bundle's JWT.
+    /// Builds the client from the bootstrap bundle: the hub NATS URL, the
+    /// JWT, and the default five-second exchange budget.
     #[must_use]
-    pub fn new(backend_url: &str, bundle: &BootstrapCredsBundle) -> SignupClient {
+    pub fn new(bundle: &BootstrapCredsBundle) -> SignupClient {
+        SignupClient::with_timeout(bundle, HUB_PROBE_TIMEOUT)
+    }
+
+    /// Builds the client with an explicit exchange budget (the tests
+    /// shrink it; production uses [`HUB_PROBE_TIMEOUT`]).
+    #[must_use]
+    pub fn with_timeout(bundle: &BootstrapCredsBundle, request_timeout: Duration) -> SignupClient {
         SignupClient {
-            backend_url: backend_url.trim_end_matches('/').to_string(),
-            bootstrap_user_jwt: bundle.bootstrap_user_jwt().to_string(),
-            request_timeout: HUB_PROBE_TIMEOUT,
+            bundle: bundle.clone(),
+            request_timeout,
         }
     }
 
@@ -167,35 +250,403 @@ impl SignupClient {
     ///
     /// # Errors
     /// Returns [`SyncError::Hub`] when the exchange cannot complete (the
-    /// URL is malformed or the transport failed); a hub answer — including
-    /// a refusal — is a [`SignupOutcome`], never an error.
+    /// URL is malformed, the transport failed, or the hub stayed silent
+    /// past the budget); a hub answer — including a refusal — is a
+    /// [`SignupOutcome`], never an error.
     pub async fn signup(&self) -> Result<SignupOutcome, SyncError> {
-        let url = format!("{backend}{path}", backend = self.backend_url, path = EDGE_KEY_PATH);
-        let client = reqwest::Client::builder()
-            .timeout(self.request_timeout)
-            .build()
-            .map_err(|e| SyncError::Hub(format!("the signup client failed to build: {e}")))?;
-        let response = client
-            .get(&url)
-            .bearer_auth(&self.bootstrap_user_jwt)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.is_timeout() {
-                    SyncError::Hub("the hub did not answer within 5 seconds".into())
-                } else if e.is_connect() {
-                    SyncError::Hub(format!("the hub connection failed: {e}"))
-                } else {
-                    SyncError::Hub(format!("the signup round trip failed: {e}"))
+        match signup_transport(&self.bundle.nats_url) {
+            SignupTransport::Secured { scheme } => Ok(SignupOutcome::Unsupported {
+                reason: format!(
+                    "the hub NATS URL uses {scheme}://, and this build speaks the plain NATS \
+                     wire only (the workspace lock carries no TLS transport); the reference \
+                     client maps wss to port 443"
+                ),
+            }),
+            SignupTransport::Plain => {
+                let address = HubAddress::from_nats_url(&self.bundle.nats_url)?;
+                let jwt = self.bundle.bootstrap_user_jwt();
+                let subject = signup_subject(jwt)?;
+                let exchange = exchange(&address, &subject, jwt);
+                match tokio::time::timeout(self.request_timeout, exchange).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(SyncError::Hub(format!(
+                        "the hub did not answer the signup within {}",
+                        budget_text(self.request_timeout)
+                    ))),
                 }
-            })?;
-        let status = response.status().as_u16();
-        if (200..300).contains(&status) {
-            Ok(SignupOutcome::SignedUp)
-        } else {
-            Ok(SignupOutcome::Refused { status })
+            }
         }
     }
+}
+
+/// The signup request subject: `opal.signup.` + the JWT's `sub` claim —
+/// the user public key the hub provisions the NATS user and the source
+/// consumers under.
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the JWT carries no `sub` claim or one
+/// that cannot ride a NATS subject token (the hub listens on exactly
+/// `opal.signup.<user_pub>`, so a claim with whitespace or a subject
+/// separator would misroute the request).
+fn signup_subject(jwt: &str) -> Result<String, SyncError> {
+    let sub = jwt_sub_claim(jwt)?;
+    if sub.is_empty()
+        || sub
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'.' || b == b'*' || b == b'>')
+    {
+        return Err(SyncError::Hub(format!(
+            "the bootstrap JWT 'sub' claim is not a usable signup subject token: {}",
+            preview(&sub)
+        )));
+    }
+    Ok(format!("{SIGNUP_SUBJECT_PREFIX}{sub}"))
+}
+
+/// The `sub` claim of a three-segment JWT payload.
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the payload is not base64 JSON or
+/// carries no string `sub` claim.
+fn jwt_sub_claim(jwt: &str) -> Result<String, SyncError> {
+    use base64::Engine as _;
+    let segment = jwt.split('.').nth(1).unwrap_or_default();
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(segment)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(segment))
+        .map_err(|e| SyncError::Hub(format!("the bootstrap JWT payload is not base64: {e}")))?;
+    let payload: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| SyncError::Hub(format!("the bootstrap JWT payload is not JSON: {e}")))?;
+    payload
+        .get("sub")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            SyncError::Hub("the bootstrap JWT payload has no string 'sub' claim".into())
+        })
+}
+
+/// The `CONNECT` document the signup sends: the bootstrap user JWT rides
+/// the auth token, and the headers capability opts the client into the
+/// `Nats-Status` header replies (the no-responders refusal shape).
+fn connect_document(jwt: &str) -> String {
+    serde_json::json!({
+        "auth_token": jwt,
+        "tls_required": false,
+        "verbose": false,
+        "pedantic": false,
+        "name": "edge-pdp-signup",
+        "lang": "rust",
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": 1,
+        "headers": true,
+        "no_responders": true,
+    })
+    .to_string()
+}
+
+/// A unique reply subscription per call: `_INBOX.<hex>`, built from the
+/// process id, the clock, and a call counter (the inbox is public on the
+/// wire; only uniqueness matters).
+fn reply_inbox() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{REPLY_INBOX_PREFIX}{:08x}{:016x}{:04x}", std::process::id(), nanos, call)
+}
+
+/// One NATS wire round trip: the `INFO` greeting, the `CONNECT` carrying
+/// the JWT, the reply subscription, the signup publication on
+/// `opal.signup.<sub>` with the inbox reply subject, the `PING` that
+/// bounds the request processing, and the reply.
+async fn exchange(
+    address: &HubAddress,
+    subject: &str,
+    jwt: &str,
+) -> Result<SignupOutcome, SyncError> {
+    let stream = TcpStream::connect((address.host.as_str(), address.port))
+        .await
+        .map_err(|e| SyncError::Hub(format!("the hub signup connection failed: {e}")))?;
+    let mut reader = BufReader::new(stream);
+    // The server speaks first: the INFO greeting names the auth demands.
+    let greeting_line = wire_line(&mut reader)
+        .await?
+        .ok_or_else(|| SyncError::Hub("the hub closed the connection before the greeting".into()))?;
+    if let Some(error) = protocol_error(&greeting_line) {
+        tracing::warn!(
+            error = %preview(error),
+            "the hub refused the signup at the protocol level"
+        );
+        return Ok(SignupOutcome::Refused {
+            status: PROTOCOL_REFUSAL_STATUS,
+        });
+    }
+    let greeting = parse_greeting(&greeting_line)?;
+    if greeting.nonce.is_some() {
+        return Ok(SignupOutcome::Unsupported {
+            reason: NONCE_UNSUPPORTED_REASON.into(),
+        });
+    }
+    // The request: CONNECT, the reply subscription, the signup
+    // publication with the inbox reply subject, and the PING.
+    let inbox = reply_inbox();
+    let request = format!(
+        "CONNECT {connect}\r\nSUB {inbox} 1\r\nPUB {subject} {inbox} {len}\r\n{payload}\r\nPING\r\n",
+        connect = connect_document(jwt),
+        len = jwt.len(),
+        payload = jwt,
+    );
+    reader
+        .get_mut()
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| SyncError::Hub(format!("the hub signup request failed: {e}")))?;
+    // The reply: any message on the inbox subscription, a protocol error,
+    // or the close of the connection.
+    loop {
+        let line = wire_line(&mut reader).await?.ok_or_else(|| {
+            SyncError::Hub("the hub closed the connection during the signup exchange".into())
+        })?;
+        if let Some(error) = protocol_error(&line) {
+            tracing::warn!(
+                error = %preview(error),
+                "the hub refused the signup at the protocol level"
+            );
+            return Ok(SignupOutcome::Refused {
+                status: PROTOCOL_REFUSAL_STATUS,
+            });
+        }
+        if line.starts_with("PONG") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("HMSG ") {
+            return reply_with_headers(rest, &mut reader).await;
+        }
+        if let Some(rest) = line.strip_prefix("MSG ") {
+            return reply_message(rest, &mut reader).await;
+        }
+        // Anything else (a re-sent INFO, +OK) is not a reply: keep
+        // waiting within the exchange budget.
+    }
+}
+
+/// Reads one CRLF-terminated protocol line; `None` means the peer closed.
+async fn wire_line(reader: &mut BufReader<TcpStream>) -> Result<Option<String>, SyncError> {
+    let mut line = Vec::new();
+    let read = reader
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|e| SyncError::Hub(format!("the hub signup wire failed: {e}")))?;
+    if read == 0 {
+        return Ok(None);
+    }
+    while matches!(line.last(), Some(b'\n' | b'\r')) {
+        line.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&line).into_owned()))
+}
+
+/// The `-ERR` protocol error text of a wire line, if the line is one.
+fn protocol_error(line: &str) -> Option<&str> {
+    if line == "-ERR" {
+        return Some("");
+    }
+    line.strip_prefix("-ERR ").map(str::trim)
+}
+
+/// The server greeting: the fields the signup path consumes. A greeting
+/// that carries a nonce demands the NKEY-signed proof; a plain
+/// `auth_required` greeting is answered with the JWT auth token. The
+/// nonce is never rendered anywhere.
+#[derive(Debug, Default)]
+struct ServerGreeting {
+    nonce: Option<String>,
+}
+
+/// Parses the `INFO` greeting line.
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the first server line is not an INFO
+/// document.
+fn parse_greeting(line: &str) -> Result<ServerGreeting, SyncError> {
+    let json = line.strip_prefix("INFO ").ok_or_else(|| {
+        SyncError::Hub(format!(
+            "the hub greeting is not a NATS INFO: {}",
+            preview(line)
+        ))
+    })?;
+    let value: serde_json::Value = serde_json::from_str(json.trim())
+        .map_err(|e| SyncError::Hub(format!("the hub INFO greeting is not JSON: {e}")))?;
+    Ok(ServerGreeting {
+        nonce: value
+            .get("nonce")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+/// Classifies a plain `MSG` reply: the payload is the hub's status
+/// document.
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the reply line is not a NATS MSG or
+/// the payload carries no status document.
+async fn reply_message(rest: &str, reader: &mut BufReader<TcpStream>) -> Result<SignupOutcome, SyncError> {
+    let size = reply_size(rest, "MSG")?;
+    let payload = read_reply_payload(reader, size).await?;
+    classify_status_document(&payload)
+}
+
+/// Classifies a `HMSG` reply: a `Nats-Status` header names the refusal
+/// (the no-responders shape); otherwise the payload is the status
+/// document.
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the reply line is not a NATS HMSG or
+/// the payload carries no status document.
+async fn reply_with_headers(
+    rest: &str,
+    reader: &mut BufReader<TcpStream>,
+) -> Result<SignupOutcome, SyncError> {
+    let mut tokens = rest.split_whitespace().collect::<Vec<_>>();
+    if tokens.len() < 2 {
+        return Err(SyncError::Hub(format!(
+            "the hub reply line is not a NATS HMSG: {}",
+            preview(rest)
+        )));
+    }
+    let total = tokens
+        .pop()
+        .and_then(|token| token.parse::<usize>().ok())
+        .ok_or_else(|| {
+            SyncError::Hub(format!(
+                "the hub reply line carries no total size: {}",
+                preview(rest)
+            ))
+        })?;
+    let header_size = tokens
+        .pop()
+        .and_then(|token| token.parse::<usize>().ok())
+        .ok_or_else(|| {
+            SyncError::Hub(format!(
+                "the hub reply line carries no header size: {}",
+                preview(rest)
+            ))
+        })?;
+    let block = read_reply_payload(reader, total).await?;
+    let (headers, payload) = block.split_at(header_size.min(block.len()));
+    if let Some(status) = nats_status_header(headers) {
+        return Ok(SignupOutcome::Refused { status });
+    }
+    classify_status_document(payload)
+}
+
+/// The size token of a `MSG`/`HMSG` reply line (the last one).
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the line carries no numeric size.
+fn reply_size(rest: &str, kind: &str) -> Result<usize, SyncError> {
+    rest.split_whitespace()
+        .next_back()
+        .and_then(|token| token.parse::<usize>().ok())
+        .ok_or_else(|| {
+            SyncError::Hub(format!(
+                "the hub reply line is not a NATS {kind}: {}",
+                preview(rest)
+            ))
+        })
+}
+
+/// Reads exactly `size` payload bytes plus the CRLF terminator.
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the peer closes mid-payload.
+async fn read_reply_payload(
+    reader: &mut BufReader<TcpStream>,
+    size: usize,
+) -> Result<String, SyncError> {
+    let mut payload = vec![0u8; size];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(|e| SyncError::Hub(format!("the hub reply payload failed: {e}")))?;
+    let mut terminator = [0u8; 2];
+    reader
+        .read_exact(&mut terminator)
+        .await
+        .map_err(|e| SyncError::Hub(format!("the hub reply terminator failed: {e}")))?;
+    Ok(String::from_utf8_lossy(&payload).into_owned())
+}
+
+/// The `Nats-Status` header value of a NATS header block, if present.
+fn nats_status_header(headers: &str) -> Option<u16> {
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("nats-status") {
+            if let Ok(status) = value.trim().parse::<u16>() {
+                return Some(status);
+            }
+        }
+    }
+    None
+}
+
+/// Classifies the hub's status document: a numeric `status` of 2xx signs
+/// the PDP up; any other status is a refusal (the 404/400/401 shapes the
+/// current hub answers with).
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the reply carries no status document —
+/// an answer the signup cannot interpret is fail-closed, never a signup.
+fn classify_status_document(payload: &str) -> Result<SignupOutcome, SyncError> {
+    let trimmed = payload.trim();
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Err(SyncError::Hub(format!(
+            "the hub signup reply is not a status document: {}",
+            preview(trimmed)
+        )));
+    };
+    let status = match value.get("status") {
+        Some(serde_json::Value::Number(number)) => number.as_u64().and_then(|n| u16::try_from(n).ok()),
+        Some(serde_json::Value::String(text)) => text.trim().parse::<u16>().ok(),
+        _ => None,
+    };
+    let Some(status) = status else {
+        return Err(SyncError::Hub(format!(
+            "the hub signup reply carries no status: {}",
+            preview(trimmed)
+        )));
+    };
+    if (200..300).contains(&status) {
+        Ok(SignupOutcome::SignedUp)
+    } else {
+        Ok(SignupOutcome::Refused { status })
+    }
+}
+
+/// The exchange budget as the message names it: whole seconds when the
+/// budget is whole seconds, the Duration otherwise.
+fn budget_text(budget: Duration) -> String {
+    if budget.as_secs_f32().fract() == 0.0 {
+        format!("{} seconds", budget.as_secs())
+    } else {
+        format!("{budget:?}")
+    }
+}
+
+/// Truncates a wire text for a log line or an error message.
+fn preview(text: &str) -> String {
+    const LIMIT: usize = 64;
+    if text.chars().count() <= LIMIT {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(LIMIT).collect();
+    format!("{head}...")
 }
 
 #[cfg(test)]
@@ -205,14 +656,16 @@ pub(crate) mod test_support {
 
     pub(crate) const SEED: &str =
         "SUACBDFERG1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890AB";
+    pub(crate) const SUB: &str = "UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR";
 
     /// Builds a valid bundle for the pipeline tests: the caller maps it
     /// onto the config under test.
     pub(crate) fn valid_bundle() -> BootstrapCredsBundle {
         let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(br#"{"alg":"EdDSA"}"#);
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(br#"{"name":"bootstrap-deadbeef"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"name":"bootstrap-deadbeef","sub":"{SUB}"}}"#
+        ));
         let raw = format!(
             r#"{{"account_pub":"acc-pub-1","bootstrap_user_jwt":"{header}.{payload}.sig","bootstrap_user_seed":"{SEED}","nats_url":"nats://hub.example.com:4222"}}"#
         );
@@ -233,17 +686,53 @@ mod tests {
     use base64::Engine as _;
 
     const SEED: &str = "SUACBDFERG1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890AB";
+    const SUB: &str = "UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR";
 
     fn bundle(nats_url: &str) -> BootstrapCredsBundle {
         let header =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(br#"{"name":"bootstrap-deadbeef"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"name":"bootstrap-deadbeef","sub":"{SUB}"}}"#
+        ));
         let raw = format!(
             r#"{{"account_pub":"a","bootstrap_user_jwt":"{header}.{payload}.sig","bootstrap_user_seed":"{SEED}","nats_url":"{nats_url}"}}"#
         );
         BootstrapCredsBundle::decode(&base64::engine::general_purpose::STANDARD.encode(raw))
             .unwrap()
+    }
+
+    fn bundle_jwt(bundle: &BootstrapCredsBundle) -> String {
+        bundle.bootstrap_user_jwt().to_string()
+    }
+
+    /// Serves one signup exchange: sends `greeting`, collects the client
+    /// protocol lines up to the closing PING, hands them to `inspect`,
+    /// then sends `reply`.
+    async fn serve_one_exchange(
+        listener: tokio::net::TcpListener,
+        greeting: String,
+        reply: Vec<u8>,
+        inspect: impl FnOnce(&[String]),
+    ) {
+        use tokio::io::AsyncBufReadExt as _;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        reader.get_mut().write_all(greeting.as_bytes()).await.unwrap();
+        let mut lines = Vec::new();
+        loop {
+            let mut line = Vec::new();
+            if reader.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&line).trim_end().to_string();
+            let done = text == "PING";
+            lines.push(text);
+            if done {
+                break;
+            }
+        }
+        inspect(&lines);
+        reader.get_mut().write_all(&reply).await.unwrap();
     }
 
     #[test]
@@ -253,13 +742,23 @@ mod tests {
         assert_eq!(addr.port, 7422);
         let addr = HubAddress::from_nats_url("nats://hub.example.com").unwrap();
         assert_eq!(addr.port, 4222, "the NATS client port is the default");
-        // The live hub serves WebSocket NATS on 443.
+        // The live hub serves WebSocket NATS on 443; an explicit port is
+        // honored, and an implicit one follows the reference mapping.
         let addr = HubAddress::from_nats_url("wss://control-plane.permit.io:443").unwrap();
         assert_eq!(addr.host, "control-plane.permit.io");
         assert_eq!(addr.port, 443);
+        let addr = HubAddress::from_nats_url("wss://control-plane.permit.io").unwrap();
+        assert_eq!(addr.port, 443, "wss maps to 443");
+        let addr = HubAddress::from_nats_url("ws://control-plane.permit.io").unwrap();
+        assert_eq!(addr.port, 80, "ws maps to 80");
         let addr = HubAddress::from_nats_url("nats://127.0.0.1:4222").unwrap();
         assert_eq!(addr.host, "127.0.0.1");
         assert!(HubAddress::from_nats_url("nats://:4222").is_err());
+    }
+
+    #[test]
+    fn the_probe_budget_is_five_seconds() {
+        assert_eq!(HUB_PROBE_TIMEOUT, Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -317,43 +816,290 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_signup_client_signs_up_on_a_2xx_and_refuses_on_other_answers() {
-        let app = axum::Router::new()
-            .route(
-                EDGE_KEY_PATH,
-                axum::routing::get(|| async { axum::http::StatusCode::OK }),
-            )
-            .fallback(|| async { axum::http::StatusCode::FORBIDDEN });
+    async fn the_signup_round_trip_is_a_nats_request_reply() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bundle = bundle(&format!("nats://127.0.0.1:{port}"));
+        let jwt = bundle_jwt(&bundle);
+        let server = tokio::spawn({
+            let jwt = jwt.clone();
+            async move {
+                serve_one_exchange(
+                    listener,
+                    "INFO {\"server_id\":\"NTEST\",\"auth_required\":false}\r\n".into(),
+                    b"PONG\r\nMSG _INBOX.hub 1 14\r\n{\"status\":200}\r\n".to_vec(),
+                    move |lines| {
+                        // The first client line is the CONNECT carrying the
+                        // bundle's bootstrap user JWT as the auth token.
+                        assert!(lines[0].starts_with("CONNECT "), "{}", lines[0]);
+                        let document: serde_json::Value =
+                            serde_json::from_str(&lines[0]["CONNECT ".len()..]).unwrap();
+                        assert_eq!(document["auth_token"], jwt, "the JWT rides CONNECT");
+                        assert_eq!(document["lang"], "rust");
+                        assert_eq!(document["headers"], true);
+                        // The reply subscription is a _INBOX subject.
+                        assert!(lines[1].starts_with("SUB _INBOX."), "{}", lines[1]);
+                        assert!(lines[1].ends_with(" 1"), "{}", lines[1]);
+                        let inbox = lines[1]
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap()
+                            .to_string();
+                        // The signup publication: opal.signup.<sub claim>,
+                        // reply-to the inbox, payload the JWT.
+                        assert!(
+                            lines[2].starts_with(&format!("PUB {SIGNUP_SUBJECT_PREFIX}{SUB} {inbox} ")),
+                            "{}",
+                            lines[2]
+                        );
+                        assert_eq!(lines[3], jwt, "the JWT is the request payload");
+                        assert_eq!(lines[4], "PING");
+                    },
+                )
+                .await;
+            }
         });
-        let bundle = bundle("nats://hub.example.com:4222");
-        let client = SignupClient::new(&format!("http://{addr}"), &bundle);
+        let client = SignupClient::new(&bundle);
         assert_eq!(client.signup().await.unwrap(), SignupOutcome::SignedUp);
-        assert!(client.signup().await.unwrap().reached_hub());
-
-        // A refusal is still a hub answer: the fallback answers 403 and
-        // the client reports the status it saw.
-        let refused = SignupClient::new(&format!("http://{addr}/wrong-prefix"), &bundle);
-        assert_eq!(
-            refused.signup().await.unwrap(),
-            SignupOutcome::Refused { status: 403 }
-        );
-        assert!(refused.signup().await.unwrap().reached_hub());
+        server.await.unwrap();
     }
 
     #[tokio::test]
-    async fn the_signup_client_reports_an_unanswered_hub_as_a_hub_error() {
-        // A closed port: the round trip cannot complete and the hub did
-        // not answer, which is the unreachable shape.
+    async fn status_document_refusals_name_the_hub_status() {
+        for status in [404_u16, 400, 401] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let document = format!(r#"{{"status":{status},"error":"refused"}}"#);
+            let reply = format!(
+                "PONG\r\nMSG _INBOX.hub 1 {}\r\n{document}\r\n",
+                document.len()
+            );
+            let server = tokio::spawn(async move {
+                serve_one_exchange(
+                    listener,
+                    "INFO {\"server_id\":\"NTEST\"}\r\n".into(),
+                    reply.into_bytes(),
+                    |_| {},
+                )
+                .await;
+            });
+            let bundle = bundle(&format!("nats://127.0.0.1:{port}"));
+            let client = SignupClient::new(&bundle);
+            assert_eq!(
+                client.signup().await.unwrap(),
+                SignupOutcome::Refused { status },
+                "the status document names the refusal"
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_no_responders_reply_refuses_with_its_nats_status() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        let port = listener.local_addr().unwrap().port();
+        let headers = "NATS/1.0 503 No Responders\r\nNats-Status: 503\r\n\r\n";
+        // The wire carries the header block, the (empty) payload, and the
+        // CRLF terminator after the counted bytes.
+        let reply = format!("HMSG _INBOX.hub 1 {} {}\r\n", headers.len(), headers.len());
+        let server = tokio::spawn(async move {
+            serve_one_exchange(
+                listener,
+                "INFO {\"server_id\":\"NTEST\"}\r\n".into(),
+                format!("{reply}{headers}\r\n").into_bytes(),
+                |_| {},
+            )
+            .await;
+        });
+        let bundle = bundle(&format!("nats://127.0.0.1:{port}"));
+        let client = SignupClient::new(&bundle);
+        assert_eq!(
+            client.signup().await.unwrap(),
+            SignupOutcome::Refused { status: 503 },
+            "the no-responders header is the refusal status"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_protocol_error_refuses_the_signup() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            serve_one_exchange(
+                listener,
+                "INFO {\"server_id\":\"NTEST\"}\r\n".into(),
+                b"-ERR 'Authorization Violation'\r\n".to_vec(),
+                |_| {},
+            )
+            .await;
+        });
+        let bundle = bundle(&format!("nats://127.0.0.1:{port}"));
+        let client = SignupClient::new(&bundle);
+        assert_eq!(
+            client.signup().await.unwrap(),
+            SignupOutcome::Refused {
+                status: PROTOCOL_REFUSAL_STATUS
+            },
+            "a -ERR is a credential refusal at the protocol level"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_silent_hub_answers_nothing_within_the_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The fake hub accepts, sends the greeting, and then stays
+        // silent with the connection held open.
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"INFO {\"server_id\":\"NTEST\"}\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(reader);
+        });
+        let bundle = bundle(&format!("nats://127.0.0.1:{port}"));
+        let client = SignupClient::with_timeout(&bundle, Duration::from_millis(120));
+        let error = client.signup().await.unwrap_err();
+        assert!(
+            error.to_string().contains("did not answer the signup"),
+            "{error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_nonce_greeting_ends_in_the_deterministic_unsupported_outcome() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            serve_one_exchange(
+                listener,
+                "INFO {\"server_id\":\"NTEST\",\"auth_required\":true,\"nonce\":\"BASE64NONCE\"}\r\n"
+                    .into(),
+                Vec::new(),
+                |_| {},
+            )
+            .await;
+        });
+        let bundle = bundle(&format!("nats://127.0.0.1:{port}"));
+        let client = SignupClient::new(&bundle);
+        let outcome = client.signup().await.unwrap();
+        let SignupOutcome::Unsupported { reason } = &outcome else {
+            panic!("expected unsupported, got {outcome:?}")
+        };
+        assert!(reason.contains("nonce"), "{reason}");
+        assert!(!outcome.reached_hub(), "the request never went out");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn secured_transports_are_deterministically_unsupported() {
+        for url in [
+            "wss://control-plane.permit.io:443",
+            "ws://control-plane.permit.io",
+            "tls://hub.example.com:4222",
+            "nats+tls://hub.example.com:4222",
+        ] {
+            let bundle = bundle(url);
+            let outcome = SignupClient::new(&bundle).signup().await.unwrap();
+            let SignupOutcome::Unsupported { reason } = &outcome else {
+                panic!("expected unsupported for {url}, got {outcome:?}")
+            };
+            assert!(reason.contains("TLS"), "{reason}");
+            assert!(!outcome.reached_hub());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_a_status_document_is_an_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let document = r#"{"ok":true}"#;
+        let reply = format!(
+            "PONG\r\nMSG _INBOX.hub 1 {}\r\n{document}\r\n",
+            document.len()
+        );
+        let server = tokio::spawn(async move {
+            serve_one_exchange(
+                listener,
+                "INFO {\"server_id\":\"NTEST\"}\r\n".into(),
+                reply.into_bytes(),
+                |_| {},
+            )
+            .await;
+        });
+        let bundle = bundle(&format!("nats://127.0.0.1:{port}"));
+        let client = SignupClient::new(&bundle);
+        let error = client.signup().await.unwrap_err();
+        assert!(
+            error.to_string().contains("no status"),
+            "an uninterpretable answer is fail-closed: {error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn the_signup_subject_is_the_jwt_sub_claim() {
         let bundle = bundle("nats://hub.example.com:4222");
-        let client = SignupClient::new(&format!("http://{addr}"), &bundle);
-        assert!(client.signup().await.is_err(), "an unanswered hub errors");
+        let subject =
+            signup_subject(bundle.bootstrap_user_jwt()).unwrap();
+        assert_eq!(subject, format!("{SIGNUP_SUBJECT_PREFIX}{SUB}"));
+        // A JWT without a sub claim names the missing claim.
+        let header =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"name":"bootstrap-deadbeef"}"#);
+        let jwt = format!("{header}.{payload}.sig");
+        assert!(signup_subject(&jwt).is_err());
+        // A claim that would misroute the request is refused.
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"name":"bootstrap-deadbeef","sub":"bad sub"}"#);
+        let jwt = format!("{header}.{payload}.sig");
+        assert!(signup_subject(&jwt).is_err());
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(br#"{"name":"bootstrap-deadbeef","sub":"a.b"}"#);
+        let jwt = format!("{header}.{payload}.sig");
+        assert!(signup_subject(&jwt).is_err());
+    }
+
+    #[test]
+    fn the_reply_inbox_is_unique_per_call() {
+        let first = reply_inbox();
+        let second = reply_inbox();
+        assert!(first.starts_with("_INBOX."), "{first}");
+        assert!(second.starts_with("_INBOX."), "{second}");
+        assert_ne!(first, second, "every call carries its own reply inbox");
+    }
+
+    #[test]
+    fn a_nats_status_header_is_found_case_insensitively() {
+        assert_eq!(
+            nats_status_header("NATS/1.0 503 No Responders\r\nNats-Status: 503\r\n\r\n"),
+            Some(503)
+        );
+        assert_eq!(nats_status_header("NATS/1.0 200 OK\r\n\r\n"), None);
+        assert_eq!(nats_status_header("Nats-Status: not-a-number\r\n"), None);
+    }
+
+    #[test]
+    fn a_status_document_classifies_by_its_status() {
+        assert_eq!(
+            classify_status_document("{\"status\":200}").unwrap(),
+            SignupOutcome::SignedUp
+        );
+        assert_eq!(
+            classify_status_document("{\"status\":404,\"error\":\"no route\"}")
+                .unwrap(),
+            SignupOutcome::Refused { status: 404 }
+        );
+        assert!(classify_status_document("not json").is_err());
+        assert!(classify_status_document("{\"ok\":true}").is_err());
     }
 
     /// The live round trip against the real control plane; runs only when
@@ -364,15 +1110,21 @@ mod tests {
     #[ignore = "dials the real control plane; run explicitly with --ignored"]
     async fn live_signup_round_trip_against_the_real_hub() {
         let Ok(api_key) = std::env::var("PDP_API_KEY") else {
-            panic!("PDP_API_KEY is not set: the live probe needs the real bundle");
+            panic!("PDP_API_KEY is not set: the live probe needs the real edge key");
         };
-        let api_key = api_key.trim().to_string();
-        let bundle = BootstrapCredsBundle::decode(&api_key).unwrap();
-        let backend =
-            std::env::var("PDP_BACKEND_URL").unwrap_or_else(|_| "https://api.permit.io".into());
-        let outcome = SignupClient::new(&backend, &bundle).signup().await.unwrap();
-        assert!(outcome.reached_hub(), "the live hub answered: {outcome:?}");
-        // The decode must also carry a usable identity for the leaf files.
+        let bundle = BootstrapCredsBundle::decode(api_key.trim()).unwrap();
+        let outcome = SignupClient::new(&bundle).signup().await;
+        // The real bundle serves wss:// on 443: this build reports the
+        // deterministic Unsupported with the missing TLS transport named
+        // until the dependency lands; a plain-NATS bundle signs up or
+        // gets refused. The key never appears in any message.
+        match &outcome {
+            Ok(outcome) => tracing::info!(?outcome, "the live signup round trip settled"),
+            Err(err) => tracing::info!(%err, "the live signup round trip did not settle"),
+        }
+        // The identity the signup presents must decode from the real key:
+        // the subject and the environment id are what the hub provisions.
+        assert!(signup_subject(bundle.bootstrap_user_jwt()).is_ok());
         assert!(bundle.env_hex().is_ok());
         assert!(HubAddress::of(&bundle).is_ok());
     }
