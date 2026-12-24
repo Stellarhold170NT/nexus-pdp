@@ -62,7 +62,7 @@ close with a dedicated engine task runtime (`274f1b5`) and restored stale-limit 
 drop (`3957784`, both independently review-approved). ITEM-058 is complete: the
 edge-forward fact plane is wired into the edge-pdp real-mode public router -
 `POST /facts`, `/v2/facts/{proj}/{env}` and `/cloud/{path}` serve bearer-guarded
-requests (`5c710c9`, judge-approved `lr_01MAKDMGW9QX12QP0TJ4XF8WBH`). Independent
+requests (`5c710c9`, independently review-approved `lr_01MAKDMGW9QX12QP0TJ4XF8WBH`). Independent
 verification at `5c710c9` default stack: edge-pdp 40 unit + boot_persistence 1 +
 storage_live 10 unfiltered (including `index_lifecycle`), edge-forward 47, edge-health
 17, edge-sync 79 passed/1 ignored, clippy `-D warnings` clean across six crates,
