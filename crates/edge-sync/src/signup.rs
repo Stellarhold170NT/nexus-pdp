@@ -211,7 +211,10 @@ impl SignupOutcome {
     /// unsupported exchange never delivered the request.
     #[must_use]
     pub fn reached_hub(&self) -> bool {
-        matches!(self, SignupOutcome::SignedUp | SignupOutcome::Refused { .. })
+        matches!(
+            self,
+            SignupOutcome::SignedUp | SignupOutcome::Refused { .. }
+        )
     }
 }
 
@@ -321,9 +324,7 @@ fn jwt_sub_claim(jwt: &str) -> Result<String, SyncError> {
         .get("sub")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| {
-            SyncError::Hub("the bootstrap JWT payload has no string 'sub' claim".into())
-        })
+        .ok_or_else(|| SyncError::Hub("the bootstrap JWT payload has no string 'sub' claim".into()))
 }
 
 /// The `CONNECT` document the signup sends: the bootstrap user JWT rides
@@ -355,7 +356,12 @@ fn reply_inbox() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    format!("{REPLY_INBOX_PREFIX}{:08x}{:016x}{:04x}", std::process::id(), nanos, call)
+    format!(
+        "{REPLY_INBOX_PREFIX}{:08x}{:016x}{:04x}",
+        std::process::id(),
+        nanos,
+        call
+    )
 }
 
 /// One NATS wire round trip: the `INFO` greeting, the `CONNECT` carrying
@@ -372,9 +378,9 @@ async fn exchange(
         .map_err(|e| SyncError::Hub(format!("the hub signup connection failed: {e}")))?;
     let mut reader = BufReader::new(stream);
     // The server speaks first: the INFO greeting names the auth demands.
-    let greeting_line = wire_line(&mut reader)
-        .await?
-        .ok_or_else(|| SyncError::Hub("the hub closed the connection before the greeting".into()))?;
+    let greeting_line = wire_line(&mut reader).await?.ok_or_else(|| {
+        SyncError::Hub("the hub closed the connection before the greeting".into())
+    })?;
     if let Some(error) = protocol_error(&greeting_line) {
         tracing::warn!(
             error = %preview(error),
@@ -494,7 +500,10 @@ fn parse_greeting(line: &str) -> Result<ServerGreeting, SyncError> {
 /// # Errors
 /// Returns [`SyncError::Hub`] when the reply line is not a NATS MSG or
 /// the payload carries no status document.
-async fn reply_message(rest: &str, reader: &mut BufReader<TcpStream>) -> Result<SignupOutcome, SyncError> {
+async fn reply_message(
+    rest: &str,
+    reader: &mut BufReader<TcpStream>,
+) -> Result<SignupOutcome, SyncError> {
     let size = reply_size(rest, "MSG")?;
     let payload = read_reply_payload(reader, size).await?;
     classify_status_document(&payload)
@@ -612,7 +621,9 @@ fn classify_status_document(payload: &str) -> Result<SignupOutcome, SyncError> {
         )));
     };
     let status = match value.get("status") {
-        Some(serde_json::Value::Number(number)) => number.as_u64().and_then(|n| u16::try_from(n).ok()),
+        Some(serde_json::Value::Number(number)) => {
+            number.as_u64().and_then(|n| u16::try_from(n).ok())
+        }
         Some(serde_json::Value::String(text)) => text.trim().parse::<u16>().ok(),
         _ => None,
     };
@@ -654,18 +665,15 @@ pub(crate) mod test_support {
     use crate::bundle::BootstrapCredsBundle;
     use base64::Engine as _;
 
-    pub(crate) const SEED: &str =
-        "SUACBDFERG1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890AB";
+    pub(crate) const SEED: &str = "SUACBDFERG1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890AB";
     pub(crate) const SUB: &str = "UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR";
 
     /// Builds a valid bundle for the pipeline tests: the caller maps it
     /// onto the config under test.
     pub(crate) fn valid_bundle() -> BootstrapCredsBundle {
-        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(br#"{"alg":"EdDSA"}"#);
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
-            r#"{{"name":"bootstrap-deadbeef","sub":"{SUB}"}}"#
-        ));
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"name":"bootstrap-deadbeef","sub":"{SUB}"}}"#));
         let raw = format!(
             r#"{{"account_pub":"acc-pub-1","bootstrap_user_jwt":"{header}.{payload}.sig","bootstrap_user_seed":"{SEED}","nats_url":"nats://hub.example.com:4222"}}"#
         );
@@ -689,11 +697,9 @@ mod tests {
     const SUB: &str = "UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR";
 
     fn bundle(nats_url: &str) -> BootstrapCredsBundle {
-        let header =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
-            r#"{{"name":"bootstrap-deadbeef","sub":"{SUB}"}}"#
-        ));
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!(r#"{{"name":"bootstrap-deadbeef","sub":"{SUB}"}}"#));
         let raw = format!(
             r#"{{"account_pub":"a","bootstrap_user_jwt":"{header}.{payload}.sig","bootstrap_user_seed":"{SEED}","nats_url":"{nats_url}"}}"#
         );
@@ -717,7 +723,11 @@ mod tests {
         use tokio::io::AsyncBufReadExt as _;
         let (stream, _) = listener.accept().await.unwrap();
         let mut reader = BufReader::new(stream);
-        reader.get_mut().write_all(greeting.as_bytes()).await.unwrap();
+        reader
+            .get_mut()
+            .write_all(greeting.as_bytes())
+            .await
+            .unwrap();
         let mut lines = Vec::new();
         loop {
             let mut line = Vec::new();
@@ -840,15 +850,12 @@ mod tests {
                         // The reply subscription is a _INBOX subject.
                         assert!(lines[1].starts_with("SUB _INBOX."), "{}", lines[1]);
                         assert!(lines[1].ends_with(" 1"), "{}", lines[1]);
-                        let inbox = lines[1]
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap()
-                            .to_string();
+                        let inbox = lines[1].split_whitespace().nth(1).unwrap().to_string();
                         // The signup publication: opal.signup.<sub claim>,
                         // reply-to the inbox, payload the JWT.
                         assert!(
-                            lines[2].starts_with(&format!("PUB {SIGNUP_SUBJECT_PREFIX}{SUB} {inbox} ")),
+                            lines[2]
+                                .starts_with(&format!("PUB {SIGNUP_SUBJECT_PREFIX}{SUB} {inbox} ")),
                             "{}",
                             lines[2]
                         );
@@ -1047,12 +1054,10 @@ mod tests {
     #[test]
     fn the_signup_subject_is_the_jwt_sub_claim() {
         let bundle = bundle("nats://hub.example.com:4222");
-        let subject =
-            signup_subject(bundle.bootstrap_user_jwt()).unwrap();
+        let subject = signup_subject(bundle.bootstrap_user_jwt()).unwrap();
         assert_eq!(subject, format!("{SIGNUP_SUBJECT_PREFIX}{SUB}"));
         // A JWT without a sub claim names the missing claim.
-        let header =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(br#"{"name":"bootstrap-deadbeef"}"#);
         let jwt = format!("{header}.{payload}.sig");
@@ -1094,8 +1099,7 @@ mod tests {
             SignupOutcome::SignedUp
         );
         assert_eq!(
-            classify_status_document("{\"status\":404,\"error\":\"no route\"}")
-                .unwrap(),
+            classify_status_document("{\"status\":404,\"error\":\"no route\"}").unwrap(),
             SignupOutcome::Refused { status: 404 }
         );
         assert!(classify_status_document("not json").is_err());

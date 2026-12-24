@@ -429,8 +429,11 @@ pub trait HubReporter: Send + Sync {
 
 /// Drives the hub pipeline against a reporter: the signup phase once,
 /// then the leaf-link poll loop with the reconnect backoff for a refused
-/// signup (CONTRACT §7.4). Runs until the reporter's lifetime ends; the
-/// wiring holds it as a background task.
+/// signup (CONTRACT §7.4). An unsupported signup feeds the gate nothing:
+/// its hub-dependent components are held down for good, so the online
+/// gate the wiring arms stays closed until the startup readiness
+/// deadline stops the boot (CONTRACT §7.3). Runs until the reporter's
+/// lifetime ends; the wiring holds it as a background task.
 ///
 /// # Errors
 /// Returns the volume-read error of a failed offline evaluation; the
@@ -456,9 +459,9 @@ pub async fn run_pipeline(
     let address = HubAddress::of(&config.bundle)?;
     loop {
         let wait = match &phase {
-            SignupPhase::Refused { .. } => {
-                backoff.next().unwrap_or(crate::offline::RECONNECT_BACKOFF_CEILING)
-            }
+            SignupPhase::Refused { .. } => backoff
+                .next()
+                .unwrap_or(crate::offline::RECONNECT_BACKOFF_CEILING),
             _ => config.leafz_poll,
         };
         tokio::time::sleep(wait).await;
@@ -476,12 +479,22 @@ pub async fn run_pipeline(
             }
         }
         // The leaf link of the local child decides the hub component
-        // statuses; a refused signup retries through the backoff.
-        match probe_leaf_link(config.monitor_port).await {
-            Ok(link) => {
-                report_link(&link, reporter);
+        // statuses; a refused signup retries through the backoff. An
+        // unsupported signup never feeds the gate: its condition is
+        // deterministic (a missing dependency no retry can change), so
+        // the hub-dependent components are held down for good and the
+        // local leaf link's answer cannot lift them (CONTRACT §7.3) —
+        // the online gate the wiring arms stays closed until the
+        // startup readiness deadline stops the boot.
+        if matches!(phase, SignupPhase::Unsupported { .. }) {
+            hold_hub_components_down(reporter);
+        } else {
+            match probe_leaf_link(config.monitor_port).await {
+                Ok(link) => {
+                    report_link(&link, reporter);
+                }
+                Err(_) => report_link(&LeafLink::MonitorDown, reporter),
             }
-            Err(_) => report_link(&LeafLink::MonitorDown, reporter),
         }
         if matches!(phase, SignupPhase::Refused { .. }) {
             match probe_hub(&address).await {
@@ -542,14 +555,31 @@ fn apply_signup_phase(phase: &SignupPhase, reporter: &dyn HubReporter) {
                 reporter.report(component, ComponentStatus::Up);
             }
         }
-        SignupPhase::Refused { .. } | SignupPhase::Unsupported { .. } => {
+        SignupPhase::Refused { .. } => {
             // The refusal reason is logged at the decision site (the
             // CONTRACT §7.5 ERROR/WARN prefixes); the gate stays closed
-            // and the startup readiness deadline stops the boot. The
-            // unsupported exchange additionally never retries: the
-            // condition is deterministic (a missing dependency), so the
-            // pipeline loop arms no signup re-run for it.
+            // and the startup readiness deadline stops the boot.
         }
+        SignupPhase::Unsupported { .. } => {
+            // The reason is logged at the decision site (the CONTRACT
+            // §7.5 ERROR/WARN prefixes). The condition is deterministic
+            // (a missing dependency no retry can change), so the
+            // pipeline loop arms no signup re-run for it and the
+            // hub-dependent components are held down from the start:
+            // the online gate the wiring arms stays closed on them
+            // until the startup readiness deadline stops the boot.
+            hold_hub_components_down(reporter);
+        }
+    }
+}
+
+/// Holds the five hub-dependent components down (CONTRACT §7.3): the
+/// fail-closed posture of a start that cannot perform the signup — no
+/// probe answer may lift them, so the gate stays closed until the
+/// startup readiness deadline stops the boot.
+fn hold_hub_components_down(reporter: &dyn HubReporter) {
+    for component in HUB_COMPONENTS {
+        reporter.report(component, ComponentStatus::Down);
     }
 }
 
@@ -575,7 +605,7 @@ fn report_link(link: &LeafLink, reporter: &dyn HubReporter) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     /// A reporter that records the reports for the assertions.
     #[derive(Default)]
@@ -663,9 +693,7 @@ mod tests {
     fn the_gate_sets_name_the_contract_component_lists() {
         assert_eq!(GateSet::Offline.components().len(), 5);
         assert_eq!(GateSet::Online.components().len(), 10);
-        assert!(GateSet::Online
-            .components()
-            .contains(&Component::HubLink));
+        assert!(GateSet::Online.components().contains(&Component::HubLink));
         assert!(!GateSet::Offline.components().contains(&Component::HubLink));
     }
 
@@ -782,6 +810,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unsupported_signup_holds_the_hub_components_down_and_the_gate_closed() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        // The strongest Up feed the loop could see: the hub answers the
+        // reachability probe (live peer), the local monitor answers with
+        // a connected spoke, and the wss bundle makes the signup
+        // deterministically Unsupported. The pipeline must still never
+        // lift the hub-dependent components: the online gate the wiring
+        // arms (edge-pdp arms `GateSet::Online`) stays closed on them
+        // until the startup readiness deadline stops the boot.
+        let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_port = hub.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, _)) = hub.accept().await {
+                    drop(stream);
+                }
+            }
+        });
+        let monitor = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let monitor_port = monitor.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((mut stream, _)) = monitor.accept().await {
+                    let mut buf = vec![0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"leafnodes":1,"leafs":[{"is_spoke":true}]}"#;
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            }
+        });
+        let dir =
+            std::env::temp_dir().join(format!("hub-pipeline-unsupported-{}", std::process::id()));
+        let mut bundle = crate::signup::test_support::valid_bundle();
+        bundle.nats_url = format!("wss://127.0.0.1:{hub_port}");
+        let config = HubPipelineConfig {
+            bundle,
+            backend_url: "http://127.0.0.1:1".into(),
+            monitor_port,
+            leafz_poll: Duration::from_millis(10),
+            data_dir: dir.clone(),
+            signup_max_age: Duration::from_secs(60),
+            max_stale: None,
+            served: None,
+            fresh_at_millis: None,
+        };
+        let reporter = Arc::new(RecordingReporter::default());
+        let task_reporter = Arc::clone(&reporter);
+        let task = tokio::spawn(async move {
+            let _ = run_pipeline(&config, task_reporter.as_ref()).await;
+        });
+        // Let several leafz ticks pass before aborting the loop.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        task.abort();
+        let _ = task.await;
+        let reports = reporter.reports.lock().unwrap().clone();
+        assert!(
+            !reports.is_empty(),
+            "the pipeline never reported the held-down hub components"
+        );
+        for (component, status) in &reports {
+            if HUB_COMPONENTS.contains(component) {
+                assert_eq!(
+                    status,
+                    &ComponentStatus::Down,
+                    "{component:?} was lifted while the signup is unsupported"
+                );
+            }
+        }
+        // Every hub component was held down from the start (the phase
+        // application precedes the loop's ticks).
+        for component in HUB_COMPONENTS {
+            assert!(
+                reports.iter().any(|(c, _)| c == &component),
+                "{component:?} was never reported down"
+            );
+        }
+        // The gate predicate the wiring runs (edge-pdp
+        // `cold_start_gate_open` over the last reported gate set, which
+        // it arms as `Online`): every component of the gate set must
+        // report up; an unreported component reads down.
+        let gate = reporter
+            .gates
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or(GateSet::Online);
+        let gate_open = gate.clone().components().iter().all(|component| {
+            reports
+                .iter()
+                .rev()
+                .find_map(|(c, status)| (c == component).then_some(*status))
+                .is_some_and(|status| status == ComponentStatus::Up)
+        });
+        assert!(
+            !gate_open,
+            "the {gate:?} gate opened on an unsupported signup"
+        );
+        // No gate report ever dropped the hub components from the gate.
+        assert!(
+            !reporter.gates.lock().unwrap().contains(&GateSet::Offline),
+            "an offline gate report opened the gate on an unsupported signup"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn an_offline_start_with_fresh_data_older_than_max_stale_refuses_to_serve() {
         let dir = std::env::temp_dir().join(format!("hub-pipeline-4-{}", std::process::id()));
         let config = crate::signup::test_support::test_config(|bundle| HubPipelineConfig {
@@ -860,10 +1004,7 @@ mod tests {
         let reports = reporter.reports.lock().unwrap();
         assert_eq!(reports.len(), 5);
         assert_eq!(reports[0], (Component::HubLink, ComponentStatus::Up));
-        assert_eq!(
-            reports[1],
-            (Component::WalMirror, ComponentStatus::Up)
-        );
+        assert_eq!(reports[1], (Component::WalMirror, ComponentStatus::Up));
         drop(reports);
         report_link(&LeafLink::Down, &reporter);
         let reports = reporter.reports.lock().unwrap();
