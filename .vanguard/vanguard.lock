@@ -44,11 +44,11 @@
       "content_hash": "sha256:d149df0a1e3ff831c2a62dc3fad5e4eac710c10e75dec17de6c16feb63f288c6"
     },
     "execution-plan": {
-      "anchor": "3e9385d7c0db40b2d7b66890c31ffafc02fe9de5",
-      "observed_at": "2026-12-23T16:37:22Z",
-      "scope_tree_hash": "sha256v2:5c19e33d55e302095b1c8cd3417abeaf74a86c45569ee507c34c4fa51f920da5",
+      "anchor": "c16b742bdcfc2570d9f434a7aab66a49a5b1ed94",
+      "observed_at": "2026-12-24T07:30:57Z",
+      "scope_tree_hash": "sha256v2:80941ad730f2479d78c8a1fe38bb8928dbe0e8fec648b9c5f1f3117fc1cb7a19",
       "scope_file_count": 146,
-      "content_hash": "sha256:10c47ba15e4ef0a5428f73da23d1a137649ae6b3b88e54eaa4cd268428dba2cf"
+      "content_hash": "sha256:97a33f7470166ed7bc98e6f2938261db5b9b57b82041e5189b9d44f96524d592"
     },
     "governance": {
       "anchor": "7581f5d627f17e01765ccdd54803b9ccf571e3c5",
