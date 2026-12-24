@@ -1,0 +1,61 @@
+{
+  "artifact": "nexus-pdp-0.8.12 official trial (owner-approved sandbox run, 2026-12-24)",
+  "image": "permitio/nexus-pdp:0.8.12",
+  "digest": "sha256:0fce3c1b32479badd008dc8e99183ec5d255723e61c248cc31c640657f95d544",
+  "version": "0.8.12+23d4264",
+  "revision": "23d426487999b0fd75cd31e79571873a0e1dc247",
+  "run_date_utc": "2026-12-24T14:12:13Z (boot) .. 14:40Z (revoke cycle)",
+  "environment": {
+    "kind": "REAL Permit cloud hub - no fake hub, no --dev-fake-data-plane",
+    "sandbox": "dind sess-ada362eb (dind-sandbox:29)",
+    "hub_env_id": "80e43af3de984ffcb662f61dd531ca52",
+    "project": "nexus",
+    "auth_bearer": "PDP_API_KEY (edge PDP key) - accepted by the key exchange, no 401",
+    "real_data_created_via_Permit_API": {
+      "resource": { "key": "doc", "actions": ["read", "write"] },
+      "role": { "key": "reader", "permissions": ["doc:read"] },
+      "users": ["beta-user-1", "beta-user-2"],
+      "tenant": "default",
+      "assignment": "beta-user-1 -> reader @default (id 8a1def6a55cd41b3a57a80af8649f891)"
+    }
+  },
+  "answers": {
+    "q1_reads_current_snapshot": {
+      "verdict": "YES",
+      "evidence": [
+        "seeded the leaf-local POLICY_DATA store from the cold-start snapshot (bucket POLICY_DATA)",
+        "seeded the leaf-local POLICY_FILES store from the cold-start snapshot's bundle (default.bundle rev 9)",
+        "KV_RECORD born at this cold start: generation gen-0",
+        "the store is at this binary's latest migration marker=migration_driver_converged version=6",
+        "binary embeds surrealdb-core-4.0.1 + surrealkv - exactly the hub-writer stack (MATRIX 3.1 drift resolved)"
+      ]
+    },
+    "q2_opens_port_7000": {
+      "verdict": "YES",
+      "evidence": [
+        "readiness gate open - binding the public authz port",
+        "public authz API listening port=7000",
+        "GET /health -> 200"
+      ]
+    },
+    "q3_allow_and_deny_with_real_data": {
+      "verdict": "YES",
+      "decision_samples": [
+        { "user": "beta-user-1 (role reader)", "action": "read", "resource": "doc:d1", "http": 200, "allow": true, "debug": "RBAC allowing_roles reader" },
+        { "user": "beta-user-2 (no role)", "action": "read", "resource": "doc:d1", "http": 200, "allow": false, "debug": "NO_PERMISSION - does not have any role that grants read" },
+        { "user": "beta-user-1", "action": "write", "resource": "doc:d1", "http": 200, "allow": false, "debug": "NO_PERMISSION - role grants read only" },
+        { "user": "beta-user-1 AFTER revoke (assignment deleted, 204)", "action": "read", "resource": "doc:d1", "http": 200, "allow": false, "debug": "NO_PERMISSION" },
+        { "user": "beta-user-1 AFTER re-grant (201)", "action": "read", "resource": "doc:d1", "http": 200, "allow": true }
+      ],
+      "propagation_note": "grant/revoke changes reached the edge decision path within ~20s"
+    }
+  },
+  "request_schema_observed_on_0.8.12": {
+    "post_allowed": {
+      "user": "{ \"key\": \"<user_key>\" } (struct, key required; {type,id} rejected)",
+      "action": "plain string, e.g. \"read\" (map {name} rejected)",
+      "resource": "{ \"type\": \"doc\", \"id\": \"d1\" }"
+    }
+  },
+  "provenance": "All decisions against the REAL Permit hub with REAL env data. Evidence class: OBSERVED. Suitable for judge-approved parity reference once pinned by owner."
+}
