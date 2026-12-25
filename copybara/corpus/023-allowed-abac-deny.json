@@ -1,16 +1,25 @@
 {
   "method": "POST",
   "path": "/allowed",
-  "header_names": ["Authorization", "Content-Type"],
+  "header_names": [
+    "Authorization",
+    "Content-Type"
+  ],
   "body": {
-    "tenant": "tenant-synth-001",
-    "user": "user-synth-001",
+    "tenant": "default",
+    "user": {
+      "key": "beta-user-2"
+    },
     "action": "read",
-    "resource": "resource-synth-001",
+    "resource": {
+      "type": "doc",
+      "id": "d1"
+    },
     "context": {
       "attributes": {
         "classification": "public-synthetic"
       }
     }
-  }
+  },
+  "setup": "fixtures provisioned once in the Permit hub environment on 2026-12-24 (resource type doc with read and write actions, role reader granting doc:read, user beta-user-1 assigned reader in tenant default, user beta-user-2 without roles, tenant default); the capture runs only read these fixtures; the 0.8.12 reference reports ABAC as NOT_SUPPORTED on this route, so the recorded deny is RBAC-driven (NO_PERMISSION) with the ABAC branch refusing evaluation"
 }

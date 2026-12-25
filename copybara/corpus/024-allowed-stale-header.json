@@ -1,10 +1,21 @@
 {
   "method": "POST",
   "path": "/allowed",
-  "header_names": ["Authorization", "Content-Type", "X-Permit-Stale-Seconds"],
+  "header_names": [
+    "Authorization",
+    "Content-Type",
+    "X-Permit-Stale-Seconds"
+  ],
   "body": {
-    "tenant": "tenant-synth-002",
-    "user": "user-synth-002",
-    "action": "write"
-  }
+    "tenant": "default",
+    "user": {
+      "key": "beta-user-1"
+    },
+    "action": "read",
+    "resource": {
+      "type": "doc",
+      "id": "d1"
+    }
+  },
+  "setup": "fixtures provisioned once in the Permit hub environment on 2026-12-24 (resource type doc with read and write actions, role reader granting doc:read, user beta-user-1 assigned reader in tenant default, user beta-user-2 without roles, tenant default); the capture runs only read these fixtures; the request carries X-Permit-Stale-Seconds: 120 while connected and the 0.8.12 reference echoes no staleness header on this fresh path, so stale_seconds records absent"
 }
