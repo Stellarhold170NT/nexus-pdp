@@ -303,3 +303,22 @@ These strings are emitted on every successful boot and serve as parity checks (f
 - **Static analysis of the reference container image**: ran boot variant 6 (offline + base64-wrap), recorded the 40 ms `no-bind` window, called `GET https://api.permit.io/v2/api-key/scope` to confirm the raw key is a Permit environment key. All evidence in `GOLDEN-RESPONSES.json` (`boot_attempts[].variant_id == "v6-offline-base64-wrap"`, `control_plane_reachability.v2_api_key_scope`).
 - **Static analysis of the reference container image (current pass)**: added boot variants 7–12 to map the full `BootstrapCredsBundle` schema, discovered `--dev-fake-data-plane` (argv-only), captured the discovery URL `/.well-known/authzen-configuration` and the internal ABAC loopback routes `/v1/abac/evaluate[/bulk]`, `/v1/{actors,instances,tenants}/{...}`. Re-attested the binary versions: edge-pdp `0.8.4+25c4dfc` (rev `25c4dfcf905b02044a3788f71df00ddab855de0a`), opa `1.14.1` (build `c7582cc7f2b483eb8b7f995f2e084ae46b037889`, Go `1.26.11`), nats-server `v2.15.3`. SHA-256 of each binary re-confirmed (see `GOLDEN-RESPONSES.json`).
 - **Documentation baseline**: sections 1–5 authored from the binary's string table and the documented config map.
+
+## 9. Freshness update — 2025-12-25 (rebuild signup protocol corrected)
+
+The rebuild's hub signup was rewritten to match the observed reference behavior
+recorded in `docs/evidence/nexus-pdp-0.8.12-0fce3c1b-20261224.json` and its
+boot log (official image, digest `sha256:0fce3c1b…`, 0.8.12+23d4264):
+
+- Signup is a **NATS request/reply** on `opal.signup.<JWT sub>` carrying the
+  edge PDP key (`PDP_API_KEY`) as the JWT payload — **not** the
+  `GET /v2/pdps/edge-key` HTTP call this document recorded from the 0.8.4
+  strings pass (that endpoint answers 404 on the current hub; see
+  COMPAT-MATRIX row 30, now WIRED).
+- Reply classification: 2xx status document → `SignedUp`; 4xx/5xx documents
+  and `HMSG Nats-Status` → `Refused` (no retry); `-ERR` → `Refused{401}`;
+  silent timeout → `Offline`. `SignupPhase::Unsupported` holds all hub
+  components down and keeps the cold-start gate closed (fail-closed).
+- The full re-pin of this document against the 0.8.12 reference image
+  (digest `sha256:0fce3c1b…`, replacing the 0.8.4 digests in sections above)
+  is owned by ITEM-068 and must not mix 0.8.4 observations.
