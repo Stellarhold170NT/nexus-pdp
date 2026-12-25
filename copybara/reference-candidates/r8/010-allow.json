@@ -1,0 +1,31 @@
+{
+ "run": "r8",
+ "instance": "http://127.0.0.1:7000",
+ "captured_at": "2026-12-25T09:59:16Z",
+ "request": {
+  "method": "POST",
+  "path": "/access/v1/evaluation",
+  "headers": {
+   "Authorization": "<redacted>",
+   "Content-Type": "application/json"
+  },
+  "body": {
+   "subject": {
+    "type": "user",
+    "id": "beta-user-1"
+   },
+   "action": {
+    "name": "read"
+   },
+   "resource": {
+    "type": "doc",
+    "id": "d1"
+   },
+   "context": {}
+  }
+ },
+ "response": {
+  "status": "200",
+  "body_sha16": "a9e0b7b4cc24627a"
+ }
+}

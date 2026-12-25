@@ -1,0 +1,23 @@
+{
+ "run": "r8",
+ "instance": "http://127.0.0.1:7000",
+ "captured_at": "2026-12-25T09:59:16Z",
+ "request": {
+  "method": "POST",
+  "path": "/user-permissions",
+  "headers": {
+   "Authorization": "<redacted>",
+   "Content-Type": "application/json"
+  },
+  "body": {
+   "user": {
+    "key": "beta-user-1"
+   },
+   "tenant": "default"
+  }
+ },
+ "response": {
+  "status": "200",
+  "body_sha16": "5018cb1d66e7fc30"
+ }
+}

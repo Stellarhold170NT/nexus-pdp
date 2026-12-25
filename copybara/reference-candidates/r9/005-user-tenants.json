@@ -1,0 +1,22 @@
+{
+ "run": "r9",
+ "instance": "http://127.0.0.1:7000",
+ "captured_at": "2026-12-25T09:59:47Z",
+ "request": {
+  "method": "POST",
+  "path": "/user-tenants",
+  "headers": {
+   "Authorization": "<redacted>",
+   "Content-Type": "application/json"
+  },
+  "body": {
+   "user": {
+    "key": "beta-user-1"
+   }
+  }
+ },
+ "response": {
+  "status": "200",
+  "body_sha16": "65fc098bb6dd8d19"
+ }
+}

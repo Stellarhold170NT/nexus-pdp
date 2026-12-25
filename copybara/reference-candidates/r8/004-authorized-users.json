@@ -1,0 +1,25 @@
+{
+ "run": "r8",
+ "instance": "http://127.0.0.1:7000",
+ "captured_at": "2026-12-25T09:59:16Z",
+ "request": {
+  "method": "POST",
+  "path": "/authorized_users",
+  "headers": {
+   "Authorization": "<redacted>",
+   "Content-Type": "application/json"
+  },
+  "body": {
+   "resource": {
+    "type": "doc",
+    "id": "d1"
+   },
+   "action": "read",
+   "tenant": "default"
+  }
+ },
+ "response": {
+  "status": "200",
+  "body_sha16": "1c757d1b145398ce"
+ }
+}

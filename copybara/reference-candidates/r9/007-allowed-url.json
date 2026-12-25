@@ -1,0 +1,21 @@
+{
+ "run": "r9",
+ "instance": "http://127.0.0.1:7000",
+ "captured_at": "2026-12-25T09:59:47Z",
+ "request": {
+  "method": "POST",
+  "path": "/allowed_url",
+  "headers": {
+   "Authorization": "<redacted>",
+   "Content-Type": "application/json"
+  },
+  "body": {
+   "user": "user-synth-001",
+   "url": "/synthetic/path-001"
+  }
+ },
+ "response": {
+  "status": "404",
+  "body_sha16": "e3b0c44298fc1c14"
+ }
+}

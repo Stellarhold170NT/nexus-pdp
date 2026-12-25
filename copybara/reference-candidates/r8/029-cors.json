@@ -1,0 +1,19 @@
+{
+ "run": "r8",
+ "instance": "http://127.0.0.1:7000",
+ "captured_at": "2026-12-25T09:59:18Z",
+ "request": {
+  "method": "OPTIONS",
+  "path": "/allowed",
+  "headers": {
+   "Authorization": "<redacted>",
+   "Origin": "https://synthetic.invalid",
+   "Access-Control-Request-Method": "POST"
+  },
+  "body": null
+ },
+ "response": {
+  "status": "405",
+  "body_sha16": "e3b0c44298fc1c14"
+ }
+}

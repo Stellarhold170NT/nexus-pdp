@@ -1,0 +1,18 @@
+{
+ "run": "r8",
+ "instance": "http://127.0.0.1:7000",
+ "captured_at": "2026-12-25T09:59:18Z",
+ "request": {
+  "method": "POST",
+  "path": "/policy-updater/trigger",
+  "headers": {
+   "Authorization": "<redacted>",
+   "Content-Type": "application/json"
+  },
+  "body": {}
+ },
+ "response": {
+  "status": "404",
+  "body_sha16": "e3b0c44298fc1c14"
+ }
+}

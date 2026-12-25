@@ -1,0 +1,33 @@
+{
+ "run": "r9",
+ "instance": "http://127.0.0.1:7000",
+ "captured_at": "2026-12-25T09:59:49Z",
+ "request": {
+  "method": "POST",
+  "path": "/allowed",
+  "headers": {
+   "Authorization": "<redacted>",
+   "Content-Type": "application/json"
+  },
+  "body": {
+   "tenant": "default",
+   "user": {
+    "key": "beta-user-2"
+   },
+   "action": "read",
+   "resource": {
+    "type": "doc",
+    "id": "d1"
+   },
+   "context": {
+    "attributes": {
+     "classification": "public-synthetic"
+    }
+   }
+  }
+ },
+ "response": {
+  "status": "200",
+  "body_sha16": "753f7e1c21c6b8e0"
+ }
+}
