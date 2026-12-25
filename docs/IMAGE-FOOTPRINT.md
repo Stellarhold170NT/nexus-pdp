@@ -160,8 +160,8 @@ line, and the fail-closed `edge-pdp failed to start` configuration error.
 ## 9. Recapture record — 2026-12-25 (0.8.12 pin)
 
 - Pin: `permitio/nexus-pdp:0.8.12`, digest
-  `sha256:0fce3c1b…`, version `0.8.12+23d4264`, verified by the coordinator's
-  digest chain (skopeo + umoci) against the owner decision and re-verified
+  `sha256:0fce3c1b…`, version `0.8.12+23d4264`, verified against the owner
+  pin by the unpack digest chain (skopeo + umoci) and re-verified
   here by the binary version banner and the boot-log revision field.
 - Runs: r8 (steady pass) and r9 (restart-cycle pass), 2026-12-25, native host
   run on ports 7000/7001, real hub, no dev flags, credentials only from the
