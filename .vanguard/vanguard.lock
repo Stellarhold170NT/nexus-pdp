@@ -86,9 +86,9 @@
       "content_hash": "sha256:ab769301f581b847c29f4110066834c1101db8a575616704fe8d2a8f26e8d209"
     },
     "process-readme": {
-      "anchor": "7581f5d627f17e01765ccdd54803b9ccf571e3c5",
-      "observed_at": "2026-12-21T03:51:40Z",
-      "scope_tree_hash": "sha256v2:b4745995932ba853d32141f779ecb6dc9e221d2e2e110a74d9e10a5ca14d5f6e",
+      "anchor": "e9df4eb10cc239a0eb0e02a11c8eb1d4b557f5af",
+      "observed_at": "2026-12-25T07:31:35Z",
+      "scope_tree_hash": "sha256v2:ff65c7d3154dd6f98d6ecdd38c89b33038ba00f41ca7e48580ea5c56de2396f0",
       "scope_file_count": 1,
       "content_hash": "sha256:55ad63de2ab550c165aa12c39c440829856a0ff8a10dda6a99852e9a9abfb1ad"
     },
