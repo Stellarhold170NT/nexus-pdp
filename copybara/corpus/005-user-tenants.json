@@ -1,14 +1,8 @@
 {
   "method": "POST",
   "path": "/user-tenants",
-  "header_names": [
-    "Authorization",
-    "Content-Type"
-  ],
+  "header_names": ["Authorization", "Content-Type"],
   "body": {
-    "user": {
-      "key": "beta-user-1"
-    }
-  },
-  "setup": "fixtures provisioned once in the Permit hub environment on 2026-12-24 (resource type doc with read and write actions, role reader granting doc:read, user beta-user-1 assigned reader in tenant default, user beta-user-2 without roles, tenant default); the capture runs only read these fixtures"
+    "user": "user-synth-001"
+  }
 }

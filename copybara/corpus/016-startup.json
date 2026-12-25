@@ -7,7 +7,7 @@
   "body": null,
   "auth": "provided",
   "scenario": "startup",
-  "setup": "controlled restarts of the native reference instance on the box (run r8, 2026-12-25): SIGTERM makes the public port reset connections immediately and the process exits about 0.3s later, and after a relaunch with the identical environment and arguments the public port stays closed for about 15s while the embedded database opens and the cold-start snapshot drains, and the first reachable request is already served 200, so cold records that first reachable response and ready the steady state confirmed 0.5s later; the r8 pass records the reachable steady state for all three steps while run r9 repeats the full restart cycle",
+  "setup": "controlled restarts of the reference instance on the box (run r5, 2026-12-21): SIGTERM at 07:29:09Z makes the public port reset connections immediately and the process exits about 0.4s later, so the shutdown step records the last response served before the reset; relaunch with the identical environment and arguments at 07:29:22Z keeps the public port closed for about 22s while the embedded database opens, and the first reachable request at 07:29:44Z is already served 200, so cold records that first reachable response and ready the steady state confirmed 0.5s later",
   "expect": [
     {
       "name": "cold",

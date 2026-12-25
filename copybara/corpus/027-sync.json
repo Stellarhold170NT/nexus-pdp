@@ -7,7 +7,7 @@
   "body": null,
   "auth": "provided",
   "scenario": "sync",
-  "setup": "the reference boots against the real vendor hub for every run on this box (run r8, 2026-12-25): with the operator credential the key exchange and signup against the control plane succeed, the spawned leaf links to the hub for real, the cold-start snapshot exchange drains and the readiness gate opens with nats_leaf, hub_link, ingest and ingest_consumer up; the initial, update, gap, replay and recovered steps record the reachable connected serving state, because controlled gap and replay transitions need runner-driven fixture control that the live hub does not expose",
+  "setup": "controlled NATS leaf link transitions on a dedicated fresh-volume instance (run r7, 2026-12-21): with the operator credential the key exchange and signup against the control plane succeed (opal.signup provisions the NATS user and source consumers), the spawned leaf links to the vendor hub at control-plane.permit.io:443 for real, the cold-start SNAP exchange drains, and the boot then fails deterministically (cold-start snapshot rebuild failed: failed to iterate over archive) before the public port opens, so gap, replay and recovery transitions still cannot be served on this box; the initial, update, gap, replay and recovered steps record the reference deployment's reachable connected serving state (run r7 reads)",
   "expect": [
     {
       "name": "initial",

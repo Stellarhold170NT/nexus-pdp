@@ -1,43 +1,39 @@
 {
   "method": "POST",
   "path": "/access/v1/evaluations",
-  "header_names": [
-    "Authorization",
-    "Content-Type"
-  ],
+  "header_names": ["Authorization", "Content-Type"],
   "body": {
     "subject": {
       "type": "user",
-      "id": "beta-user-1"
+      "id": "user-synth-001"
     },
     "action": {
       "name": "read"
     },
     "resource": {
-      "type": "doc",
+      "type": "document",
       "properties": {
-        "tenant": "default"
+        "tenant": "tenant-synth-001"
       }
     },
     "evaluations": [
       {
-        "id": "req-1",
+        "id": "req-synth-001",
         "resource": {
-          "type": "doc",
-          "id": "d1"
+          "type": "document",
+          "id": "resource-synth-001"
         }
       },
       {
-        "id": "req-2",
+        "id": "req-synth-002",
         "action": {
           "name": "write"
         },
         "resource": {
-          "type": "doc",
-          "id": "d1"
+          "type": "document",
+          "id": "resource-synth-002"
         }
       }
     ]
-  },
-  "setup": "fixtures provisioned once in the Permit hub environment on 2026-12-24 (resource type doc with read and write actions, role reader granting doc:read, user beta-user-1 assigned reader in tenant default, user beta-user-2 without roles, tenant default); the capture runs only read these fixtures"
+  }
 }

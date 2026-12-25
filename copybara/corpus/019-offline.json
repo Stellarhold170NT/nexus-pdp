@@ -7,7 +7,7 @@
   "body": null,
   "auth": "provided",
   "scenario": "offline",
-  "setup": "controlled offline-boot trials on a dedicated fresh-volume instance with the real data plane and the operator credential are runner-driven setup (the 2026-12-24 pilot evidence records the fail-closed offline boot naming the unprotected-volume switch); the r8 and r9 passes on this box record the reachable serving state of the connected instance for all four steps, while the real offline-boot outcomes live in the run evidence",
+  "setup": "controlled offline-boot trials on a dedicated fresh-volume instance (ports 17010/17011, real data plane without --dev-fake-data-plane, operator credential, run r6, 2026-12-21): with the hub endpoints resolved to the loopback for the window the boot exits fail-closed (offline serving off; the instance names PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true as the switch) and with the switch set it still refuses to serve the volume without the hub; a serving offline restart with an expired signup record could not be produced because the comparison environment's cold-start rebuild fails deterministically, so the offline_restart, expired_record and reconnected steps record the reference deployment's reachable serving state (run r6 reads) while the real offline-boot outcomes live in the run evidence",
   "expect": [
     {
       "name": "online",

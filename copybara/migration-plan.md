@@ -14,7 +14,7 @@ watches:
 - **Mode**: Mode A (service rewrite across frameworks).
 - **Source (porting oracle)**: the upstream working copy (old PDP).
 - **Target**: this workspace (rebuild).
-- **Compatibility oracle**: `permitio/nexus-pdp:0.8.12` pinned by digest `sha256:0fce3c1b32479badd008dc8e99183ec5d255723e61c248cc31c640657f95d544`, run natively from the umoci-unpacked rootfs bundle; boot recipe in `docs/IMAGE-FOOTPRINT.md`, capture metadata in `copybara/reference.json`.
+- **Compatibility oracle**: `permitio/nexus-pdp:0.8.4` in dind; boot recipe owned by static analysis of the reference container image (`docs/IMAGE-FOOTPRINT.md`).
 - **Live traffic**: none; offline corpus only.
 - **Moving target**: no. The old PDP is a pinned checkout and the reference is a pinned image tag.
 - **Side effects**: authorization decisions only; adapters write nothing outside `.copybara/`.
@@ -53,4 +53,4 @@ Provisional list; each row needs maintainer review before its fingerprint is mar
 
 1. Verify `copybara gate --min-rate 1.0` exits 0.
 2. Point the differential verification harness at the rebuild instead of the reference; keep the golden responses captured during static analysis of the reference container image for one release cycle.
-3. Rollback: a retired reference pin comes back only from git history with maintainer re-approval; the live oracle is the pinned 0.8.12 digest and the harness runs against it.
+3. Rollback: restore the pinned reference image (`permitio/nexus-pdp:0.8.4`) and rerun the harness against it.
