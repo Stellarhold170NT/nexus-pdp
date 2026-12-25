@@ -55,6 +55,9 @@ CANDIDATES = REPO / "copybara" / "reference-candidates"
 
 BASE_URL = os.environ.get("GOLDEN_URL", "http://127.0.0.1:7000").rstrip("/")
 HEALTH_URL = os.environ.get("HEALTH_URL", "http://127.0.0.1:7001").rstrip("/")
+# Rootfs of the unpacked reference image; override with NX_REF_ROOTFS when
+# the bundle is unpacked at another location.
+REF_ROOTFS = os.environ.get("NX_REF_ROOTFS", "/opt/nxref/bundle/rootfs")
 BEARER = os.environ.get("GOLDEN_BEARER") or os.environ.get("PDP_API_KEY") or ""
 SECRETS = [s for s in (os.environ.get("GOLDEN_BEARER"), os.environ.get("PDP_API_KEY"),
                        os.environ.get("PERMIT_ENV_KEY")) if s]
@@ -194,16 +197,16 @@ def state_pieces() -> dict:
 def relaunch_reference() -> subprocess.Popen:
     env = dict(os.environ)
     env.update({
-        "SSL_CERT_FILE": "/opt/refimg/bundle/rootfs/etc/ssl/certs/ca-certificates.crt",
+        "SSL_CERT_FILE": f"{REF_ROOTFS}/etc/ssl/certs/ca-certificates.crt",
         "EDGE_DATA_DIR": "/tmp/refdata", "EDGE_DB_PATH": "/tmp/refdata/db",
-        "EDGE_NATS_BIN": "/opt/refimg/bundle/rootfs/usr/local/bin/nats-server",
-        "EDGE_OPA_BIN": "/opt/refimg/bundle/rootfs/usr/local/bin/opa",
+        "EDGE_NATS_BIN": f"{REF_ROOTFS}/usr/local/bin/nats-server",
+        "EDGE_OPA_BIN": f"{REF_ROOTFS}/usr/local/bin/opa",
         "EDGE_HEALTH_PORT": "7001", "EDGE_PUBLIC_PORT": "7000",
         "EDGE_LOG_FORMAT": "json",
     })
-    log = open("/tmp/opencode/ref-restart.log", "a")
+    log = open("/tmp/nx-ref-restart.log", "a")
     return subprocess.Popen(
-        ["/opt/refimg/bundle/rootfs/usr/local/bin/edge-pdp", "run"],
+        [f"{REF_ROOTFS}/usr/local/bin/edge-pdp", "run"],
         stdout=log, stderr=subprocess.STDOUT, env=env)
 
 
