@@ -23,7 +23,7 @@ Verification-first porting plan: behavior is mapped and copied from the old PDP 
 ## Terms
 
 - **old PDP** — `permitio/pdp-v2`, source at the upstream working copy: Rust axum API on :7000, Horizon (Python FastAPI) on :7001, OPA on :8181. Verified against `pdp-server/Cargo.toml:15` (axum), `pyproject.toml:23` (fastapi), `Dockerfile:470-478` (ports 7000, 7001, 8181).
-- **reference** — the real `permitio/nexus-pdp:0.8.4` image in dind (250MB).
+- **reference** — the real `permitio/nexus-pdp:0.8.12` image, pinned by digest `sha256:0fce3c1b32479badd008dc8e99183ec5d255723e61c248cc31c640657f95d544` (version `0.8.12+23d4264`), run natively on the capture host from the umoci-unpacked rootfs bundle.
 - **rebuild** — the Rust workspace in this repository under `crates/`.
 - **corpus** — one recorded HTTP request per file under `copybara/corpus/`.
 - **dind** — the Docker-in-Docker daemon on this machine; `docker` commands run against it.
@@ -62,7 +62,7 @@ Verification-first porting plan: behavior is mapped and copied from the old PDP 
 
 ## Verification contract for a closed reference image
 
-The image is the behavioral oracle. Treat CLI help, legacy source, strings, route lists and boot attempts as leads. The current GOLDEN-RESPONSES.json has zero successful endpoint hits. Keep it as historical discovery evidence. A successful build, identical failures or matching route counts cannot establish parity.
+The image is the behavioral oracle. Treat CLI help, legacy source, strings, route lists and boot attempts as leads. The 2026-12-25 recapture of GOLDEN-RESPONSES.json holds live boots against the real hub and 40 deterministic endpoint hits from runs r8/r9 on the pinned 0.8.12 digest; a successful build, identical failures or matching route counts still cannot establish parity by themselves.
 
 ### Discovery and independent review
 
@@ -74,11 +74,18 @@ The image is the behavioral oracle. Treat CLI help, legacy source, strings, rout
 
 ### Storage evidence for the closed image
 
-The linux/amd64 0.8.4 image config digest is
-`sha256:097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45`.
-Static observations below refer to byte offsets in its 129884000-byte edge-pdp binary.
-They describe embedded migrations. The reviewer verifies the applied version and active
-indexes from a running test database or records the missing observation as unresolved.
+The pinned reference image is `permitio/nexus-pdp:0.8.12` with config digest
+`sha256:0fce3c1b32479badd008dc8e99183ec5d255723e61c248cc31c640657f95d544`
+(version `0.8.12+23d4264`, revision `23d426487999b0fd75cd31e79571873a0e1dc247`,
+edge-pdp binary 190995696 bytes, sha256 `a033618cb4d1411ea9f06823d030cff74d2c2ab7e85e270d34440cd3fb1d48cc`).
+The static byte-offset observations below were measured on the retired 0.8.4
+binary (129884000 bytes, config digest `sha256:097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45`)
+and are kept as historical leads only; the 0.8.12 binary embeds the hub-writer
+stack itself (surrealdb-4.0.1), so the live storage contract now rests on the
+live boot evidence and the LIVE test suite below. Those offsets describe
+embedded migrations of the retired binary. The reviewer verifies the applied
+version and active indexes from a running test database or records the missing
+observation as unresolved.
 
 * 9370228 through 9371645 describe actor and instance facts, assigned edges from actor
   to instance and related edges between instances. Preserve composite identities,
