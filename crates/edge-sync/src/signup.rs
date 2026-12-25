@@ -311,7 +311,7 @@ fn signup_subject(jwt: &str) -> Result<String, SyncError> {
 /// # Errors
 /// Returns [`SyncError::Hub`] when the payload is not base64 JSON or
 /// carries no string `sub` claim.
-fn jwt_sub_claim(jwt: &str) -> Result<String, SyncError> {
+pub(crate) fn jwt_sub_claim(jwt: &str) -> Result<String, SyncError> {
     use base64::Engine as _;
     let segment = jwt.split('.').nth(1).unwrap_or_default();
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -330,7 +330,7 @@ fn jwt_sub_claim(jwt: &str) -> Result<String, SyncError> {
 /// The `CONNECT` document the signup sends: the bootstrap user JWT rides
 /// the auth token, and the headers capability opts the client into the
 /// `Nats-Status` header replies (the no-responders refusal shape).
-fn connect_document(jwt: &str) -> String {
+pub(crate) fn connect_document(jwt: &str) -> String {
     serde_json::json!({
         "auth_token": jwt,
         "tls_required": false,
@@ -440,7 +440,7 @@ async fn exchange(
 }
 
 /// Reads one CRLF-terminated protocol line; `None` means the peer closed.
-async fn wire_line(reader: &mut BufReader<TcpStream>) -> Result<Option<String>, SyncError> {
+pub(crate) async fn wire_line(reader: &mut BufReader<TcpStream>) -> Result<Option<String>, SyncError> {
     let mut line = Vec::new();
     let read = reader
         .read_until(b'\n', &mut line)
@@ -456,7 +456,7 @@ async fn wire_line(reader: &mut BufReader<TcpStream>) -> Result<Option<String>, 
 }
 
 /// The `-ERR` protocol error text of a wire line, if the line is one.
-fn protocol_error(line: &str) -> Option<&str> {
+pub(crate) fn protocol_error(line: &str) -> Option<&str> {
     if line == "-ERR" {
         return Some("");
     }

@@ -1,0 +1,349 @@
+//! The hub data-feed source (CONTRACT §1, §8): the change stream of the
+//! cloud data — the grants, the relations and the resource attributes the
+//! hub distributes — as one [`ChangeSource`] the ingest pipeline consumes.
+//! It dials the bundle's NATS URL as a plain-NATS client the way the
+//! signup does, subscribes the data subject of the signed-up user, and
+//! buffers every change transaction the hub publishes onto that
+//! subscription; the ingest pipeline then pulls from the buffer with the
+//! same resume-from-applied-position contract as the durable local WAL.
+//!
+//! The feed speaks the same wire shapes as the signup exchange (edge-sync
+//! `signup.rs`): the server greets first, the client sends `CONNECT`
+//! carrying the bootstrap user JWT as the auth token, then `SUB` and
+//! `PING`. Every `MSG` payload on the subscription is one JSON change
+//! transaction; a payload that does not decode is dropped with a warning,
+//! never invented into a transaction. A duplicate position (a mirror
+//! replay after a reconnect) replaces the buffered copy only when its
+//! content differs; the convergent merge settles either way, so the
+//! ingest result never depends on the replay.
+
+use std::sync::Mutex;
+use std::time::Instant;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+use crate::signup::{connect_document, jwt_sub_claim, wire_line, HubAddress};
+use crate::types::{ChangeTransaction, SyncError};
+
+use super::source::ChangeSource;
+
+/// The subject prefix of the cloud data feed: the hub publishes the
+/// change transactions of the signed-up account's data on
+/// `opal.data.<the JWT's sub claim>`, the same subject-naming convention
+/// the signup request uses (`opal.signup.<sub>`).
+pub const DATA_SUBJECT_PREFIX: &str = "opal.data.";
+
+/// The connect/read budget of the feed handshake: the signup's hub
+/// probe window applies here too, so a silent hub never hangs the boot.
+const FEED_TIMEOUT: std::time::Duration = crate::signup::HUB_PROBE_TIMEOUT;
+
+/// The hub data feed as one change source. The buffer holds the
+/// transactions the subscription delivered, ordered by position; the
+/// ingest pipeline fetches out of it from the applied position on.
+pub struct HubChangeSource {
+    inner: Mutex<FeedBuffer>,
+}
+
+#[derive(Default)]
+struct FeedBuffer {
+    transactions: Vec<ChangeTransaction>,
+    newest_seen: Option<u64>,
+    last_live: Option<Instant>,
+}
+
+impl HubChangeSource {
+    /// Dials the bundle's NATS URL, subscribes the data subject, and
+    /// leaves the reader task buffering what the hub publishes. The
+    /// connection failure is an error of this call; everything after the
+    /// handshake (a close, a refusal, an undecodable payload) only ends
+    /// the reader, and the feed keeps answering the pipeline with what it
+    /// buffered — the edge serves the volume data until the feed returns.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Hub`] when the subject derivation fails or
+    /// the handshake produces no subscription (connect, greeting, or
+    /// write failure within [`FEED_TIMEOUT`]).
+    pub async fn connect(
+        bundle: &crate::bundle::BootstrapCredsBundle,
+    ) -> Result<std::sync::Arc<Self>, SyncError> {
+        let address = HubAddress::of(bundle)?;
+        let subject = format!(
+            "{DATA_SUBJECT_PREFIX}{}",
+            jwt_sub_claim(bundle.bootstrap_user_jwt())?
+        );
+        let connect = tokio::time::timeout(FEED_TIMEOUT, async {
+            let stream = TcpStream::connect((address.host.as_str(), address.port))
+                .await
+                .map_err(|e| SyncError::Hub(format!("the hub data feed failed to connect: {e}")))?;
+            subscribe(stream, &subject, bundle.bootstrap_user_jwt()).await
+        })
+        .await
+        .map_err(|_| SyncError::Hub("the hub data feed did not answer within the budget".into()))??;
+
+        let source = std::sync::Arc::new(Self {
+            inner: Mutex::new(FeedBuffer::default()),
+        });
+        let reader_source = std::sync::Arc::clone(&source);
+        tokio::spawn(async move {
+            read_feed(connect, reader_source).await;
+        });
+        Ok(source)
+    }
+
+    /// Buffers one wire frame: `line` is the protocol line, `payload` the
+    /// frame body. A `MSG` payload that decodes as a change transaction
+    /// enters the buffer in position order; a duplicate position keeps
+    /// the first copy (a mirror replay carries the same content; if it
+    /// does not, the convergent merge still settles it).
+    fn buffer_frame(&self, line: &str, payload: &[u8]) {
+        let Some(rest) = line.strip_prefix("MSG ") else {
+            return;
+        };
+        let Ok(transaction) = serde_json::from_slice::<ChangeTransaction>(payload) else {
+            tracing::warn!(
+                subject = %rest.split_whitespace().next().unwrap_or_default(),
+                "the hub data feed carried a payload that is not a change transaction"
+            );
+            return;
+        };
+        let mut buffer = self.lock();
+        if let Err(slot) = buffer
+            .transactions
+            .binary_search_by_key(&transaction.position, |tx| tx.position)
+        {
+            buffer.transactions.insert(slot, transaction);
+        }
+        if buffer
+            .newest_seen
+            .is_none_or(|newest| newest < buffer.transactions.last().map_or(0, |tx| tx.position))
+        {
+            buffer.newest_seen = buffer.transactions.last().map(|tx| tx.position);
+        }
+        buffer.last_live = Some(Instant::now());
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FeedBuffer> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The handshake of one feed connection: greeting, `CONNECT`, the data
+/// subscription, and the liveness `PING`. Returns the connected stream
+/// for the reader.
+async fn subscribe(stream: TcpStream, subject: &str, jwt: &str) -> Result<TcpStream, SyncError> {
+    let mut reader = BufReader::new(stream);
+    // The server speaks first; a protocol refusal before the handshake
+    // completes is a credential rejection the feed reports.
+    let greeting = match tokio::time::timeout(FEED_TIMEOUT, wire_line(&mut reader)).await {
+        Ok(Ok(Some(greeting))) => greeting,
+        Ok(Ok(None)) => {
+            return Err(SyncError::Hub(
+                "the hub closed the feed connection before the greeting".into(),
+            ))
+        }
+        Ok(Err(e)) => return Err(SyncError::Hub(format!("the hub data feed read failed: {e}"))),
+        Err(_) => {
+            return Err(SyncError::Hub(
+                "the hub data feed greeting did not arrive within the budget".into(),
+            ))
+        }
+    };
+    if greeting.starts_with("-ERR") {
+        let detail = crate::signup::protocol_error(&greeting)
+            .unwrap_or(greeting.as_str())
+            .to_string();
+        return Err(SyncError::Hub(format!("the hub refused the data feed: {detail}")));
+    }
+    let request = format!(
+        "CONNECT {connect}\r\nSUB {subject} 1\r\nPING\r\n",
+        connect = connect_document(jwt),
+    );
+    reader
+        .get_mut()
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| SyncError::Hub(format!("the hub data feed subscription failed: {e}")))?;
+    Ok(reader.into_inner())
+}
+
+/// The reader of one feed connection: frames until the peer closes. The
+/// connection carries no state the store depends on — its end only stops
+/// the buffer from growing.
+async fn read_feed(stream: TcpStream, source: std::sync::Arc<HubChangeSource>) {
+    let mut reader = BufReader::new(stream);
+    loop {
+        let line = match wire_line(&mut reader).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return, // the hub closed the feed
+            Err(e) => {
+                tracing::warn!(error = %e, "the hub data feed read failed");
+                return;
+            }
+        };
+        if line.starts_with("MSG ") {
+            // The frame header names the byte count; the payload follows
+            // with its own CRLF.
+            let size = line
+                .split_whitespace()
+                .next_back()
+                .and_then(|field| field.parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut payload = vec![0u8; size];
+            if reader.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            let mut crlf = [0u8; 2];
+            if reader.read_exact(&mut crlf).await.is_err() {
+                return;
+            }
+            source.buffer_frame(&line, &payload);
+        }
+        // PING, +OK, a re-sent INFO: not data, keep reading.
+    }
+}
+
+#[async_trait::async_trait]
+impl ChangeSource for HubChangeSource {
+    async fn fetch(&self, from: u64, limit: u32) -> Result<Vec<ChangeTransaction>, SyncError> {
+        let mut buffer = self.lock();
+        let window: Vec<ChangeTransaction> = buffer
+            .transactions
+            .iter()
+            .filter(|tx| tx.position >= from)
+            .take(limit as usize)
+            .cloned()
+            .collect();
+        // The returned window is the consumed prefix: the pipeline holds
+        // it, and a later reconnect replay settles through the convergent
+        // merge, so the buffer never grows past what the pipeline
+        // consumed.
+        let cutoff = window
+            .last()
+            .map_or(from.saturating_sub(1), |tx| tx.position);
+        buffer.transactions.retain(|tx| tx.position > cutoff);
+        Ok(window)
+    }
+
+    async fn oldest_retained(&self) -> Result<u64, SyncError> {
+        let buffer = self.lock();
+        Ok(buffer
+            .transactions
+            .first()
+            .map_or(0, |tx| tx.position))
+    }
+
+    async fn newest(&self) -> Result<Option<u64>, SyncError> {
+        Ok(self.lock().newest_seen)
+    }
+
+    fn mark_live(&self) {
+        self.lock().last_live = Some(Instant::now());
+    }
+
+    fn last_live(&self) -> Option<Instant> {
+        self.lock().last_live
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ChangeOperation, OperationAction, TransactionId};
+
+    /// One transaction of one operation at `position`.
+    fn tx(position: u64, record: &str) -> ChangeTransaction {
+        ChangeTransaction {
+            transaction_id: TransactionId(format!("01ARZ3NDEKTSV4RRFFQ69G5FA{position:02}")),
+            position,
+            timestamp_millis: 1_700_000_000_000,
+            operations: vec![ChangeOperation {
+                record: record.into(),
+                action: OperationAction::Set,
+                value: Some(serde_json::json!({"v": position})),
+                version: 1_000 + position,
+            }],
+        }
+    }
+
+    fn frame(transaction: &ChangeTransaction) -> (String, Vec<u8>) {
+        let payload = serde_json::to_vec(transaction).unwrap();
+        (
+            format!("MSG opal.data.test 1 {}", payload.len()),
+            payload,
+        )
+    }
+
+    #[test]
+    fn frames_buffer_in_position_order_and_dedupe() {
+        let source = HubChangeSource {
+            inner: Mutex::new(FeedBuffer::default()),
+        };
+        for position in [3u64, 1, 2] {
+            let (line, payload) = frame(&tx(position, "actor:1"));
+            source.buffer_frame(&line, &payload);
+        }
+        // A duplicate of position 2 does not double the buffer.
+        let (line, payload) = frame(&tx(2, "actor:1"));
+        source.buffer_frame(&line, &payload);
+        assert_eq!(source.inner.lock().unwrap().transactions.len(), 3);
+        assert!(source.last_live().is_some());
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_the_buffer_in_position_order() {
+        let source = HubChangeSource {
+            inner: Mutex::new(FeedBuffer::default()),
+        };
+        for position in [3u64, 1, 2] {
+            let (line, payload) = frame(&tx(position, "actor:1"));
+            source.buffer_frame(&line, &payload);
+        }
+        let positions: Vec<u64> = source
+            .fetch(1, 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|tx| tx.position)
+            .collect();
+        assert_eq!(positions, vec![1, 2, 3]);
+        assert_eq!(source.newest().await.unwrap(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_payload_that_is_not_a_transaction_is_dropped_with_a_warning() {
+        let source = HubChangeSource {
+            inner: Mutex::new(FeedBuffer::default()),
+        };
+        source.buffer_frame("MSG opal.data.test 1 7", b"not json");
+        assert_eq!(source.inner.lock().unwrap().transactions.len(), 0);
+        assert!(source.newest().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_trims_the_consumed_prefix_and_keeps_the_newest_seen() {
+        let source = HubChangeSource {
+            inner: Mutex::new(FeedBuffer::default()),
+        };
+        for position in 1..=5u64 {
+            let (line, payload) = frame(&tx(position, "actor:1"));
+            source.buffer_frame(&line, &payload);
+        }
+        let window = source.fetch(2, 2).await.unwrap();
+        assert_eq!(
+            window.iter().map(|tx| tx.position).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        // Positions up to `from - 1` leave the buffer; the newest seen
+        // stays for the gap detector.
+        let buffered = source.inner.lock().unwrap().transactions.clone();
+        assert_eq!(
+            buffered.iter().map(|tx| tx.position).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert_eq!(source.newest().await.unwrap(), Some(5));
+        assert_eq!(source.oldest_retained().await.unwrap(), 4);
+    }
+}

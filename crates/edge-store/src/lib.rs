@@ -14,6 +14,7 @@
 pub mod facts;
 pub mod generations;
 pub mod heartbeat;
+pub mod ingest_map;
 pub mod markers;
 mod record_key;
 pub mod records;
@@ -376,8 +377,15 @@ impl HeartbeatWrite for EngineHeartbeat {
 
 #[async_trait]
 impl ChangeApplier for EdgeStore {
+    /// One settled transaction: the serving rows of the facts graph
+    /// first (the ingestion mapping of CONTRACT §1), then the verbatim
+    /// record rows — both under the one active lock, so a decision never
+    /// reads half of a multi-part change (CONTRACT §8). A rejected
+    /// operation settles nothing: the mapping runs before any write.
     async fn apply(&self, transaction: &ChangeTransaction) -> Result<ApplyOutcome, SyncError> {
-        self.active.lock().await.cache.apply(transaction).await
+        let active = self.active.lock().await;
+        ingest_map::settle(&active.cache, transaction)?;
+        active.cache.apply(transaction).await
     }
 
     /// The last settled position, floored by the position the served
@@ -511,6 +519,10 @@ pub async fn run_fresh_ticker(
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod store_tests;
+
+#[cfg(test)]
+#[path = "ingest_map_tests.rs"]
+mod ingest_map_tests;
 
 #[cfg(test)]
 #[path = "reopen_tests.rs"]

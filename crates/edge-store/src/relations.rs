@@ -239,7 +239,7 @@ impl super::records::RecordCache {
     /// One settlement of one edge: the create and update branches of the
     /// embedded relation functions, with `alive` deciding whether the
     /// settlement writes or clears the tombstone flag.
-    fn write_relation(
+    pub(crate) fn write_relation(
         &self,
         settlement: &RelationSettlement,
         alive: bool,
