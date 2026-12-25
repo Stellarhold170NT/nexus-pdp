@@ -1,0 +1,31 @@
+{
+ "run": "r12",
+ "instance": "http://127.0.0.1:7000",
+ "captured_at": "2026-12-25T10:12:35Z",
+ "request": {
+  "method": "POST",
+  "path": "/access/v1/evaluation",
+  "headers": {
+   "Authorization": "<redacted>",
+   "Content-Type": "application/json"
+  },
+  "body": {
+   "subject": {
+    "type": "user",
+    "id": "user-synth-001"
+   },
+   "action": {
+    "name": "write"
+   },
+   "resource": {
+    "type": "document",
+    "id": "resource-synth-001"
+   },
+   "context": {}
+  }
+ },
+ "response": {
+  "status": "200",
+  "body_sha16": "51fb4f5dcf37efff"
+ }
+}

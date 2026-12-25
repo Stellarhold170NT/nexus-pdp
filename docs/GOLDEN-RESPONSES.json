@@ -1,470 +1,671 @@
 {
-  "schema": 1,
-  "captured_at": "2026-12-19T17:35:00Z",
-  "captured_by": "static analysis of the reference container image",
-  "scope": "the reference container image 0.8.4 baseline footprint + boot attempts",
-  "image": {
-    "name": "the reference container image",
-    "tag": "0.8.4",
-    "image_id": "sha256:097fe78ec6ad7628c3044cf236b6b1599b40865a799b26abf8cbdb3b7d879c45",
-    "size_bytes": 262144000,
-    "size_mib": 250,
-    "base": "debian:bookworm (Bazel-built layers)",
-    "entrypoint": [
-      "/usr/local/bin/edge-pdp",
-      "run"
-    ],
-    "exposed_ports": [
-      "7000/tcp",
-      "7001/tcp"
-    ],
-    "default_user": "10001:10001",
-    "default_env": {
-      "EDGE_DATA_DIR": "/var/lib/edge-pdp",
-      "EDGE_DB_PATH": "/var/lib/edge-pdp/db",
-      "EDGE_NATS_BIN": "/usr/local/bin/nats-server",
-      "EDGE_OPA_BIN": "/usr/local/bin/opa",
-      "EDGE_HEALTH_PORT": "7001",
-      "EDGE_PUBLIC_PORT": "7000",
-      "EDGE_LOG_FORMAT": "json",
-      "HOME": "/var/lib/edge-pdp"
-    },
-    "healthcheck": {
-      "test": [
-        "/usr/local/bin/edge-pdp",
-        "healthcheck"
-      ],
-      "interval_s": 10,
-      "timeout_s": 3,
-      "start_period_s": 30,
-      "retries": 3
-    }
-  },
-  "binaries": {
-    "edge-pdp": {
-      "path": "image:usr/local/bin/edge-pdp",
-      "size_bytes": 129884000,
-      "format": "ELF64 little-endian x86-64",
-      "sha256": "564acb0e2a983e1446101bce9d00c591fe092ae60b0da81b90c1725ee3e66d00",
-      "version_in_binary": "0.8.4+25c4dfc",
-      "revision_in_binary": "25c4dfcf905b02044a3788f71df00ddab855de0a",
-      "rustc_version": "1.98.1 (48a229cea 2026-09-01)",
-      "clang_version": "22.1.0-rc2",
-      "verification": "strings -n 4 image:usr/local/bin/edge-pdp | grep -E '0\\.8\\.4\\+[0-9a-f]+'"
-    },
-    "opa": {
-      "path": "image:usr/local/bin/opa",
-      "size_bytes": 76649092,
-      "sha256": "80da53ea6a7cc0bca3e7b9b1e058799b17d1206a6dcd139145744f17abdff4e5",
-      "version_output": "Version: 1.14.1\nBuild Commit: c7582cc7f2b483eb8b7f995f2e084ae46b037889\nBuild Timestamp: 2026-11-23T16:16:30Z\nBuild Hostname: \nGo Version: go1.26.11",
-      "verification": "image:usr/local/bin/opa version"
-    },
-    "nats-server": {
-      "path": "image:usr/local/bin/nats-server",
-      "size_bytes": 19117749,
-      "sha256": "c1a56aca1f0210120dd816a345a7da7561ad0adee9bcac59e1be5d7d111031f2",
-      "version_output": "nats-server: v2.15.3",
-      "verification": "image:usr/local/bin/nats-server --version"
-    }
-  },
-  "routes_found_in_binary": {
-    "_command": "strings -n 4 image:usr/local/bin/edge-pdp | grep -E '^/' | sort -u",
-    "present": [
-      "/allowed",
-      "/user-permissions",
-      "/authorized_users",
-      "/user-tenants",
-      "/access/v1/evaluation",
-      "/access/v1/evaluations",
-      "/access/v1/search/subject",
-      "/access/v1/search/resource",
-      "/access/v1/search/action",
-      "/health",
-      "/healthy",
-      "/ready",
-      "/metrics",
-      "/leafz",
-      "/v1/logs",
-      "/v2/fact",
-      "/.well-known/authzen-configuration",
-      "/health/detail",
-      "/v1/abac/evaluate",
-      "/v1/abac/evaluate/bulk",
-      "/v1/actors/{actor_id}/triples",
-      "/v1/instances/{instance_id}/triples",
-      "/v1/tenants/attributes",
-      "/v2/facts/{proj}/{env}/{*path}",
-      "/cloud/{*path}",
-      "/facts/{*path}",
-      "/v2/decision-logs/ingress"
-    ],
-    "absent_or_disabled": [
-      "/sdk",
-      "all-tenants",
-      "allowed_url",
-      "/local/* (external)",
-      "CORS"
-    ]
-  },
-  "env_vars_found_in_binary": {
-    "_command": "strings -n 4 image:usr/local/bin/edge-pdp | grep -oE '(PDP|EDGE)_[A-Z_]+' | sort -u",
-    "count_unique": 111,
-    "subsets": {
-      "credentials": [
-        "PDP_API_KEY",
-        "PDP_PROJECT_API_KEY",
-        "PDP_ORG_API_KEY",
-        "PDP_ACTIVE_ENV",
-        "PDP_ACTIVE_PROJECT",
-        "PDP_BACKEND_URL",
-        "PDP_CONTROL_PLANE"
-      ],
-      "behaviour": [
-        "PDP_DEBUG",
-        "PDP_DECISION_LOG_TOKEN",
-        "PDP_MAX_STALE_SECS",
-        "PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME",
-        "PDP_SIGNUP_RECORD_MAX_AGE_SECS",
-        "PDP_SIGNUP_FENCED_WAIT_SECS",
-        "PDP_LOCAL_FACTS_WAIT_TIMEOUT",
-        "PDP_LOCAL_FACTS_TIMEOUT_POLICY"
-      ],
-      "tunables": [
-        "PDP_ABAC_LIST_TIMEOUT_MS",
-        "PDP_TENANT_ATTRIBUTES_MAX_READ_BYTES",
-        "PDP_TENANT_ATTRIBUTES_MAX_ADDED_BYTES",
-        "PDP_OPA_BUNDLE_POLLING_MIN_DELAY_SECONDS",
-        "PDP_OPA_BUNDLE_POLLING_MAX_DELAY_SECONDS",
-        "PDP_OPA_DECISION_LOG_UPLOAD_SIZE_LIMIT"
-      ],
-      "storage": [
-        "PDP_ROOT_TENANT",
-        "PDP_RUNTIME_DIR"
-      ],
-      "edge_storage": [
-        "EDGE_DATA_DIR",
-        "EDGE_DB_PATH",
-        "EDGE_PUBLIC_PORT",
-        "EDGE_HEALTH_PORT",
-        "EDGE_LOG_FORMAT",
-        "EDGE_PARALLELISM"
-      ],
-      "edge_binaries": [
-        "EDGE_NATS_BIN",
-        "EDGE_OPA_BIN"
-      ],
-      "edge_loopback_ports": [
-        "EDGE_NATS_CLIENT_PORT",
-        "EDGE_NATS_MONITOR_PORT",
-        "EDGE_OPA_PORT",
-        "EDGE_QUERY_PORT",
-        "EDGE_BUNDLE_PORT"
-      ],
-      "edge_auth": [
-        "EDGE_METRICS_TOKEN",
-        "EDGE_QUERY_LOOPBACK_TOKEN",
-        "EDGE_OPA_LISTENER_TOKEN"
-      ],
-      "edge_timing": [
-        "EDGE_CHILD_HEALTHY_TIMEOUT_SECS",
-        "EDGE_CHILD_HEALTH_INTERVAL_SECS",
-        "EDGE_CHILD_INITIAL_STARTUP_DELAY_SECS",
-        "EDGE_CHILD_RESTART_INTERVAL_SECS",
-        "EDGE_CHILD_TERMINATION_TIMEOUT_SECS",
-        "EDGE_DRAIN_TIMEOUT_SECS",
-        "EDGE_BOOT_READINESS_DEADLINE_SECS",
-        "EDGE_COLDSTART_REQUEST_TIMEOUT_SECS",
-        "EDGE_COLDSTART_SUBJECT_BASE",
-        "EDGE_LEAFZ_POLL_SECS",
-        "EDGE_LEAF_LINK_FAILURE_THRESHOLD",
-        "EDGE_GAP_POLL_SECS",
-        "EDGE_SOURCE_ACTIVE_THRESHOLD_SECS",
-        "EDGE_PING_INTERVAL_SECS",
-        "EDGE_NATS_PING_MAX",
-        "EDGE_WAL_RETENTION_INTERVAL_SECS",
-        "EDGE_WAL_RETENTION_MIN_AGE_SECS"
-      ],
-      "edge_streams_buckets": [
-        "EDGE_WAL_LOCAL_STREAM",
-        "EDGE_WAL_DEAD_LETTER_STREAM",
-        "EDGE_WAL_DEAD_LETTER_MAX_MIB",
-        "EDGE_WAL_INFLIGHT_BYTES",
-        "EDGE_KV_LOCAL_BUCKET",
-        "EDGE_SNAP_STREAM",
-        "EDGE_SNAP_SUBJECT_BASE",
-        "EDGE_SNAP_LOCAL_STREAM",
-        "EDGE_POLICY_FILES_BUCKET",
-        "EDGE_POLICY_DATA_BUCKET",
-        "EDGE_BUNDLE_FALLBACK_DELAY_SECS",
-        "EDGE_BUNDLE_WARN_ON_DEFAULT",
-        "EDGE_HUB_API_PREFIX"
-      ],
-      "edge_logs": [
-        "EDGE_DECISION_LOG_OPT_OUT",
-        "EDGE_DECISION_LOG_CONSOLE",
-        "EDGE_DECISION_LOG_INGRESS_URL",
-        "EDGE_DECISION_LOG_INGRESS_ROUTE",
-        "EDGE_NATS_LOG_LEVEL",
-        "EDGE_OPA_LOG_LEVEL",
-        "EDGE_NATS_CREDS_FILE",
-        "EDGE_OPA_STATUS_PROMETHEUS"
-      ]
-    }
-  },
-  "architecture_markers": {
-    "supervisor_modules": [
-      "edge-pdp/src/supervisor/child.rs",
-      "edge-pdp/src/supervisor/child_log.rs",
-      "edge-pdp/src/supervisor/nats_server.rs",
-      "edge-pdp/src/supervisor/opa.rs"
-    ],
-    "dataplane_modules": [
-      "edge-pdp/src/dataplane/coldstart.rs",
-      "edge-pdp/src/dataplane/continuity.rs",
-      "edge-pdp/src/dataplane/detector.rs",
-      "edge-pdp/src/dataplane/generation.rs",
-      "edge-pdp/src/dataplane/ingest.rs",
-      "edge-pdp/src/dataplane/kv_record.rs",
-      "edge-pdp/src/dataplane/leaf.rs",
-      "edge-pdp/src/dataplane/policy.rs",
-      "edge-pdp/src/dataplane/reap_clock.rs",
-      "edge-pdp/src/dataplane/rebuild.rs",
-      "edge-pdp/src/dataplane/reseed.rs",
-      "edge-pdp/src/dataplane/retention.rs",
-      "edge-pdp/src/dataplane/snap_reader.rs",
-      "edge-pdp/src/dataplane/source.rs"
-    ],
-    "server_modules": [
-      "edge-pdp/src/servers/api_proxy.rs",
-      "edge-pdp/src/servers/bundle.rs",
-      "edge-pdp/src/servers/facts_wait.rs",
-      "edge-pdp/src/servers/management.rs",
-      "edge-pdp/src/servers/public.rs",
-      "edge-pdp/src/servers/query.rs"
-    ],
-    "external_crates_observed": [
-      "axum",
-      "surrealdb-3.2.4",
-      "surrealdb-core-3.2.4",
-      "matchit-0.8.4",
-      "semver-1.0.28",
-      "async-nats"
-    ],
-    "opa_policy_paths": [
-      "permit.check",
-      "permit.bulk_check",
-      "permit.user_permissions",
-      "permit.authorized_users"
-    ],
-    "opa_listener_default": "http://127.0.0.1:8181",
-    "nats_leaf_default": "nats://localhost:7422",
-    "jetstream_subjects": [
-      "LOCAL_WAL",
-      "EDGE_SNAP_STREAM",
-      "KV_RECORD"
-    ],
-    "bootstrapcredsbundle_fields": [
-      "account_pub",
-      "bootstrap_user_jwt",
-      "bootstrap_user_seed",
-      "nats_url"
-    ],
-    "bootstrap_user_jwt_constraints": [
-      "3-segment JWT",
-      "alg=EdDSA",
-      "payload.name must start with 'bootstrap-' followed by hex token"
-    ],
-    "bootstrap_user_seed_format": "58-char raw NATS user NKEY seed (Crockford base32, prefix 'SU'); NOT PEM-wrapped",
-    "nats_url_constraint": "single URL only; no comma-list",
-    "supervisor_modules_extended": [
-      "edge-pdp/src/auth.rs",
-      "edge-pdp/src/authn_local.rs",
-      "edge-pdp/src/capabilities.rs",
-      "edge-pdp/src/config.rs",
-      "edge-pdp/src/copy_notice.rs",
-      "edge-pdp/src/db_probe.rs",
-      "edge-pdp/src/freshness.rs",
-      "edge-pdp/src/health.rs",
-      "edge-pdp/src/healthcheck.rs",
-      "edge-pdp/src/identity.rs",
-      "edge-pdp/src/key_exchange.rs",
-      "edge-pdp/src/last_signup.rs",
-      "edge-pdp/src/lifecycle.rs",
-      "edge-pdp/src/metrics.rs",
-      "edge-pdp/src/offline_cap.rs",
-      "edge-pdp/src/reconnect.rs",
-      "edge-pdp/src/runtime_heartbeat.rs",
-      "edge-pdp/src/runtime_shutdown.rs",
-      "edge-pdp/src/signup_fence.rs",
-      "edge-pdp/src/stale_report.rs",
-      "edge-pdp/src/tx_callbacks/{mod,registry,store}.rs"
-    ],
-    "server_modules_extended": [
-      "edge-pdp/src/servers/api_proxy.rs",
-      "edge-pdp/src/servers/bundle.rs",
-      "edge-pdp/src/servers/facts_wait.rs",
-      "edge-pdp/src/servers/management.rs",
-      "edge-pdp/src/servers/public.rs",
-      "edge-pdp/src/servers/query.rs"
-    ],
-    "http_frameworks": [
-      "axum-0.8.8",
-      "axum-core-0.5.5",
-      "hyper-1.8.1",
-      "hyper-util-0.1.19",
-      "tokio-tungstenite-0.28.0",
-      "matchit-0.8.4 (axum router)"
-    ],
-    "nats_crate_observed": "nkeys-0.4.5 (bootstrap_user_seed parser)",
-    "db_crate_observed": "surrealdb-3.2.4 + surrealdb-core-3.2.4 (RocksDB-backed, file /usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/surrealdb-3.2.4/src/engine/local/native.rs)"
-  },
-  "boot_attempts": [
-    {
-      "variant_id": "v1-raw-permit-key",
-      "command": "docker run --name nx-real --privileged --user root -p 17000:7000 -p 17001:7001 -e PDP_API_KEY=$(cat $PERMIT_KEY_FILE) -e EDGE_LOG_FORMAT=json -e RUST_LOG=info $REFERENCE_IMAGE",
-      "exit_code": 1,
-      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY is not valid base64: Invalid padding",
-      "interpretation": "$PERMIT_KEY_FILE is a Permit environment API key (raw `permit_key_...`); PDP_API_KEY must be the base64 BootstrapCredsBundle from the dashboard's 'Copy Nexus PDP API Key'."
-    },
-    {
-      "variant_id": "v2-base64-wrapped-permit-key",
-      "command": "python3 -c 'import base64; print(base64.b64encode(open(\"$PERMIT_KEY_FILE\",\"rb\").read().strip()).decode())' | xargs -I {} docker run -e PDP_API_KEY={} ...",
-      "exit_code": 1,
-      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: expected value at line 1 column 1",
-      "interpretation": "base64(API_key) is not the BootstrapCredsBundle shape."
-    },
-    {
-      "variant_id": "v3-project-key-exchange",
-      "command": "docker run --privileged --user root -e PDP_PROJECT_API_KEY=$(cat $PERMIT_KEY_FILE) -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io $REFERENCE_IMAGE",
-      "exit_code": 1,
-      "last_log_line": "configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead",
-      "interpretation": "$PERMIT_KEY_FILE is an environment API key, not a project/org key. Permit API was reached (HTTP 400 reply) so the network path is open."
-    },
-    {
-      "variant_id": "v4-offline-mode-raw-key",
-      "command": "docker run -e PDP_API_KEY=$(cat $PERMIT_KEY_FILE) -e PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true ...",
-      "exit_code": 1,
-      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY is not valid base64: Invalid padding",
-      "interpretation": "Offline mode does not relax the PDP_API_KEY base64-format check."
-    },
-    {
-      "variant_id": "v5-fake-bundle",
-      "command": "docker run -e PDP_API_KEY=$(python3 -c 'import base64; print(base64.b64encode(b\"{\\\"user_jwt\\\":\\\"eyJ.fake\\\",\\\"nats_url\\\":\\\"nats://localhost:4222\\\"}\").decode())') ...",
-      "exit_code": 1,
-      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 78",
-      "interpretation": "Bundle schema requires `account_pub`."
-    },
-    {
-      "variant_id": "v6-offline-base64-wrap",
-      "command": "docker run --name nx-real --privileged -p 17000:7000 -p 17001:7001 --env-file /tmp/pdp-key.env -e PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true -e PDP_SIGNUP_RECORD_MAX_AGE_SECS=604800 $REFERENCE_IMAGE",
-      "env_file_contents": "PDP_API_KEY=$(python3 -c 'import base64,json; print(base64.b64encode(json.dumps({\"environment_api_key\": open(\"$PERMIT_KEY_FILE\").read().strip()}).encode()).decode())')",
-      "exit_code": 1,
-      "exit_duration_ms": 40,
-      "probed_endpoints_during_window": [
-        {
-          "url": "http://127.0.0.1:17000/health",
-          "result": "Failed to connect: 7000 not bound before exit"
-        },
-        {
-          "url": "http://127.0.0.1:17000/healthy",
-          "result": "Failed to connect: 7000 not bound before exit"
-        },
-        {
-          "url": "http://127.0.0.1:17000/ready",
-          "result": "Failed to connect: 7000 not bound before exit"
-        },
-        {
-          "url": "http://127.0.0.1:17001/health",
-          "result": "Failed to connect: 7001 not bound before exit"
-        }
-      ],
-      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 124",
-      "interpretation": "Wrapping the raw key as `{\"environment_api_key\": ...}` does not satisfy BootstrapCredsBundle schema: it still requires `account_pub`. Offline mode (PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true) does not bypass config validation - it only relaxes the policy-store pre-condition after config validation passes. The image exits before any port is bound, so no golden /allowed response is reachable from a running container in this lab. To obtain real /allowed golden responses, an Edge PDP API key (mint via Permit UI Edge PDP panel) is required."
-    },
-    {
-      "variant_id": "v7-dev-fake-project-key",
-      "command": "docker run --rm --privileged --network=host -e PDP_PROJECT_API_KEY=<raw $PERMIT_KEY_FILE> -e PDP_ACTIVE_ENV=default -e PDP_BACKEND_URL=https://api.permit.io $REFERENCE_IMAGE --dev-fake-data-plane",
-      "exit_code": 1,
-      "last_log_line": "configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead",
-      "interpretation": "Reached Permit API (HTTP 400 from key-exchange); proves --dev-fake-data-plane does NOT skip identity establishment."
-    },
-    {
-      "variant_id": "v8-jwt-2-segments",
-      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of {account_pub,bootstrap_user_jwt='<2-segments>',bootstrap_user_seed, nats_url}> $REFERENCE_IMAGE",
-      "exit_code": 1,
-      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bundle's bootstrap_user_jwt is unusable: expected 3 dot-separated JWT segments, found 2",
-      "interpretation": "Bundle decoder accepted base64 + JSON; the JWT validator requires exactly 3 segments."
-    },
-    {
-      "variant_id": "v9-jwt-name-no-prefix",
-      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of {account_pub,bootstrap_user_jwt name='x', bootstrap_user_seed, nats_url}> $REFERENCE_IMAGE",
-      "exit_code": 1,
-      "last_log_line": "configuration error: resolve identity: PDP_API_KEY bundle's bootstrap_user_jwt is unusable: JWT 'name' claim \"x\" does not have the expected 'bootstrap-' prefix",
-      "interpretation": "JWT payload.name must start with 'bootstrap-'."
-    },
-    {
-      "variant_id": "v10-valid-shape-bundle-dev-fake",
-      "command": "docker run --rm --privileged --network=host -e PDP_API_KEY=<base64 of full valid-shape bundle: account_pub='0'*64, bootstrap_user_jwt=<3-segment with name='bootstrap-deadbeef'>, bootstrap_user_seed=<58-char SU... nkey>, nats_url='nats://hub.example.com:4222'> $REFERENCE_IMAGE --dev-fake-data-plane",
-      "exit_code": 1,
-      "last_log_line": "configuration error: establish identity: the hub is unreachable: opal.signup round trip failed: DNS error: failed to lookup address information: No address associated with hostname; not booting offline: only the real data plane boots offline",
-      "interpretation": "Bundle schema fully passes validation; signup now dials bundle.nats_url (hub.example.com) for identity. Confirms required schema: account_pub + bootstrap_user_jwt (3-segment, name='bootstrap-<hex>') + bootstrap_user_seed (58-char SU... NKEY) + nats_url."
-    },
-    {
-      "variant_id": "v11-valid-shape-bundle-nats-url-localhost",
-      "command": "Same as v10 with nats_url=nats://127.0.0.1:4222 (no listener at port)",
-      "exit_code": 1,
-      "last_log_line": "configuration error: establish identity: the hub is unreachable: opal.signup round trip failed: IO error: Connection refused (os error 111); not booting offline: only the real data plane boots offline",
-      "interpretation": "DNS resolved to 127.0.0.1; dial got ECONNREFUSED. Confirms the binary attempts TCP to bundle.nats_url on every boot."
-    },
-    {
-      "variant_id": "v12-valid-shape-bundle-dev-fake-offline",
-      "command": "Same as v10 + PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true + PDP_SIGNUP_RECORD_MAX_AGE_SECS=604800",
-      "exit_code": 1,
-      "last_log_line": "configuration error: establish identity: the hub is unreachable: opal.signup round trip failed: DNS error: ...; not booting offline: only the real data plane boots offline",
-      "interpretation": "--dev-fake-data-plane deliberately bypasses offline-mode gating. To boot offline, the rebuild must run without --dev-fake AND must have a usable last_signup.json on the volume (PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME=true only relaxes the pre-condition; it does NOT skip identity establishment)."
-    }
+ "schema": 1,
+ "captured_at": "2026-12-25T10:12:38Z",
+ "captured_by": "live native capture of the unpacked reference image rootfs (runs r11 and r12) plus static analysis of the same binaries",
+ "scope": "the reference container image 0.8.12 baseline footprint, live boots against the real Permit hub, and live endpoint hits; this file fully replaces the 2026-12-19 0.8.4 capture and no observation is carried over from it",
+ "image": {
+  "name": "permitio/nexus-pdp",
+  "tag": "0.8.12",
+  "digest": "sha256:0fce3c1b32479badd008dc8e99183ec5d255723e61c248cc31c640657f95d544",
+  "version": "0.8.12+23d4264",
+  "revision": "23d426487999b0fd75cd31e79571873a0e1dc247",
+  "unpacked_rootfs_bytes": 314473040,
+  "size_measurement_basis": "du over the umoci-unpacked rootfs bundle on the capture box (the 0.8.4 file recorded a docker-registered 250 MiB image; this box has no docker, so the unpacked rootfs size is the comparable measured value)",
+  "base": "distroless debian (umoci unpacked bundle)",
+  "entrypoint": [
+   "/usr/local/bin/edge-pdp",
+   "run"
   ],
-  "raw_boot_logs": {
-    "variant1_raw_api_key": "{\"timestamp\":\"2026-12-19T16:51:11.730652Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:51:11.731619Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:51:11.784388Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:51:11.789500Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY is not valid base64: Invalid padding\",\"target\":\"edge_pdp\"}",
-    "variant3_project_key_exchange": "{\"timestamp\":\"2026-12-19T16:52:22.364160Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:52:22.365393Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:52:22.398463Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:52:22.652233Z\",\"level\":\"INFO\",\"message\":\"exchanging the API key for the environment's edge PDP key\",\"key\":\"PDP_PROJECT_API_KEY\",\"backend\":\"https://api.permit.io/\",\"env\":\"default\",\"target\":\"edge_pdp::key_exchange\"}\n{\"timestamp\":\"2026-12-19T16:52:23.738501Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead\",\"target\":\"edge_pdp\"}",
-    "variant5_fake_bundle": "{\"timestamp\":\"2026-12-19T16:54:33.441791Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:54:33.444526Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:54:33.493927Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:54:33.503157Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 78\",\"target\":\"edge_pdp\"}",
-    "variant6_offline_base64_wrap": "{\"timestamp\":\"2026-12-19T16:57:13.325169Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}\n{\"timestamp\":\"2026-12-19T16:57:13.326348Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.4+25c4dfc\",\"revision\":\"25c4dfcf905b02044a3788f71df00ddab855de0a\",\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:57:13.361902Z\",\"level\":\"INFO\",\"message\":\"embedded database sizing is above the memory floor\",\"memory_bytes\":8589934592,\"memory_source\":\"host\",\"block_cache_bytes\":3221225472,\"write_buffer_bytes\":67108864,\"floor_bytes\":2415919104,\"target\":\"edge_pdp::lifecycle\"}\n{\"timestamp\":\"2026-12-19T16:57:13.366132Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bootstrap bundle is malformed: PDP_API_KEY did not decode to a valid BootstrapCredsBundle JSON: missing field `account_pub` at line 1 column 124\",\"target\":\"edge_pdp\"}",
-    "variant7_dev_fake_project_key": "{\"timestamp\":\"2026-12-19T17:31:21.474136Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: key exchange: PDP_PROJECT_API_KEY is an environment API key, which the exchange refuses (400): put the environment's edge PDP key in PDP_API_KEY instead\",\"target\":\"edge_pdp\"}",
-    "variant9_jwt_name_no_prefix": "{\"timestamp\":\"2026-12-19T17:32:53.285823Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: resolve identity: PDP_API_KEY bundle's bootstrap_user_jwt is unusable: JWT 'name' claim \\\"x\\\" does not have the expected 'bootstrap-' prefix\",\"target\":\"edge_pdp\"}",
-    "variant10_valid_shape_dev_fake": "{\"timestamp\":\"2026-12-19T17:32:01.041039Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: establish identity: the hub is unreachable: opal.signup round trip failed: DNS error: failed to lookup address information: No address associated with hostname; not booting offline: only the real data plane boots offline\",\"target\":\"edge_pdp\"}",
-    "variant12_valid_shape_dev_fake_offline": "{\"timestamp\":\"2026-12-19T17:24:41.902008Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: establish identity: the hub is unreachable: opal.signup round trip failed: DNS error: ...; not booting offline: only the real data plane boots offline\",\"target\":\"edge_pdp\"}"
+  "exposed_ports": [
+   "7000/tcp",
+   "7001/tcp"
+  ],
+  "runtime": "the binary runs natively on the capture host with EDGE_DATA_DIR/EDGE_DB_PATH on a local volume, EDGE_NATS_BIN and EDGE_OPA_BIN pointing into the unpacked rootfs, and SSL_CERT_FILE pointing at the rootfs CA bundle"
+ },
+ "binaries": {
+  "edge-pdp": {
+   "path": "usr/local/bin/edge-pdp",
+   "size_bytes": 190995696,
+   "sha256": "a033618cb4d1411ea9f06823d030cff74d2c2ab7e85e270d34440cd3fb1d48cc",
+   "version_in_binary": "0.8.12+23d4264",
+   "revision_in_binary": "23d426487999b0fd75cd31e79571873a0e1dc247",
+   "version_source": "edge-pdp --version output and the boot log version/revision fields"
   },
-  "successful_endpoint_hits": [],
-  "control_plane_reachability": {
-    "permit_api": {
-      "url": "https://api.permit.io",
-      "reachable": true,
-      "evidence": "Variant 3 boot reached PDP_BACKEND_URL and received HTTP 400 from /v2/api-key/exchange, proving the network path is open and the protocol works end-to-end."
-    },
-    "v2_api_key_scope": {
-      "url": "https://api.permit.io/v2/api-key/scope",
-      "method": "GET",
-      "auth_header": "Bearer permit_key_nXvt...srTQ (raw env key, value redacted)",
-      "status_code": 200,
-      "response_body": "{\"organization_id\":\"1c42cdd96a4e4e5d83ab1db54a7766c8\",\"project_id\":\"a9f519fcf184493e918b9e096b14ec61\",\"environment_id\":\"80e43af3de984ffcb662f61dd531ca52\"}",
-      "interpretation": "Confirms raw $PERMIT_KEY_FILE is a Permit environment API key (not an Edge PDP key). The Edge PDP API requires a bootstrap bundle with `account_pub`/`user_jwt`/`nats_url` minted via the Permit UI Edge PDP panel (the edge hits GET /v2/pdps/edge-key on key exchange)."
-    }
+  "opa": {
+   "path": "usr/local/bin/opa",
+   "size_bytes": 76916960,
+   "sha256": "964702d5486840e38ff415907ceb37245646d069d8e69e2104b842c9abc72945",
+   "version_output": "Version: 1.14.1\nBuild Commit: 287b0f7e7e4505d2bbe591574df9f2e4307954f9\nBuild Timestamp: 2026-12-16T01:10:44Z\nBuild Hostname: \nGo Version: go1.26.12\nPlatform: linux/amd64\nRego Version: v1\nWebAssembly: unavailable"
   },
-  "previous_run_captured_at": "2026-12-19T16:54:00Z",
-  "cli_help": {
-    "command": "docker run --rm --privileged $REFERENCE_IMAGE --help",
-    "output": "Run the Edge PDP\n\nUsage: edge-pdp run [OPTIONS]\n\nOptions:\n      --dev-fake-data-plane\n          Development only: fake the hub-dependent data-plane pipeline components healthy (and skip spawning\n          the supervised children) so the binary can reach readiness without a NATS hub / cloud responder.\n          Never use in production.\n\n          Deliberately argv-only, no `env(...)` binding: an env var can be set by a chart typo or a stray\n          operator override without anyone touching the container's command line. Requiring an explicit\n          `--dev-fake-data-plane` argument makes enabling this a deployment change, not a value a config\n          map can flip silently.\n\n  -h, --help\n          Print help (see a summary with '-h')\n"
-  },
-  "schema_discovery_note": {
-    "method": "Probing error messages by successively adding missing bundle fields, then tightening each value until config validation passes.",
-    "fields_in_order_discovered": [
-      "account_pub",
-      "bootstrap_user_jwt (3-segment, alg=EdDSA)",
-      "bootstrap_user_jwt.payload.name prefix='bootstrap-'",
-      "bootstrap_user_jwt.payload.name suffix hex",
-      "bootstrap_user_seed (raw 58-char SU... NATS NKEY, not PEM-wrapped)",
-      "nats_url (single URL, not comma list)"
-    ],
-    "first_variant_to_pass_config_validation": "v10-valid-shape-bundle-dev-fake"
+  "nats-server": {
+   "path": "usr/local/bin/nats-server",
+   "size_bytes": 19551886,
+   "sha256": "4ef06dde54af54896b9ea41baf3a1a72ff45ef7de4f345ea73e7d9f987086e7c",
+   "version_output": "nats-server: v2.15.4"
   }
+ },
+ "routes_found_in_binary": {
+  "_command": "byte substring search over the unpacked usr/local/bin/edge-pdp; presence in the string table is a lead, the live hits below arbitrate which routes serve",
+  "present": [
+   "/.well-known/authzen-configuration",
+   "/access/v1/evaluation",
+   "/access/v1/evaluations",
+   "/access/v1/search/action",
+   "/access/v1/search/resource",
+   "/access/v1/search/subject",
+   "/allowed/bulk",
+   "/authorized_users",
+   "/cloud/",
+   "/facts",
+   "/health",
+   "/healthy",
+   "/local/",
+   "/metrics",
+   "/ready",
+   "/user-permissions",
+   "/user-tenants",
+   "/v2/facts"
+  ],
+  "absent": [
+   "/allowed/all-tenants",
+   "/allowed_url",
+   "/data-updater/trigger",
+   "/policy-updater/trigger",
+   "/trino/allowed",
+   "/trino/batch-column-masking",
+   "/trino/row-filter"
+  ],
+  "note": "/metrics and /local/ strings come from embedded libraries and internal paths; both serve 404 live on this build"
+ },
+ "env_vars_found_in_binary": {
+  "_command": "strings -n 4 usr/local/bin/edge-pdp | grep -oE '(PDP|EDGE)_[A-Z0-9_]+' | sort -u",
+  "count_unique": 122,
+  "names": [
+   "EDGE_DATA_DIR",
+   "EDGE_DB_BLOCK_CACHE_BYTES",
+   "EDGE_DB_MEMTABLE_BYTES",
+   "EDGE_DB_PATH",
+   "EDGE_DECISION_LOG_CONSOLE",
+   "EDGE_DECISION_LOG_INGRESS_URL",
+   "EDGE_DECISION_LOG_OPT_OUT",
+   "EDGE_HEALTH_PORT",
+   "EDGE_METRICS_TOKEN",
+   "EDGE_NATS_CREDS_FILE",
+   "EDGE_NATS_LOG_LEVEL",
+   "EDGE_OPA_LISTENER_TOKEN",
+   "EDGE_OPA_LOG_LEVEL",
+   "EDGE_SNAP_STREAM",
+   "PDP_ABAC_LIST_TIMEOUT_MS",
+   "PDP_ACTII",
+   "PDP_ACTIVE_ENV",
+   "PDP_ACTIVE_ENVPDP_PROJECT_API_KEY",
+   "PDP_ACTIVE_PROJECT",
+   "PDP_API_KEY",
+   "PDP_BACKEND_URL",
+   "PDP_DEBUI",
+   "PDP_DECISION_LOG_TOKEN",
+   "PDP_MAX_STALE_SECS",
+   "PDP_OFFLINE_BOOT",
+   "PDP_ORG_API_KEY",
+   "PDP_ORG_I",
+   "PDP_PROJECT_API_KEY",
+   "PDP_PROJECT_API_KEYPDP_ORG_API_KEY",
+   "PDP_ROOT_TENANT",
+   "PDP_RUNTIME_DIR",
+   "PDP_SIGNUP_FENCED_WAIT_SECS",
+   "PDP_SIGNUP_RECORD_MAX_AGE_SECS",
+   "PDP_TENANT_ATTRIBUTES_MAX_ADDED_BYTES",
+   "PDP_TENANT_ATTRIBUTES_MAX_READ_BYTES"
+  ]
+ },
+ "architecture_markers": {
+  "embedded_database": "surrealdb (kv store, cold-start snapshot rebuild, generation markers in the boot log)",
+  "policy_engine": "embedded OPA child process with bundle plugin (bundle loaded and activated, etag default.bundle)",
+  "sync_plane": "NATS leaf link to the vendor hub with request/reply signup and snapshot exchange (connected successfully, cold-start snapshot drained)",
+  "note": "marker families read from the boot log of the real-hub boot below; the 0.8.4-era static byte-offset migration analysis is superseded by live boot evidence"
+ },
+ "boot_attempts": [
+  {
+   "variant_id": "v1-real-hub-native-boot",
+   "outcome": "success",
+   "description": "native host run of the unpacked rootfs binary with the environment's edge PDP key from the runtime environment, real vendor hub, no dev flags; readiness gate opened, public authz port served 7000, health plane 7001",
+   "log": "raw_boot_logs.initial"
+  },
+  {
+   "variant_id": "v2-missing-api-key",
+   "outcome": "fail-closed",
+   "description": "the same run with PDP_API_KEY unset exits 1 before opening any port",
+   "error_line": "{\"timestamp\":\"2026-12-25T10:00:58.156569Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: config validation of `LocalConfig` failed: no API key: set PDP_API_KEY to the environment's edge PDP key, or PDP_PROJECT_API_KEY with PDP_ACTIVE_ENV, or PDP_ORG_API_KEY with PDP_ACTIVE_PROJECT and PDP_ACTIVE_ENV\",\"target\":\"edge_pdp\"}"
+  },
+  {
+   "variant_id": "v3-restart-cycle",
+   "outcome": "success",
+   "description": "SIGTERM during run r12: the public port resets connections immediately and the process exits about 0.3s later; a relaunch with the identical environment keeps the public port closed about 14s while the embedded database opens and the cold-start snapshot drains; the first reachable request is already served 200",
+   "measured": {
+    "exit_delay_s": 0.31,
+    "port_closed_s": 14.3
+   }
+  }
+ ],
+ "raw_boot_logs": {
+  "initial": [
+   "{\"timestamp\":\"2026-12-25T09:48:43.944233Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:43.946893Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.12+23d4264\",\"revision\":\"23d426487999b0fd75cd31e79571873a0e1dc247\",\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:43.949261Z\",\"level\":\"INFO\",\"message\":\"embedded store options\",\"block_cache_bytes\":268435456,\"memtable_bytes\":67108864,\"transaction_timeout_secs\":300,\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:46.083769Z\",\"level\":\"INFO\",\"message\":\"connected successfully\",\"server\":\"8080\",\"max_payload\":\"8388608\",\"target\":\"async_nats::connector\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:46.084907Z\",\"level\":\"INFO\",\"message\":\"event: connected\",\"target\":\"async_nats\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:46.902628Z\",\"level\":\"INFO\",\"message\":\"event: draining\",\"target\":\"async_nats\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.151420Z\",\"level\":\"INFO\",\"message\":\"event: closed\",\"target\":\"async_nats\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.152162Z\",\"level\":\"INFO\",\"message\":\"opal.signup provisioned this edge's NATS user and source consumers\",\"env_id\":\"80e43af3de984ffcb662f61dd531ca52\",\"instance_id\":\"Some(\\\"7afd3c821fd7\\\")\",\"reused_seed\":false,\"consumers\":\"[\\\"wal-source-80e43af3de984ffcb662f61dd531ca52-7afd3c821fd7\\\", \\\"kv-source-80e43af3de984ffcb662f61dd531ca52-7afd3c821fd7\\\", \\\"data-source-80e43af3de984ffcb662f61dd531ca52-7afd3c821fd7\\\"]\",\"sources\":\"Some({\\\"kv\\\": SourceBinding { consumer: \\\"kv-source-80e43af3de984ffcb662f61dd531ca52-7afd3c821fd7\\\", deliver: \\\"deliver.80e43af3de984ffcb662f61dd531ca52.kv.7afd3c821fd7\\\", incarnation: Some(\\\"2026-12-25T09:48:46.70482874Z/b84727f4cfc8dc73\\\"), ack_floor_stream_seq: Some(8), stream_created: Some(\\\"2026-09-03T09:16:07.934429935Z\\\"), stream_first_seq: Some(9), stream_last_seq: Some(9) }, \\\"wal\\\": SourceBinding { consumer: \\\"wal-source-80e43af3de984ffcb662f61dd531ca52-7afd3c821fd7\\\", deliver: \\\"deliver.80e43af3de984ffcb662f61dd531ca52.wal.7afd3c821fd7\\\", incarnation: Some(\\\"2026-12-25T09:48:46.699743582Z/7315d228578eec5f\\\"), ack_floor_stream_seq: Some(40130533), stream_created: None, stream_first_seq: None, stream_last_seq: None }, \\\"data\\\": SourceBinding { consumer: \\\"data-source-80e43af3de984ffcb662f61dd531ca52-7afd3c821fd7\\\", deliver: \\\"deliver.80e43af3de984ffcb662f61dd531ca52.data.7afd3c821fd7\\\", incarnation: Some(\\\"2026-12-25T09:48:46.710193218Z/903687345b68d770\\\"), ack_floor_stream_seq: Some(1807), stream_created: Some(\\\"2026-06-05T23:46:15.075395553Z\\\"), stream_first_seq: Some(1808), stream_last_seq: Some(15545606) }, \\\"snap\\\": SourceBinding { consumer: \\\"snap-source-80e43af3de984ffcb662f61dd531ca52-7afd3c821fd7\\\", deliver: \\\"deliver.80e43af3de984ffcb662f61dd531ca52.snap.7afd3c821fd7\\\", incarnation: None, ack_floor_stream_seq: None, stream_created: None, stream_first_seq: None, stream_last_seq: None }})\",\"request_id\":\"7cbJBb6_O-s1sFKjNMyb8w\",\"presented_holder_token\":false,\"sent_next_holder_token\":true,\"next_holder_token_kept\":true,\"granted_holder_token\":false,\"signed_proof\":true,\"proof_resent\":false,\"elapsed_ms\":934,\"target\":\"edge_pdp::identity\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.162195Z\",\"level\":\"INFO\",\"message\":\"adopted the config signup supplied\",\"wal_consumer\":\"wal-source-80e43af3de984ffcb662f61dd531ca52-7afd3c821fd7\",\"kv_consumer\":\"kv-source-80e43af3de984ffcb662f61dd531ca52-7afd3c821fd7\",\"data_consumer\":\"data-source-80e43af3de984ffcb662f61dd531ca52-7afd3c821fd7\",\"snap_consumer\":\"snap-source-80e43af3de984ffcb662f61dd531ca52-7afd3c821fd7\",\"decision_log_enabled\":true,\"decision_log_ingress\":\"https://decision-log-ingress.api.permit.io\",\"permit_api\":\"https://api.permit.io\",\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.165253Z\",\"level\":\"INFO\",\"message\":\"kept this signup's reply, without its creds, for a boot that cannot reach the hub\",\"path\":\"/tmp/refdata/identity/last_signup.json\",\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.165689Z\",\"level\":\"INFO\",\"message\":\"KV_RECORD as this boot found it\",\"verdict\":\"no_record\",\"target\":\"edge_pdp::dataplane::kv_record\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.295863Z\",\"level\":\"INFO\",\"message\":\"management server listening\",\"port\":7001,\"target\":\"edge_pdp::servers::management\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.304281Z\",\"level\":\"INFO\",\"message\":\"wrote nats leaf config\",\"config\":\"/tmp/refdata/nats/leaf.conf\",\"store\":\"/tmp/refdata/nats/jetstream\",\"server_name\":\"edge-leaf-7afd3c821fd7\",\"log_level\":\"Info\",\"link\":\"linked\",\"reloadable\":false,\"target\":\"edge_pdp::supervisor::nats_server\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.439475Z\",\"level\":\"INFO\",\"message\":\"starting supervised child\",\"child\":\"nats_leaf\",\"health_addr\":\"127.0.0.1:8222\",\"target\":\"edge_pdp::supervisor::child\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.441618Z\",\"level\":\"INFO\",\"message\":\"Starting process '/opt/refimg/bundle/rootfs/usr/local/bin/nats-server' with command line '/opt/refimg/bundle/rootfs/usr/local/bin/nats-server -c /tmp/refdata/nats/leaf.conf' (start count: 1)\",\"log.target\":\"watchdog\",\"log.module_path\":\"watchdog\",\"log.file\":\"/usr/local/cargo/git/checkouts/pdp-bb6076d6d338f15b/3a6f34b/watchdog/src/lib.rs\",\"log.line\":183,\"target\":\"watchdog\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.443166Z\",\"level\":\"INFO\",\"message\":\"Starting health checks watchdog for '/opt/refimg/bundle/rootfs/usr/local/bin/nats-server' in 0ns\",\"log.target\":\"watchdog::service\",\"log.module_path\":\"watchdog::service\",\"log.file\":\"/usr/local/cargo/git/checkouts/pdp-bb6076d6d338f15b/3a6f34b/watchdog/src/service.rs\",\"log.line\":104,\"target\":\"watchdog::service\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.512955Z\",\"level\":\"INFO\",\"message\":\"Starting nats-server\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.513591Z\",\"level\":\"INFO\",\"message\":\"Version:  2.15.4\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.513705Z\",\"level\":\"INFO\",\"message\":\"Git:      [0045630]\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.514123Z\",\"level\":\"INFO\",\"message\":\"Name:     edge-leaf-7afd3c821fd7\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.514204Z\",\"level\":\"INFO\",\"message\":\"Node:     gYnuMd0M\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.514273Z\",\"level\":\"INFO\",\"message\":\"ID:       NBJ7KIWM4GIVXLHUXM52FP34J5YIMO62KMX52XAUUF47VII3JW22FXDY\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.514323Z\",\"level\":\"INFO\",\"message\":\"Using configuration file: /tmp/refdata/nats/leaf.conf (sha256:0df1b895f4163694a9798fd7f6bcf81ffb30575740df58e1aff8cffd65e851c2)\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.516037Z\",\"level\":\"INFO\",\"message\":\"Starting http monitor on 127.0.0.1:8222\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.516225Z\",\"level\":\"INFO\",\"message\":\"Starting JetStream\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.518815Z\",\"level\":\"INFO\",\"message\":\"_ ___ _____ ___ _____ ___ ___   _   __  __\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.519014Z\",\"level\":\"INFO\",\"message\":\"_ | | __|_   _/ __|_   _| _ \\\\ __| /_\\\\ |  \\\\/  |\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.519143Z\",\"level\":\"INFO\",\"message\":\"| || | _|  | | \\\\__ \\\\ | | |   / _| / _ \\\\| |\\\\/| |\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.519696Z\",\"level\":\"INFO\",\"message\":\"\\\\__/|___| |_| |___/ |_| |_|_\\\\___/_/ \\\\_\\\\_|  |_|\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.520063Z\",\"level\":\"INFO\",\"message\":\"\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.520146Z\",\"level\":\"INFO\",\"message\":\"https://docs.nats.io/jetstream\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.520221Z\",\"level\":\"INFO\",\"message\":\"\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.520290Z\",\"level\":\"INFO\",\"message\":\"---------------- JETSTREAM ----------------\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.520351Z\",\"level\":\"INFO\",\"message\":\"Strict:          true\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.520412Z\",\"level\":\"INFO\",\"message\":\"Max Memory:      24.00 GB\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.520473Z\",\"level\":\"INFO\",\"message\":\"Max Storage:     35.04 GB\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.520786Z\",\"level\":\"INFO\",\"message\":\"Store Directory: \\\"/tmp/refdata/nats/jetstream/jetstream\\\"\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.521291Z\",\"level\":\"INFO\",\"message\":\"Domain:          edge\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.521519Z\",\"level\":\"INFO\",\"message\":\"API Level:       5\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.521678Z\",\"level\":\"INFO\",\"message\":\"-------------------------------------------\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.521860Z\",\"level\":\"INFO\",\"message\":\"Took 4.788884ms to start JetStream\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.524246Z\",\"level\":\"INFO\",\"message\":\"LeafNode Remote for Account $G uses credentials file \\\"/tmp/edge-pdp/nats/nats.creds\\\" with restricted permissions\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.527297Z\",\"level\":\"INFO\",\"message\":\"Listening for client connections on 127.0.0.1:4222\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.527933Z\",\"level\":\"INFO\",\"message\":\"Server is ready\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:47.980272Z\",\"level\":\"INFO\",\"message\":\"3.20.118.192:443 - lid_ws:5 - Leafnode connection created for account: $G (control-plane.permit.io:443) \",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:48.534043Z\",\"level\":\"WARN\",\"message\":\"the leaf's link to the hub is not up yet; nats-server retries meanwhile, and boot waits. A previous process's connection the hub still holds does not refuse it: the hub replaces that one. If the edge logs `the leaf logged another connection replacing it on the hub`, another process runs with this edge's name (docs/runbooks/edge-store-continuity.md)\",\"bound_secs\":300,\"target\":\"edge_pdp::supervisor::nats_server\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:49.245264Z\",\"level\":\"INFO\",\"message\":\"3.20.118.192:443 - lid_ws:5 - JetStream using domains: local \\\"edge\\\", remote \\\"cloud\\\"\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:49.306817Z\",\"level\":\"INFO\",\"message\":\"connected successfully\",\"server\":\"4222\",\"max_payload\":\"8388608\",\"target\":\"async_nats::connector\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:49.307327Z\",\"level\":\"INFO\",\"message\":\"event: connected\",\"target\":\"async_nats\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:49.353526Z\",\"level\":\"INFO\",\"message\":\"slice f holds a local KV plane (kv_held): that store is not known complete, so this volume is not served without the hub\",\"reason\":\"no_record\",\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:49.384838Z\",\"level\":\"WARN\",\"message\":\"not serving the retired generation stale: cold-starting with the public port closed\",\"reason\":\"kv_held\",\"target\":\"edge_pdp::dataplane::rebuild\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:49.511398Z\",\"level\":\"INFO\",\"message\":\"the cold start counts the hub's reap of this boot's WAL consumer from the earliest its clock can have started\",\"basis\":\"new_seed\",\"clock_age_secs\":5,\"window_secs\":584,\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.119613Z\",\"level\":\"INFO\",\"message\":\"cold-start SNAP drained\",\"stream\":\"LOCAL_SNAP\",\"chunks\":1,\"bytes\":82010,\"elapsed_secs\":2,\"surrealdb\":\"4.0.1\",\"migration_version\":6,\"target\":\"edge_pdp::dataplane::snap_reader\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.121568Z\",\"level\":\"INFO\",\"message\":\"cold-start snapshot's environment directory is in place\",\"files\":5,\"bytes\":309568,\"target\":\"\\\"/tmp/refdata/db/gen-0\\\"\",\"target\":\"edge_pdp::dataplane::coldstart\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.124788Z\",\"level\":\"INFO\",\"message\":\"cold-start snapshot carries this environment's POLICY_DATA schema; seeding it because the SHARED data-source consumer delivers to whichever edge drains it first and cannot redeliver to a later one\",\"keys\":2,\"bytes\":369,\"target\":\"edge_pdp::dataplane::coldstart\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.125663Z\",\"level\":\"INFO\",\"message\":\"cold-start snapshot carries a rego bundle; seeding it so boot does not wait on the KV_POLICY_FILES source plane\",\"key\":\"default.bundle\",\"revision\":9,\"is_default\":true,\"bytes\":23972,\"target\":\"edge_pdp::dataplane::coldstart\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.154104Z\",\"level\":\"INFO\",\"message\":\"Starting kvs store at absolute path surrealkv:/tmp/refdata/db/gen-0\",\"target\":\"surrealdb::core::kvs::ds\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.196029Z\",\"level\":\"INFO\",\"message\":\"Enabling value log separation: true\",\"target\":\"surrealdb::core::kvs::surrealkv\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.199273Z\",\"level\":\"INFO\",\"message\":\"Setting value log max file size: 268435456\",\"target\":\"surrealdb::core::kvs::surrealkv\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.199430Z\",\"level\":\"INFO\",\"message\":\"Setting value log threshold: 4096\",\"target\":\"surrealdb::core::kvs::surrealkv\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.199535Z\",\"level\":\"INFO\",\"message\":\"Versioning enabled: false with retention period: 0ns\",\"target\":\"surrealdb::core::kvs::surrealkv\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.199630Z\",\"level\":\"INFO\",\"message\":\"Setting max memtable size: 67108864\",\"target\":\"surrealdb::core::kvs::surrealkv\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.199719Z\",\"level\":\"INFO\",\"message\":\"Setting block cache capacity: 268435456\",\"target\":\"surrealdb::core::kvs::surrealkv\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.199822Z\",\"level\":\"INFO\",\"message\":\"Setting block size: 65536\",\"target\":\"surrealdb::core::kvs::surrealkv\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.217212Z\",\"level\":\"INFO\",\"message\":\"Sync mode: every transaction commit\",\"target\":\"surrealdb::core::kvs::surrealkv\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.217386Z\",\"level\":\"INFO\",\"message\":\"Started surrealkv kvs store\",\"target\":\"surrealdb::core::kvs::ds\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.381859Z\",\"level\":\"INFO\",\"message\":\"seeded the leaf-local POLICY_DATA store from the cold-start snapshot\",\"bucket\":\"POLICY_DATA\",\"expected\":2,\"published\":0,\"unchanged\":2,\"kept_newer\":0,\"not_written\":0,\"present\":2,\"removed\":0,\"target\":\"edge_pdp::dataplane::policy\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.389816Z\",\"level\":\"INFO\",\"message\":\"seeded the leaf-local POLICY_FILES store from the cold-start snapshot's bundle\",\"bucket\":\"POLICY_FILES\",\"key\":\"default.bundle\",\"revision\":9,\"is_default\":true,\"outcome\":\"Unchanged\",\"target\":\"edge_pdp::dataplane::policy\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.429852Z\",\"level\":\"INFO\",\"message\":\"KV_RECORD born at this cold start: the snapshot's keys, and every sourced key the local KV stores hold\",\"generation\":\"gen-0\",\"kv_keys\":1,\"data_keys\":2,\"target\":\"edge_pdp::dataplane::kv_record\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.439177Z\",\"level\":\"INFO\",\"message\":\"KV_RECORD's files plane and the cold start's bundle seed\",\"key\":\"default.bundle\",\"revision\":9,\"outcome\":\"Unchanged\",\"target\":\"edge_pdp::dataplane::kv_record\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.465197Z\",\"level\":\"INFO\",\"message\":\"the cold start birthed KV_RECORD from its snapshot and the local KV stores\",\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:52.863438Z\",\"level\":\"INFO\",\"message\":\"the API proxy relays /cloud and /facts to the Permit API the control plane named\",\"permit_api\":\"https://api.permit.io/\",\"target\":\"edge_pdp::servers::api_proxy\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.003364Z\",\"level\":\"INFO\",\"message\":\"seeded the bundle cache from the cold-start snapshot; OPA's spawn gate no longer waits on the KV_POLICY_FILES source plane\",\"key\":\"default.bundle\",\"revision\":9,\"is_default\":true,\"bytes\":23972,\"target\":\"edge_pdp::dataplane::policy\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.003780Z\",\"level\":\"INFO\",\"message\":\"query loopback listening\",\"port\":7002,\"target\":\"edge_pdp::servers::query\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.005522Z\",\"level\":\"INFO\",\"message\":\"bundle loopback listening\",\"port\":7003,\"target\":\"edge_pdp::servers::bundle\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.060834Z\",\"level\":\"INFO\",\"message\":\"the store is at this binary's latest migration\",\"marker\":\"migration_driver_converged\",\"version\":6,\"target\":\"edge_pdp::migration_driver\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.103251Z\",\"level\":\"INFO\",\"message\":\"OPA will mount this environment's policy data at the data root\",\"root_tenant\":\"80e43af3de984ffcb662f61dd531ca52\",\"runtime\":\"edge\",\"target\":\"edge_pdp::supervisor::opa\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.103444Z\",\"level\":\"INFO\",\"message\":\"OPA will ship decision logs to the Permit ingress\",\"ingress\":\"https://decision-log-ingress.api.permit.io\",\"ingress_host\":\"decision-log-ingress.api.permit.io\",\"route\":\"/v2/decision-logs/ingress\",\"upload_size_limit_bytes\":1048576,\"upload_size_limit_source\":\"default\",\"buffer_size_limit_bytes\":33554432,\"target\":\"edge_pdp::supervisor::opa\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.103955Z\",\"level\":\"INFO\",\"message\":\"OPA will poll the bundle loopback every min_delay_seconds to max_delay_seconds\",\"min_delay_seconds\":1,\"min_delay_source\":\"default\",\"max_delay_seconds\":2,\"max_delay_source\":\"default\",\"target\":\"edge_pdp::supervisor::opa\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.106227Z\",\"level\":\"INFO\",\"message\":\"wrote opa config\",\"config\":\"/tmp/refdata/opa/opa.yaml\",\"target\":\"edge_pdp::supervisor::opa\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.113625Z\",\"level\":\"INFO\",\"message\":\"gap detector: source is live\",\"plane\":\"wal\",\"source_active_seconds\":0,\"target\":\"edge_pdp::dataplane::detector\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.113895Z\",\"level\":\"INFO\",\"message\":\"gap detector (shadow): no verdict, the hub's STREAM.INFO cannot be read from this account (PER-17215)\",\"error\":\"gap-detector poll failed: request error: requested JetStream resource does not exist\",\"target\":\"edge_pdp::dataplane::detector\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.115190Z\",\"level\":\"INFO\",\"message\":\"gap detector: source is live\",\"plane\":\"kv\",\"source_active_seconds\":0,\"target\":\"edge_pdp::dataplane::detector\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.173493Z\",\"level\":\"INFO\",\"message\":\"starting supervised child\",\"child\":\"opa\",\"health_addr\":\"127.0.0.1:8181\",\"target\":\"edge_pdp::supervisor::child\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.174243Z\",\"level\":\"INFO\",\"message\":\"Starting process '/opt/refimg/bundle/rootfs/usr/local/bin/opa' with command line '/opt/refimg/bundle/rootfs/usr/local/bin/opa run --server --config-file /tmp/refdata/opa/opa.yaml --addr 127.0.0.1:8181 --log-level info --log-format json --skip-version-check --authentication=token --authorization=basic /tmp/refdata/opa/authz' (start count: 1)\",\"log.target\":\"watchdog\",\"log.module_path\":\"watchdog\",\"log.file\":\"/usr/local/cargo/git/checkouts/pdp-bb6076d6d338f15b/3a6f34b/watchdog/src/lib.rs\",\"log.line\":183,\"target\":\"watchdog\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.175924Z\",\"level\":\"INFO\",\"message\":\"Starting health checks watchdog for '/opt/refimg/bundle/rootfs/usr/local/bin/opa' in 0ns\",\"log.target\":\"watchdog::service\",\"log.module_path\":\"watchdog::service\",\"log.file\":\"/usr/local/cargo/git/checkouts/pdp-bb6076d6d338f15b/3a6f34b/watchdog/src/service.rs\",\"log.line\":104,\"target\":\"watchdog::service\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.250132Z\",\"level\":\"INFO\",\"message\":\"write-service worker starting\",\"parallelism\":4,\"max_batch\":32,\"inflight_bytes\":3670016,\"fetch_max_bytes\":67108864,\"target\":\"write_service::worker\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.259377Z\",\"level\":\"INFO\",\"message\":\"Validated NATS K/V store plugin config, attempting to connect\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.264292Z\",\"level\":\"INFO\",\"message\":\"Connected to NATS at nats://127.0.0.1:4222\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.265051Z\",\"level\":\"INFO\",\"message\":\"Successfully connected to NATS\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.278809Z\",\"level\":\"INFO\",\"message\":\"Connected to NATS at nats://127.0.0.1:4222\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.278917Z\",\"level\":\"INFO\",\"message\":\"Successfully connected to NATS\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.279036Z\",\"level\":\"INFO\",\"message\":\"Initializing server.\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"addrs\\\":[\\\"127.0.0.1:8181\\\"],\\\"diagnostic-addrs\\\":[]}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.282667Z\",\"level\":\"WARN\",\"message\":\"OPA running with uid or gid 0. Running OPA with root privileges is not recommended.\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.292653Z\",\"level\":\"INFO\",\"message\":\"Starting bundle loader.\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"name\\\":\\\"permit\\\",\\\"plugin\\\":\\\"bundle\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.293141Z\",\"level\":\"INFO\",\"message\":\"Starting decision logger.\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"plugin\\\":\\\"decision_logs\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.293539Z\",\"level\":\"INFO\",\"message\":\"Starting NATS K/V data injection plugin\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.294619Z\",\"level\":\"INFO\",\"message\":\"Bucket data manager started successfully\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.294859Z\",\"level\":\"INFO\",\"message\":\"Loading root tenant: 80e43af3de984ffcb662f61dd531ca52\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.306326Z\",\"level\":\"INFO\",\"message\":\"Successfully loaded 2 keys for bucket 80e43af3de984ffcb662f61dd531ca52\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.374951Z\",\"level\":\"INFO\",\"message\":\"Bundle loaded and activated successfully. Etag updated to \\\"default.bundle:9\\\".\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"name\\\":\\\"permit\\\",\\\"plugin\\\":\\\"bundle\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.380289Z\",\"level\":\"INFO\",\"message\":\"Successfully loaded 2 keys for bucket 80e43af3de984ffcb662f61dd531ca52\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.383692Z\",\"level\":\"INFO\",\"message\":\"Started bucket watcher for bucket 80e43af3de984ffcb662f61dd531ca52\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.384201Z\",\"level\":\"INFO\",\"message\":\"Bucket 80e43af3de984ffcb662f61dd531ca52 successfully loaded into OPA store, isRoot: true\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.384672Z\",\"level\":\"INFO\",\"message\":\"NATS plugin started successfully\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.385155Z\",\"level\":\"INFO\",\"message\":\"Applied NATS K/V put to OPA store: bucket=80e43af3de984ffcb662f61dd531ca52 key=80e43af3de984ffcb662f61dd531ca52.data.schema.role_permissions path=/data/schema/role_permissions revision=1\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.385275Z\",\"level\":\"INFO\",\"message\":\"Applied NATS K/V put to OPA store: bucket=80e43af3de984ffcb662f61dd531ca52 key=80e43af3de984ffcb662f61dd531ca52.data.schema.resource_types path=/data/schema/resource_types revision=2\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.385350Z\",\"level\":\"INFO\",\"message\":\"Validated NATS K/V store plugin config, attempting to connect\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.389607Z\",\"level\":\"INFO\",\"message\":\"Connected to NATS at nats://127.0.0.1:4222\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:53.390134Z\",\"level\":\"INFO\",\"message\":\"Successfully connected to NATS\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:54.593506Z\",\"level\":\"INFO\",\"message\":\"readiness gate open \u2014 binding the public authz port\",\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:54.596192Z\",\"level\":\"INFO\",\"message\":\"public authz API listening\",\"port\":7000,\"target\":\"edge_pdp::servers::public\"}",
+   "{\"timestamp\":\"2026-12-25T09:48:54.998161Z\",\"level\":\"INFO\",\"message\":\"Bundle loaded and activated successfully. Etag updated to \\\"default.bundle:1\\\".\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"name\\\":\\\"permit\\\",\\\"plugin\\\":\\\"bundle\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:50:34.078895Z\",\"level\":\"INFO\",\"message\":\"Logs uploaded successfully.\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"plugin\\\":\\\"decision_logs\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:52:10.883852Z\",\"level\":\"INFO\",\"message\":\"Logs uploaded successfully.\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"plugin\\\":\\\"decision_logs\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:52:44.987056Z\",\"level\":\"INFO\",\"message\":\"Logs uploaded successfully.\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"plugin\\\":\\\"decision_logs\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:53:03.704012Z\",\"level\":\"WARN\",\"message\":\"requests were refused for their credentials since the last line like this one; each is logged at DEBUG and counted in auth_rejections_total by reason\",\"count\":1,\"missing_auth\":1,\"target\":\"common::authentication\"}",
+   "{\"timestamp\":\"2026-12-25T09:53:43.393704Z\",\"level\":\"INFO\",\"message\":\"Logs uploaded successfully.\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"plugin\\\":\\\"decision_logs\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.680240Z\",\"level\":\"INFO\",\"message\":\"received SIGTERM, initiating graceful shutdown\",\"target\":\"common::shutdown\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.680848Z\",\"level\":\"INFO\",\"message\":\"shutdown signal received \u2014 draining\",\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.848605Z\",\"level\":\"INFO\",\"message\":\"write-service worker received shutdown signal, exiting\",\"target\":\"write_service::worker\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.865208Z\",\"level\":\"INFO\",\"message\":\"terminating supervised child (SIGTERM, SIGKILL on timeout)\",\"child\":\"opa\",\"target\":\"edge_pdp::supervisor::child\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.865168Z\",\"level\":\"INFO\",\"message\":\"terminating supervised child (SIGTERM, SIGKILL on timeout)\",\"child\":\"nats_leaf\",\"target\":\"edge_pdp::supervisor::child\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.865418Z\",\"level\":\"INFO\",\"message\":\"event: closed\",\"target\":\"async_nats\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.866631Z\",\"level\":\"INFO\",\"message\":\"Watchdog received shutdown signal, terminating process '/opt/refimg/bundle/rootfs/usr/local/bin/opa run --server --config-file /tmp/refdata/opa/opa.yaml --addr 127.0.0.1:8181 --log-level info --log-format json --skip-version-check --authentication=token --authorization=basic /tmp/refdata/opa/authz'\",\"log.target\":\"watchdog\",\"log.module_path\":\"watchdog\",\"log.file\":\"/usr/local/cargo/git/checkouts/pdp-bb6076d6d338f15b/3a6f34b/watchdog/src/lib.rs\",\"log.line\":228,\"target\":\"watchdog\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.866229Z\",\"level\":\"INFO\",\"message\":\"Service watchdog for '/opt/refimg/bundle/rootfs/usr/local/bin/opa' shutting down\",\"log.target\":\"watchdog::service\",\"log.module_path\":\"watchdog::service\",\"log.file\":\"/usr/local/cargo/git/checkouts/pdp-bb6076d6d338f15b/3a6f34b/watchdog/src/service.rs\",\"log.line\":117,\"target\":\"watchdog::service\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.866642Z\",\"level\":\"INFO\",\"message\":\"Service watchdog for '/opt/refimg/bundle/rootfs/usr/local/bin/nats-server' shutting down\",\"log.target\":\"watchdog::service\",\"log.module_path\":\"watchdog::service\",\"log.file\":\"/usr/local/cargo/git/checkouts/pdp-bb6076d6d338f15b/3a6f34b/watchdog/src/service.rs\",\"log.line\":117,\"target\":\"watchdog::service\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.866892Z\",\"level\":\"INFO\",\"message\":\"Watchdog received shutdown signal, terminating process '/opt/refimg/bundle/rootfs/usr/local/bin/nats-server -c /tmp/refdata/nats/leaf.conf'\",\"log.target\":\"watchdog\",\"log.module_path\":\"watchdog\",\"log.file\":\"/usr/local/cargo/git/checkouts/pdp-bb6076d6d338f15b/3a6f34b/watchdog/src/lib.rs\",\"log.line\":228,\"target\":\"watchdog\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.867784Z\",\"level\":\"INFO\",\"message\":\"Shutting down...\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.868166Z\",\"level\":\"INFO\",\"message\":\"Trapped \\\"terminated\\\" signal\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.868940Z\",\"level\":\"INFO\",\"message\":\"Initiating Shutdown...\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.869043Z\",\"level\":\"WARN\",\"message\":\"NATS disconnected: EOF\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.869097Z\",\"level\":\"INFO\",\"message\":\"Initiating JetStream Shutdown...\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.869211Z\",\"level\":\"WARN\",\"message\":\"NATS disconnected: EOF\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.869351Z\",\"level\":\"INFO\",\"message\":\"JetStream Shutdown\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.869390Z\",\"level\":\"WARN\",\"message\":\"NATS disconnected: EOF\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.869739Z\",\"level\":\"INFO\",\"message\":\"Server shutdown.\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.869838Z\",\"level\":\"INFO\",\"message\":\"Stopping bundle loader.\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"name\\\":\\\"permit\\\",\\\"plugin\\\":\\\"bundle\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.870002Z\",\"level\":\"INFO\",\"message\":\"Stopping decision logger.\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"plugin\\\":\\\"decision_logs\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.870028Z\",\"level\":\"INFO\",\"message\":\"3.20.118.192:443 - lid_ws:5 - Leafnode connection closed: Server Shutdown - Remote: nats-0, Host: control-plane.permit.io:443\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.870093Z\",\"level\":\"INFO\",\"message\":\"Flushing decision logs.\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"plugin\\\":\\\"decision_logs\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.870488Z\",\"level\":\"INFO\",\"message\":\"All decisions in buffer uploaded.\",\"child\":\"opa\",\"stream\":\"stderr\",\"fields\":\"{\\\"plugin\\\":\\\"decision_logs\\\"}\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.870893Z\",\"level\":\"INFO\",\"message\":\"Stopping NATS K/V data injection plugin\",\"child\":\"opa\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.872318Z\",\"level\":\"INFO\",\"message\":\"Server Exiting..\",\"child\":\"nats_leaf\",\"stream\":\"stderr\",\"target\":\"edge_pdp::supervisor::child_log\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.881833Z\",\"level\":\"INFO\",\"message\":\"Process '/opt/refimg/bundle/rootfs/usr/local/bin/nats-server' terminated with status: exit status: 0\",\"log.target\":\"watchdog\",\"log.module_path\":\"watchdog\",\"log.file\":\"/usr/local/cargo/git/checkouts/pdp-bb6076d6d338f15b/3a6f34b/watchdog/src/lib.rs\",\"log.line\":334,\"target\":\"watchdog\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.882024Z\",\"level\":\"INFO\",\"message\":\"Process '/opt/refimg/bundle/rootfs/usr/local/bin/nats-server' terminated successfully\",\"log.target\":\"watchdog\",\"log.module_path\":\"watchdog\",\"log.file\":\"/usr/local/cargo/git/checkouts/pdp-bb6076d6d338f15b/3a6f34b/watchdog/src/lib.rs\",\"log.line\":231,\"target\":\"watchdog\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.920783Z\",\"level\":\"INFO\",\"message\":\"child stopped accepting connections\",\"child\":\"nats_leaf\",\"target\":\"edge_pdp::supervisor::child\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.921081Z\",\"level\":\"INFO\",\"message\":\"child stopped\",\"child\":\"nats_leaf\",\"restarted_during_teardown\":false,\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.922625Z\",\"level\":\"INFO\",\"message\":\"child stopped accepting connections\",\"child\":\"opa\",\"target\":\"edge_pdp::supervisor::child\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.923289Z\",\"level\":\"INFO\",\"message\":\"child stopped\",\"child\":\"opa\",\"restarted_during_teardown\":false,\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T09:54:25.951330Z\",\"level\":\"INFO\",\"message\":\"drain complete \u2014 stopping the management listener\",\"target\":\"edge_pdp::lifecycle\"}"
+  ],
+  "missing_api_key": [
+   "{\"timestamp\":\"2026-12-25T10:00:58.151356Z\",\"level\":\"INFO\",\"message\":\"end-user ids in INFO spans and log lines are hashed under a random key of this process (PDP_LOG_ID_KEY is unset, or was refused with a WARN above), so their hashes correlate within this process only\",\"env\":\"PDP_LOG_ID_KEY\",\"target\":\"common::log_id\"}",
+   "{\"timestamp\":\"2026-12-25T10:00:58.154926Z\",\"level\":\"INFO\",\"message\":\"edge-pdp starting\",\"version\":\"0.8.12+23d4264\",\"revision\":\"23d426487999b0fd75cd31e79571873a0e1dc247\",\"target\":\"edge_pdp::lifecycle\"}",
+   "{\"timestamp\":\"2026-12-25T10:00:58.156569Z\",\"level\":\"ERROR\",\"message\":\"edge-pdp failed to start\",\"error\":\"configuration error: config validation of `LocalConfig` failed: no API key: set PDP_API_KEY to the environment's edge PDP key, or PDP_PROJECT_API_KEY with PDP_ACTIVE_ENV, or PDP_ORG_API_KEY with PDP_ACTIVE_PROJECT and PDP_ACTIVE_ENV\",\"target\":\"edge_pdp\"}"
+  ],
+  "redaction": "no credential material appears in these logs; the bearer token is supplied only through the runtime environment and the logs were audited for it"
+ },
+ "successful_endpoint_hits": {
+  "runs": [
+   "r11",
+   "r12"
+  ],
+  "determinism": "the r11 and r12 wires are byte-identical for all 40 scenarios across a restart cycle after canonical-JSON normalization (the 0.8.12 reference serializes decision context maps in non-deterministic key order)",
+  "stimuli_note": "the corpus stimuli are the reviewed inputs exactly as committed; the statuses and decisions below are the 0.8.12 reference's actual responses to them, including the 422 validation failures where a stimulus sends a shape the 0.8.12 /allowed family no longer accepts",
+  "hits": [
+   {
+    "stem": "001-allowed",
+    "status": 422,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "002-allowed-bulk",
+    "status": 422,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "003-user-permissions",
+    "status": 422,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "004-authorized-users",
+    "status": 422,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "005-user-tenants",
+    "status": 422,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "006-allowed-all-tenants",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "007-allowed-url",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "009-discovery",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "010-allow",
+    "status": 200,
+    "decision": "deny",
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "010-deny",
+    "status": 200,
+    "decision": "deny",
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "010-err-missing-bearer",
+    "status": 401,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "011-empty",
+    "status": 400,
+    "decision": null,
+    "decisions_sha16": "4f53cda18c2baa0c",
+    "stale_seconds": null
+   },
+   {
+    "stem": "011-err-malformed-json",
+    "status": 400,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "011-mixed",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": "38576924f34fcfc3",
+    "stale_seconds": null
+   },
+   {
+    "stem": "012-err-unknown-route",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "013-err-v1-body-allowed",
+    "status": 422,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "014-well-known-authzen-configuration",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "015-access-v1-evaluation",
+    "status": 200,
+    "decision": "deny",
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "015-health",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "015-healthy",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "016-access-v1-evaluations",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": "38576924f34fcfc3",
+    "stale_seconds": null
+   },
+   {
+    "stem": "016-startup",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "017-access-v1-search-subject",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "018-access-v1-search-resource",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "019-access-v1-search-action",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "019-offline",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "020-route",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "021-route",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "022-route",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "023-allowed-abac-deny",
+    "status": 422,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "024-allowed-stale-header",
+    "status": 422,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "024-facts",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "024-v2",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "026-data",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "026-policy",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "027-sync",
+    "status": 200,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "028-absence",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "029-cors",
+    "status": 405,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "029-local-cache",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   },
+   {
+    "stem": "032-cloud-route",
+    "status": 404,
+    "decision": null,
+    "decisions_sha16": null,
+    "stale_seconds": null
+   }
+  ],
+  "served_200": [
+   "009-discovery",
+   "010-allow",
+   "010-deny",
+   "011-mixed",
+   "014-well-known-authzen-configuration",
+   "015-access-v1-evaluation",
+   "015-health",
+   "015-healthy",
+   "016-access-v1-evaluations",
+   "016-startup",
+   "017-access-v1-search-subject",
+   "018-access-v1-search-resource",
+   "019-access-v1-search-action",
+   "019-offline",
+   "027-sync"
+  ],
+  "served_4xx": {
+   "400": [
+    "011-empty",
+    "011-err-malformed-json"
+   ],
+   "401": [
+    "010-err-missing-bearer"
+   ],
+   "404": [
+    "006-allowed-all-tenants",
+    "007-allowed-url",
+    "012-err-unknown-route",
+    "020-route",
+    "021-route",
+    "022-route",
+    "024-facts",
+    "024-v2",
+    "026-data",
+    "026-policy",
+    "028-absence",
+    "029-local-cache",
+    "032-cloud-route"
+   ],
+   "405": [
+    "029-cors"
+   ],
+   "422": [
+    "001-allowed",
+    "002-allowed-bulk",
+    "003-user-permissions",
+    "004-authorized-users",
+    "005-user-tenants",
+    "013-err-v1-body-allowed",
+    "023-allowed-abac-deny",
+    "024-allowed-stale-header"
+   ]
+  },
+  "capability_spot_check": {
+   "scope": "live probes on the same instance and digest, outside the corpus set, recorded to demonstrate real decision capability on the hub fixture set",
+   "allow": "POST /allowed with user beta-user-1 (role reader @default), action read, resource doc:d1 returns 200 allow true (RBAC allowing_roles reader)",
+   "deny": "POST /access/v1/evaluation with user beta-user-1, action write, resource doc:d1 returns 200 decision false (NO_PERMISSION, role grants read only)",
+   "search_subject": "POST /access/v1/search/subject for read on doc:d1 returns 200 results [beta-user-1]",
+   "reverified": "2026-12-25 on the r12 instance"
+  }
+ },
+ "control_plane_reachability": {
+  "hub": "the real Permit hub was reachable from every run: the key exchange and signup succeeded, the NATS leaf linked to the vendor hub, the cold-start snapshot exchange drained and hub_link/ingest/ingest_consumer stayed up on the health plane",
+  "permit_api_probe": "GET https://api.permit.io/v2/projects with the runtime environment key returned the nexus project (fixture environment id 80e43af3de984ffcb662f61dd531ca52)"
+ },
+ "previous_run_captured_at": "2026-12-19T17:35:00Z (permitio/nexus-pdp:0.8.4 static-analysis capture; superseded by this file)",
+ "cli_help": {
+  "edge-pdp": "Permit Edge PDP \u2014 single-binary edge deployment\n\nUsage: edge-pdp <COMMAND>\n\nCommands:\n  run          Run the Edge PDP\n  healthcheck  Probe this instance's /health over loopback (the image's HEALTHCHECK)\n  help         Print this message or the help of the given subcommand(s)\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version"
+ },
+ "schema_discovery_note": "on 0.8.12 the legacy /allowed family requires user and resource as structs (a flat string user fails 422 validation), /allowed/bulk takes a bare sequence, while the AuthZen routes keep {type,id} subject/resource shapes and return decision booleans; the empty evaluations envelope is rejected with 400 and {\"evaluations\":[]}"
 }

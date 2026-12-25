@@ -1,0 +1,21 @@
+{
+ "run": "r12",
+ "instance": "http://127.0.0.1:7000",
+ "captured_at": "2026-12-25T10:12:35Z",
+ "request": {
+  "method": "POST",
+  "path": "/user-permissions",
+  "headers": {
+   "Authorization": "<redacted>",
+   "Content-Type": "application/json"
+  },
+  "body": {
+   "tenant": "tenant-synth-001",
+   "user": "user-synth-001"
+  }
+ },
+ "response": {
+  "status": "422",
+  "body_sha16": "012427979fa33752"
+ }
+}
