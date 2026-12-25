@@ -1826,4 +1826,374 @@ mod tests {
         reporter.stop("this edge booted offline and has not caught up with the hub since");
         assert!(*stop_rx.borrow_and_update());
     }
+
+    // The real-mode hub-side wiring below boots against local wire stubs:
+    // the hub's NATS signup exchange and the local monitor's `/leafz`
+    // answer, the two surfaces the pipeline consumes.
+
+    /// The STANDARD base64 of `data` (the bundle envelope's alphabet).
+    fn base64_standard(data: &[u8]) -> String {
+        base64_alphabet(
+            data,
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+            true,
+        )
+    }
+
+    /// The URL-safe, unpadded base64 of `data` (the JWT segments).
+    fn base64_url_nopad(data: &[u8]) -> String {
+        base64_alphabet(
+            data,
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+            false,
+        )
+    }
+
+    fn base64_alphabet(data: &[u8], alphabet: &[u8; 64], padded: bool) -> String {
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let word = (usize::from(chunk[0]) << 16)
+                | (usize::from(*chunk.get(1).unwrap_or(&0)) << 8)
+                | usize::from(*chunk.get(2).unwrap_or(&0));
+            out.push(alphabet[(word >> 18) & 63] as char);
+            out.push(alphabet[(word >> 12) & 63] as char);
+            if chunk.len() > 1 {
+                out.push(alphabet[(word >> 6) & 63] as char);
+            } else if padded {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(alphabet[word & 63] as char);
+            } else if padded {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    /// The bootstrap bundle under test, in the `permit_` key namespace the
+    /// decode expects, with the hub NATS URL pointed at the local stub.
+    fn bundle_api_key(nats_url: &str) -> String {
+        const SEED: &str = "SUACBDFERG1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890AB";
+        let header = base64_url_nopad(br#"{"alg":"EdDSA"}"#);
+        let payload = base64_url_nopad(
+            br#"{"name":"bootstrap-deadbeef","sub":"UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR"}"#,
+        );
+        let raw = format!(
+            r#"{{"account_pub":"acc-pub-1","bootstrap_user_jwt":"{header}.{payload}.c2ln","bootstrap_user_seed":"{SEED}","nats_url":"{nats_url}"}}"#
+        );
+        format!("permit_dev_{}", base64_standard(raw.as_bytes()))
+    }
+
+    /// A config from owned pairs: the dynamic stub addresses and the
+    /// encoded bundle ride as values.
+    fn config_owned(vars: Vec<(String, String)>) -> Config {
+        let mut env = edge_config::EnvMap::default();
+        env.0.insert("PDP_API_KEY".to_string(), "k".to_string());
+        for (name, value) in vars {
+            env.0.insert(name, value);
+        }
+        Config::load(&mut env, || Some(8 * 1024 * 1024 * 1024)).unwrap()
+    }
+
+    /// The wiring tests hold live stub listeners for their whole run;
+    /// serializing them keeps the dynamic-port pressure on the sibling
+    /// loopback tests at one extra listener pair at a time.
+    static WIRING_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Serves the hub side of the signup on `listener`: the `INFO`
+    /// greeting first, the client's protocol lines up to the closing
+    /// `PING`, then the prebuilt reply. The reachability probe's early
+    /// close is just an accepted connection whose exchange never starts.
+    async fn serve_signup_hub(listener: tokio::net::TcpListener, reply: &'static str) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(stream);
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"INFO {\"server_id\":\"NSTUB\"}\r\n")
+                    .await;
+                loop {
+                    let mut line = Vec::new();
+                    if reader.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if String::from_utf8_lossy(&line).trim_end() == "PING" {
+                        break;
+                    }
+                }
+                let _ = reader.get_mut().write_all(reply.as_bytes()).await;
+            });
+        }
+    }
+
+    /// Serves the `/leafz` answer the pipeline polls: one connected spoke
+    /// on every probe.
+    async fn serve_leafz_monitor(listener: tokio::net::TcpListener) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+                let body = r#"{"leafnodes":1,"leafs":[{"is_spoke":true}]}"#;
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    }
+
+    /// The real-mode wiring under live stubs: the boot decodes the
+    /// identity from `PDP_API_KEY`, arms the leaf link, runs the signup
+    /// pipeline, and the five hub-dependent components come up off the
+    /// live hub link; the online gate stays closed while a component of
+    /// the gate set is down and opens once every one is up (CONTRACT
+    /// §7.3).
+    #[tokio::test]
+    async fn real_mode_boots_the_hub_pipeline_and_the_hub_components_come_up_with_a_live_hub_link()
+    {
+        // One live-stub boot at a time: the stub listeners hold their
+        // ports for the whole run, and serializing the wiring tests
+        // keeps the dynamic-port pressure on the sibling loopback tests
+        // at one extra listener pair at a time.
+        let _serialized = WIRING_TESTS.lock().await;
+        let signup = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let signup_port = signup.local_addr().unwrap().port();
+        let hub = tokio::spawn(serve_signup_hub(
+            signup,
+            "PONG\r\nMSG _INBOX.hub 1 14\r\n{\"status\":200}\r\n",
+        ));
+        let monitor = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let monitor_port = monitor.local_addr().unwrap().port();
+        let monitor_task = tokio::spawn(serve_leafz_monitor(monitor));
+
+        let root = std::env::temp_dir().join(format!("wire-hub-real-{}", std::process::id()));
+        let config = config_owned(vec![
+            (
+                "PDP_API_KEY".to_string(),
+                bundle_api_key(&format!("nats://127.0.0.1:{signup_port}")),
+            ),
+            (
+                "EDGE_NATS_MONITOR_PORT".to_string(),
+                monitor_port.to_string(),
+            ),
+            // No real child runs here: the spawn fails into a `down`
+            // report, which is the gate-closed posture under test.
+            ("EDGE_OPA_BIN".to_string(), "/nonexistent-edge-test/opa".to_string()),
+            (
+                "EDGE_NATS_BIN".to_string(),
+                "/nonexistent-edge-test/nats-server".to_string(),
+            ),
+            ("EDGE_CHILD_RESTART_INTERVAL_SECS".to_string(), "3600".to_string()),
+            ("EDGE_LEAFZ_POLL_SECS".to_string(), "3".to_string()),
+            ("EDGE_DATA_DIR".to_string(), root.join("data").display().to_string()),
+            (
+                "PDP_RUNTIME_DIR".to_string(),
+                root.join("runtime").display().to_string(),
+            ),
+            ("EDGE_DB_PATH".to_string(), root.join("db").display().to_string()),
+        ]);
+        let state = Arc::new(HealthState::new(None));
+        let store = Arc::new(edge_store::EdgeStore::open_in_memory().await.unwrap());
+
+        let (supervisor, task, gate_rx, stop_rx) =
+            boot_hub_side(&config, &state, Arc::clone(&store), false)
+                .await
+                .unwrap();
+        assert!(supervisor.is_some(), "real mode runs the supervised children");
+        assert!(task.is_some(), "real mode runs the hub pipeline task");
+
+        // The five hub-dependent components come up off the live hub
+        // link: the stub hub signs the PDP up and the stub monitor
+        // answers a connected spoke.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let report = state.health_report();
+            let hub_up = edge_sync::HUB_COMPONENTS.iter().all(|component| {
+                report
+                    .components
+                    .iter()
+                    .any(|c| c.name == component.name() && c.status == ComponentStatus::Up)
+            });
+            if hub_up {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the hub-dependent components never came up: {report:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        // The wiring arms the online gate: it stays closed while the
+        // local components are down (the stub child binaries never run
+        // and the loopbacks are not booted here) and opens exactly when
+        // the whole gate set is up.
+        assert!(matches!(gate_rx.borrow().clone(), GateSet::Online));
+        assert!(
+            !cold_start_gate_open(&state, GateSet::Online),
+            "the online gate must stay closed while a local component is down"
+        );
+        for component in edge_sync::LOCAL_COMPONENTS {
+            state.set_component(component, ComponentStatus::Up);
+        }
+        assert!(cold_start_gate_open(&state, GateSet::Online));
+        assert!(!*stop_rx.borrow(), "a live hub never requests the stop");
+
+        if let Some(mut supervisor) = supervisor {
+            supervisor.terminate().await;
+        }
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+        monitor_task.abort();
+        hub.abort();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The mode split at the wiring: real mode demands a decodable
+    /// bootstrap bundle and refuses the boot without one — nothing is
+    /// stood in — while the development flag stands every hub-dependent
+    /// component in and arms the offline gate (IMAGE-FOOTPRINT §6.7).
+    #[tokio::test]
+    async fn the_development_flag_stands_the_hub_components_in_and_real_mode_demands_the_bundle() {
+        let state = Arc::new(HealthState::new(None));
+        let store = Arc::new(edge_store::EdgeStore::open_in_memory().await.unwrap());
+        // The helper's `k` is not a decodable bundle: the real-mode
+        // identity establishment is a configuration error and the boot is
+        // refused before any child runs (CONTRACT §7.3).
+        let Err(error) = boot_hub_side(&config(&[]), &state, Arc::clone(&store), false).await
+        else {
+            panic!("the real-mode boot must be refused without a decodable bundle");
+        };
+        assert!(error.contains("PDP_API_KEY"), "{error}");
+        for component in edge_sync::HUB_COMPONENTS {
+            let status = state
+                .health_report()
+                .components
+                .iter()
+                .find(|c| c.name == component.name())
+                .map(|c| c.status);
+            assert_eq!(
+                status,
+                Some(ComponentStatus::Down),
+                "{component:?} must stay down on a refused real-mode boot"
+            );
+        }
+        // The development flag stands the pipeline in with no bundle.
+        let (supervisor, task, gate_rx, _stop_rx) =
+            boot_hub_side(&config(&[]), &state, Arc::clone(&store), true)
+                .await
+                .unwrap();
+        assert!(supervisor.is_none() && task.is_none());
+        for component in edge_sync::HUB_COMPONENTS {
+            let status = state
+                .health_report()
+                .components
+                .iter()
+                .find(|c| c.name == component.name())
+                .map(|c| c.status);
+            assert_eq!(
+                status,
+                Some(ComponentStatus::Up),
+                "{component:?} must be stood in by the development flag"
+            );
+        }
+        assert!(matches!(gate_rx.borrow().clone(), GateSet::Offline));
+    }
+
+    /// The fail-closed offline refusal in the real wiring: an unreachable
+    /// hub with no signup record refuses the offline start, the five
+    /// hub-dependent components never lift (the local monitor is gone
+    /// too), and the armed online gate stays closed — the boot ends at
+    /// the startup readiness deadline (CONTRACT §7.3).
+    #[tokio::test]
+    async fn real_mode_with_an_unreachable_hub_keeps_the_hub_components_down_and_the_gate_closed()
+    {
+        let _serialized = WIRING_TESTS.lock().await;
+        // Bind and drop: connect answers with a refusal, the unreachable
+        // shape of both the hub and the local monitor.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let root = std::env::temp_dir().join(format!("wire-hub-dead-{}", std::process::id()));
+        let config = config_owned(vec![
+            (
+                "PDP_API_KEY".to_string(),
+                bundle_api_key(&format!("nats://127.0.0.1:{dead_port}")),
+            ),
+            ("EDGE_NATS_MONITOR_PORT".to_string(), dead_port.to_string()),
+            ("EDGE_OPA_BIN".to_string(), "/nonexistent-edge-test/opa".to_string()),
+            (
+                "EDGE_NATS_BIN".to_string(),
+                "/nonexistent-edge-test/nats-server".to_string(),
+            ),
+            ("EDGE_CHILD_RESTART_INTERVAL_SECS".to_string(), "3600".to_string()),
+            ("EDGE_LEAFZ_POLL_SECS".to_string(), "3".to_string()),
+            ("EDGE_DATA_DIR".to_string(), root.join("data").display().to_string()),
+            (
+                "PDP_RUNTIME_DIR".to_string(),
+                root.join("runtime").display().to_string(),
+            ),
+            ("EDGE_DB_PATH".to_string(), root.join("db").display().to_string()),
+        ]);
+        let state = Arc::new(HealthState::new(None));
+        let store = Arc::new(edge_store::EdgeStore::open_in_memory().await.unwrap());
+
+        let (supervisor, task, gate_rx, stop_rx) =
+            boot_hub_side(&config, &state, Arc::clone(&store), false)
+                .await
+                .unwrap();
+
+        // Wait past the first pipeline tick: the unreachable hub refuses
+        // the offline start (no signup record on the volume), and neither
+        // the leafz poll nor a gate report lifts anything.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+
+        let report = state.health_report();
+        for component in edge_sync::HUB_COMPONENTS {
+            let status = report
+                .components
+                .iter()
+                .find(|c| c.name == component.name())
+                .map(|c| c.status);
+            assert_ne!(
+                status,
+                Some(ComponentStatus::Up),
+                "{component:?} lifted while the hub is unreachable and the volume does not qualify"
+            );
+        }
+        // The refusal never feeds the gate: the armed online set stays,
+        // and with a component down the gate stays closed (fail-closed).
+        assert!(matches!(gate_rx.borrow().clone(), GateSet::Online));
+        assert!(!cold_start_gate_open(&state, GateSet::Online));
+        assert!(
+            !*stop_rx.borrow(),
+            "a refused offline start stops at the readiness deadline, not through the stop signal"
+        );
+
+        if let Some(mut supervisor) = supervisor {
+            supervisor.terminate().await;
+        }
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
 }
