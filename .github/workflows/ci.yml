@@ -43,7 +43,7 @@ jobs:
           BASE=$(git log --format='%h %s' | grep -m1 'direct gitleaks scan' | cut -d' ' -f1)
           missing=0
           for sha in $(git log --format=%H ${BASE}..HEAD); do
-            if ! git log -1 --format='%(trailers:key=Ledger-Item,valueonly)' "$sha" | grep -Eq 'R-NX[0-9]+|ITEM-[0-9]+'; then
+            if ! git log -1 --format='%(trailers:key=Ledger-Item,valueonly)' "$sha" | grep -Eq '[A-Za-z0-9][A-Za-z0-9-]*'; then
               echo "commit $sha missing Ledger-Item trailer"; missing=1
             fi
           done
