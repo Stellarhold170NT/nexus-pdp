@@ -11,7 +11,7 @@ watches:
 
 # IMAGE-FOOTPRINT — permitio/nexus-pdp:0.8.12
 
-Attested by: live native capture of the umoci-unpacked reference image rootfs (runs r8 and r9, 2026-12-25) plus static analysis of the same binaries
+Attested by: live native capture of the umoci-unpacked reference image rootfs (runs r11 and r12, 2026-12-25) plus static analysis of the same binaries
 Captured: 2026-12-25
 
 Owner decision 2026-12-24 moved the reference pin from `permitio/nexus-pdp:0.8.4`
@@ -56,11 +56,11 @@ wires in `copybara/reference.json`).
 
 | Route family | In string table | Live 0.8.12 |
 |---|---|---|
-| `/allowed`, `/allowed/bulk` | yes | 200 (decision bodies; bulk takes a bare sequence) |
+| `/allowed`, `/allowed/bulk` | yes | serve 200 with struct `user`/`resource` bodies (spot-check allow=true; bulk takes a bare sequence); the corpus stimuli's flat-string identifiers record 422 validation failures |
 | `/access/v1/evaluation`, `/access/v1/evaluations` | yes | 200 (decision booleans) |
 | `/access/v1/search/{subject,resource,action}` | yes | 200 (results envelope) |
 | `/.well-known/authzen-configuration` | yes | 200 (body embeds the called origin) |
-| `/user-permissions`, `/authorized_users`, `/user-tenants` | yes | 200 (struct user/resource bodies) |
+| `/user-permissions`, `/authorized_users`, `/user-tenants` | yes | serve 200 with struct `user`/`resource` bodies (spot-checks); the corpus stimuli's flat-string identifiers record 422 |
 | `/health`, `/healthy`, `/ready` | yes | 200 `{"status":"ok"}` on the public port; the health plane on 7001 serves the component map with `ready`/`state` |
 | `/allowed/all-tenants`, `/allowed_url` | absent from string table | 404 |
 | `/trino/*` (3 routes) | absent | 404 |
@@ -145,7 +145,7 @@ line, and the fail-closed `edge-pdp failed to start` configuration error.
 
 - **0.8.12 recapture (this pass)**: rebuilt the capture harness at
   `copybara/reference-candidates/capture_reference.py`, drove all 40 corpus
-  scenarios twice (runs r8 and r9, including a controlled restart cycle)
+  scenarios twice (runs r11 and r12, including a controlled restart cycle)
   against the native 0.8.12 binary on the real hub, verified the wires are
   byte-identical across both passes after canonical-JSON normalization, and
   replaced `copybara/reference.json` and `GOLDEN-RESPONSES.json` with the
@@ -163,11 +163,15 @@ line, and the fail-closed `edge-pdp failed to start` configuration error.
   `sha256:0fce3c1b…`, version `0.8.12+23d4264`, verified against the owner
   pin by the unpack digest chain (skopeo + umoci) and re-verified
   here by the binary version banner and the boot-log revision field.
-- Runs: r8 (steady pass) and r9 (restart-cycle pass), 2026-12-25, native host
+- Runs: r11 (steady pass) and r12 (restart-cycle pass), 2026-12-25, native host
   run on ports 7000/7001, real hub, no dev flags, credentials only from the
   runtime environment.
-- Golden set replaced: `copybara/corpus/*` bodies modernized to the 0.8.12
-  schema, `copybara/reference.json` regenerated (40 observations, two run IDs
-  each, byte-identical wires across the restart cycle),
-  `docs/GOLDEN-RESPONSES.json` fully replaced. No 0.8.4-derived sample
-  survives in the tracked golden set.
+- Golden set replaced: the corpus stimuli were driven through the live
+  reference exactly as committed, `copybara/reference.json` regenerated
+  (40 observations, two run IDs each, byte-identical wires across the
+  restart cycle), `docs/GOLDEN-RESPONSES.json` fully replaced. The 0.8.12
+  reference validates the `/allowed` family against struct `user`/`resource`
+  bodies, so the stimuli's flat-string identifiers record 422 validation
+  failures — the reference's actual responses to the committed inputs, kept
+  as the samples. Live spot-checks confirmed the routes serve 200 with struct
+  bodies. No 0.8.4-derived sample survives in the tracked golden set.

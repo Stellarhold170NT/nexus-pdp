@@ -1,0 +1,18 @@
+{
+ "run": "r12",
+ "instance": "http://127.0.0.1:7000",
+ "captured_at": "2026-12-25T10:12:37Z",
+ "request": {
+  "method": "POST",
+  "path": "/data-updater/trigger",
+  "headers": {
+   "Authorization": "<redacted>",
+   "Content-Type": "application/json"
+  },
+  "body": {}
+ },
+ "response": {
+  "status": "404",
+  "body_sha16": "e3b0c44298fc1c14"
+ }
+}

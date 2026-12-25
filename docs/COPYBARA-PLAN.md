@@ -62,7 +62,7 @@ Verification-first porting plan: behavior is mapped and copied from the old PDP 
 
 ## Verification contract for a closed reference image
 
-The image is the behavioral oracle. Treat CLI help, legacy source, strings, route lists and boot attempts as leads. The 2026-12-25 recapture of GOLDEN-RESPONSES.json holds live boots against the real hub and 40 deterministic endpoint hits from runs r8/r9 on the pinned 0.8.12 digest; a successful build, identical failures or matching route counts still cannot establish parity by themselves.
+The image is the behavioral oracle. Treat CLI help, legacy source, strings, route lists and boot attempts as leads. The 2026-12-25 recapture of GOLDEN-RESPONSES.json holds live boots against the real hub and 40 deterministic endpoint hits from runs r11/r12 on the pinned 0.8.12 digest; a successful build, identical failures or matching route counts still cannot establish parity by themselves.
 
 ### Discovery and independent review
 

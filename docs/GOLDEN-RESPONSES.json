@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "captured_at": "2026-12-25T09:59:50Z",
- "captured_by": "live native capture of the unpacked reference image rootfs (runs r8 and r9) plus static analysis of the same binaries",
+ "captured_at": "2026-12-25T10:12:38Z",
+ "captured_by": "live native capture of the unpacked reference image rootfs (runs r11 and r12) plus static analysis of the same binaries",
  "scope": "the reference container image 0.8.12 baseline footprint, live boots against the real Permit hub, and live endpoint hits; this file fully replaces the 2026-12-19 0.8.4 capture and no observation is carried over from it",
  "image": {
   "name": "permitio/nexus-pdp",
@@ -140,7 +140,7 @@
   {
    "variant_id": "v3-restart-cycle",
    "outcome": "success",
-   "description": "SIGTERM during run r9: the public port resets connections immediately and the process exits about 0.3s later; a relaunch with the identical environment keeps the public port closed about 14s while the embedded database opens and the cold-start snapshot drains; the first reachable request is already served 200",
+   "description": "SIGTERM during run r12: the public port resets connections immediately and the process exits about 0.3s later; a relaunch with the identical environment keeps the public port closed about 14s while the embedded database opens and the cold-start snapshot drains; the first reachable request is already served 200",
    "measured": {
     "exit_delay_s": 0.31,
     "port_closed_s": 14.3
@@ -310,42 +310,43 @@
  },
  "successful_endpoint_hits": {
   "runs": [
-   "r8",
-   "r9"
+   "r11",
+   "r12"
   ],
-  "determinism": "the r8 and r9 wires are byte-identical for all 40 scenarios across a restart cycle after canonical-JSON normalization (the 0.8.12 reference serializes decision context maps in non-deterministic key order)",
+  "determinism": "the r11 and r12 wires are byte-identical for all 40 scenarios across a restart cycle after canonical-JSON normalization (the 0.8.12 reference serializes decision context maps in non-deterministic key order)",
+  "stimuli_note": "the corpus stimuli are the reviewed inputs exactly as committed; the statuses and decisions below are the 0.8.12 reference's actual responses to them, including the 422 validation failures where a stimulus sends a shape the 0.8.12 /allowed family no longer accepts",
   "hits": [
    {
     "stem": "001-allowed",
-    "status": 200,
-    "decision": "allow",
+    "status": 422,
+    "decision": null,
     "decisions_sha16": null,
     "stale_seconds": null
    },
    {
     "stem": "002-allowed-bulk",
-    "status": 200,
+    "status": 422,
     "decision": null,
-    "decisions_sha16": "153c9dbcc7025ecd",
+    "decisions_sha16": null,
     "stale_seconds": null
    },
    {
     "stem": "003-user-permissions",
-    "status": 200,
+    "status": 422,
     "decision": null,
     "decisions_sha16": null,
     "stale_seconds": null
    },
    {
     "stem": "004-authorized-users",
-    "status": 200,
+    "status": 422,
     "decision": null,
     "decisions_sha16": null,
     "stale_seconds": null
    },
    {
     "stem": "005-user-tenants",
-    "status": 200,
+    "status": 422,
     "decision": null,
     "decisions_sha16": null,
     "stale_seconds": null
@@ -374,7 +375,7 @@
    {
     "stem": "010-allow",
     "status": 200,
-    "decision": "allow",
+    "decision": "deny",
     "decisions_sha16": null,
     "stale_seconds": null
    },
@@ -410,7 +411,7 @@
     "stem": "011-mixed",
     "status": 200,
     "decision": null,
-    "decisions_sha16": "153c9dbcc7025ecd",
+    "decisions_sha16": "38576924f34fcfc3",
     "stale_seconds": null
    },
    {
@@ -437,7 +438,7 @@
    {
     "stem": "015-access-v1-evaluation",
     "status": 200,
-    "decision": "allow",
+    "decision": "deny",
     "decisions_sha16": null,
     "stale_seconds": null
    },
@@ -459,7 +460,7 @@
     "stem": "016-access-v1-evaluations",
     "status": 200,
     "decision": null,
-    "decisions_sha16": "153c9dbcc7025ecd",
+    "decisions_sha16": "38576924f34fcfc3",
     "stale_seconds": null
    },
    {
@@ -520,17 +521,17 @@
    },
    {
     "stem": "023-allowed-abac-deny",
-    "status": 200,
-    "decision": "deny",
+    "status": 422,
+    "decision": null,
     "decisions_sha16": null,
     "stale_seconds": null
    },
    {
     "stem": "024-allowed-stale-header",
-    "status": 200,
-    "decision": "allow",
+    "status": 422,
+    "decision": null,
     "decisions_sha16": null,
-    "stale_seconds": "absent"
+    "stale_seconds": null
    },
    {
     "stem": "024-facts",
@@ -597,11 +598,6 @@
    }
   ],
   "served_200": [
-   "001-allowed",
-   "002-allowed-bulk",
-   "003-user-permissions",
-   "004-authorized-users",
-   "005-user-tenants",
    "009-discovery",
    "010-allow",
    "010-deny",
@@ -616,29 +612,51 @@
    "018-access-v1-search-resource",
    "019-access-v1-search-action",
    "019-offline",
-   "023-allowed-abac-deny",
-   "024-allowed-stale-header",
    "027-sync"
   ],
-  "served_404": [
-   "006-allowed-all-tenants",
-   "007-allowed-url",
-   "012-err-unknown-route",
-   "020-route",
-   "021-route",
-   "022-route",
-   "024-facts",
-   "024-v2",
-   "026-data",
-   "026-policy",
-   "028-absence",
-   "029-local-cache",
-   "032-cloud-route"
-  ],
-  "real_decisions": {
-   "allow": "POST /allowed with user beta-user-1 (role reader @default), action read, resource doc:d1 returns allow true (RBAC allowing_roles reader)",
-   "deny": "POST /access/v1/evaluation with user beta-user-1, action write, resource doc:d1 returns decision false (NO_PERMISSION, role grants read only)",
-   "search_subject": "POST /access/v1/search/subject for read on doc:d1 returns beta-user-1"
+  "served_4xx": {
+   "400": [
+    "011-empty",
+    "011-err-malformed-json"
+   ],
+   "401": [
+    "010-err-missing-bearer"
+   ],
+   "404": [
+    "006-allowed-all-tenants",
+    "007-allowed-url",
+    "012-err-unknown-route",
+    "020-route",
+    "021-route",
+    "022-route",
+    "024-facts",
+    "024-v2",
+    "026-data",
+    "026-policy",
+    "028-absence",
+    "029-local-cache",
+    "032-cloud-route"
+   ],
+   "405": [
+    "029-cors"
+   ],
+   "422": [
+    "001-allowed",
+    "002-allowed-bulk",
+    "003-user-permissions",
+    "004-authorized-users",
+    "005-user-tenants",
+    "013-err-v1-body-allowed",
+    "023-allowed-abac-deny",
+    "024-allowed-stale-header"
+   ]
+  },
+  "capability_spot_check": {
+   "scope": "live probes on the same instance and digest, outside the corpus set, recorded to demonstrate real decision capability on the hub fixture set",
+   "allow": "POST /allowed with user beta-user-1 (role reader @default), action read, resource doc:d1 returns 200 allow true (RBAC allowing_roles reader)",
+   "deny": "POST /access/v1/evaluation with user beta-user-1, action write, resource doc:d1 returns 200 decision false (NO_PERMISSION, role grants read only)",
+   "search_subject": "POST /access/v1/search/subject for read on doc:d1 returns 200 results [beta-user-1]",
+   "reverified": "2026-12-25 on the r12 instance"
   }
  },
  "control_plane_reachability": {
