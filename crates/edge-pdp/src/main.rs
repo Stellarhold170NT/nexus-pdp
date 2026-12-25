@@ -1078,13 +1078,82 @@ async fn boot_hub(
         stop_tx,
         fresh_anchor: fresh_at_millis,
     };
+    let ingest_bundle = pipeline_config.bundle.clone();
     let task = tokio::spawn(async move {
         if let Err(err) = edge_sync::run_pipeline(&pipeline_config, &reporter).await {
             tracing::error!("the hub pipeline stopped: {err}");
         }
     });
+
+    // The ingestion leg (CONTRACT §1, §8): the cloud change transactions
+    // of the hub data feed apply onto the store through the ingest
+    // pipeline, so the decision path reads what the hub granted. The leg
+    // holds until the cold-start gate opens — no ingestion before every
+    // gating component is up (ADR-008) — and stops with the boot's stop
+    // signal; a feed that never connects leaves the edge serving its
+    // volume data only, the posture the boot had before this leg existed.
+    spawn_ingest_leg(
+        config,
+        &ingest_bundle,
+        Arc::clone(state),
+        store,
+        gate_rx.clone(),
+        stop_rx.clone(),
+    );
+
     Ok((supervisor, task, gate_rx, stop_rx))
 }
+
+/// The ingestion leg of the hub-side boot: the hub data feed as the
+/// change source, the store as the applier, the ingest pipeline between
+/// them at the `EDGE_PARALLELISM` bound. Runs detached: it ends with the
+/// stop signal, and its diagnostics are log lines — readiness stays the
+/// pipeline's report (CONTRACT §1: sync never blocks a decision).
+fn spawn_ingest_leg(
+    config: &Config,
+    bundle: &edge_sync::BootstrapCredsBundle,
+    state: Arc<HealthState>,
+    store: Arc<edge_store::EdgeStore>,
+    gate_rx: watch::Receiver<GateSet>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let bundle = bundle.clone();
+    let parallelism = config.behavior.parallelism;
+    tokio::spawn(async move {
+        loop {
+            if *stop_rx.borrow_and_update() {
+                return;
+            }
+            if cold_start_gate_open(&state, gate_rx.borrow().clone()) {
+                break;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+                _ = stop_rx.changed() => {}
+            }
+        }
+        match edge_sync::HubChangeSource::connect(&bundle).await {
+            Ok(source) => {
+                let ingestor = Arc::new(edge_sync::Ingestor::new(
+                    store,
+                    source,
+                    parallelism,
+                    INGEST_POLL,
+                ));
+                ingestor.run(stop_rx).await;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "the hub data feed did not connect; the edge serves its volume data only"
+                );
+            }
+        }
+    });
+}
+
+/// The cadence of the ingest leg's pull passes over the buffered feed.
+const INGEST_POLL: Duration = Duration::from_millis(500);
 
 /// The supervised children: the development flag skips the spawn and
 /// stands in the hub-dependent pipeline components so the wiring runs
@@ -2063,6 +2132,278 @@ mod tests {
         }
         monitor_task.abort();
         hub.abort();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Serves both hub exchanges on one listener: the signup request/reply
+    /// the pipeline consumes, and the data feed the ingest leg subscribes
+    /// — every `SUB` of the data subject pulls the seeded cloud change
+    /// set out of the stub, the way the hub's KV mirror replays the
+    /// account's data onto a fresh consumer.
+    async fn serve_data_hub(listener: tokio::net::TcpListener, seed: &'static [u8]) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut reader = tokio::io::BufReader::new(stream);
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"INFO {\"server_id\":\"NSTUB\"}\r\n")
+                    .await;
+                loop {
+                    let mut line = Vec::new();
+                    if reader.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let line = String::from_utf8_lossy(&line).trim_end().to_string();
+                    if line == "PING" {
+                        let _ = reader.get_mut().write_all(b"PONG\r\n").await;
+                    } else if let Some(rest) = line.strip_prefix("PUB ") {
+                        let size = rest
+                            .split_whitespace()
+                            .next_back()
+                            .and_then(|field| field.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let mut payload = vec![0u8; size + 2];
+                        if reader.read_exact(&mut payload).await.is_err() {
+                            return;
+                        }
+                        // The signup request: the hub answers the status
+                        // document on the reply subject.
+                        let _ = reader
+                            .get_mut()
+                            .write_all(b"MSG _INBOX.hub 1 14\r\n{\"status\":200}\r\n")
+                            .await;
+                    } else if line.starts_with("SUB opal.data.") {
+                        let _ = reader.get_mut().write_all(seed).await;
+                    }
+                    // CONNECT and anything else: no answer needed.
+                }
+            });
+        }
+    }
+
+    /// The cloud change set of the parity run: the grants, the relations
+    /// and the attributes the hub distributed for the account, in stream
+    /// order — an actor fact, two instance facts, an `admin` assignment
+    /// of Alice, a `parent` relation, a Bob assignment and its revoke.
+    fn seed_transactions() -> Vec<edge_sync::types::ChangeTransaction> {
+        use edge_sync::types::{ChangeOperation, OperationAction, TransactionId};
+        let op = |position: u64, record: &str, action: OperationAction, value| ChangeOperation {
+            record: record.into(),
+            action,
+            value,
+            version: 1_700_000_000_000 + position,
+        };
+        vec![
+            (1, vec![op(1, "actor:alice", OperationAction::Set, Some(serde_json::json!({"email": "alice@x.io", "department": "eng"})))]),
+            (2, vec![op(2, "instance:[document,123]", OperationAction::Set, Some(serde_json::json!({"title": "spec", "env": "prod"})))]),
+            (3, vec![op(3, "assigned:[alice,document,123,admin]", OperationAction::Set, Some(serde_json::json!({})))]),
+            (4, vec![op(4, "related:[document,123,document,9,parent]", OperationAction::Set, Some(serde_json::json!({})))]),
+            (5, vec![op(5, "instance:[document,9]", OperationAction::Set, Some(serde_json::json!({"title": "parent doc"})))]),
+            (6, vec![op(6, "assigned:[bob,document,123,admin]", OperationAction::Set, Some(serde_json::json!({})))]),
+            (7, vec![op(7, "assigned:[bob,document,123,admin]", OperationAction::Delete, None)]),
+        ]
+        .into_iter()
+        .map(|(position, operations)| edge_sync::types::ChangeTransaction {
+            transaction_id: TransactionId(format!("01ARZ3NDEKTSV4RRFFQ69G5F{position:03}")),
+            position,
+            timestamp_millis: 1_700_000_000_000,
+            operations,
+        })
+        .collect()
+    }
+
+    /// The decision parity of row 31 over the real pipeline path: the
+    /// live stub hub signs the PDP up, the online cold-start gate opens
+    /// only once every gating component is up, the ingest leg pulls the
+    /// cloud change set off the hub data feed, and the reads of the
+    /// decision path (the query loopback's facts-graph reads) return
+    /// exactly what the cloud granted — with the revoked and the never
+    /// granted principals reading empty, the deny posture of an empty
+    /// store preserved for them.
+    /// The data-feed frames of the seeded change set, serialized the way
+    /// the sync path writes the transactions on the wire.
+    fn seed_frames() -> &'static [u8] {
+        let mut frames = Vec::new();
+        for transaction in seed_transactions() {
+            let payload = serde_json::to_vec(&transaction).unwrap();
+            frames.extend_from_slice(
+                format!("MSG opal.data.seed 1 {}\r\n", payload.len()).as_bytes(),
+            );
+            frames.extend_from_slice(&payload);
+            frames.extend_from_slice(b"\r\n");
+        }
+        Box::leak(frames.into_boxed_slice())
+    }
+
+    /// The real-mode configuration of the parity run: the bundle key
+    /// names the live stub hub, the monitor port the stub monitor, and no
+    /// child binary exists (the wiring tests run the pipeline task, not
+    /// the children).
+    fn parity_config(root: &std::path::Path, hub_port: u16, monitor_port: u16) -> Config {
+        config_owned(vec![
+            (
+                "PDP_API_KEY".to_string(),
+                bundle_api_key(&format!("nats://127.0.0.1:{hub_port}")),
+            ),
+            ("EDGE_NATS_MONITOR_PORT".to_string(), monitor_port.to_string()),
+            ("EDGE_OPA_BIN".to_string(), "/nonexistent-edge-test/opa".to_string()),
+            (
+                "EDGE_NATS_BIN".to_string(),
+                "/nonexistent-edge-test/nats-server".to_string(),
+            ),
+            ("EDGE_CHILD_RESTART_INTERVAL_SECS".to_string(), "3600".to_string()),
+            ("EDGE_LEAFZ_POLL_SECS".to_string(), "1".to_string()),
+            ("EDGE_DATA_DIR".to_string(), root.join("data").display().to_string()),
+            (
+                "PDP_RUNTIME_DIR".to_string(),
+                root.join("runtime").display().to_string(),
+            ),
+            ("EDGE_DB_PATH".to_string(), root.join("db").display().to_string()),
+        ])
+    }
+
+    /// Waits until every hub-dependent component reads up on `state`.
+    async fn wait_for_hub_components(state: &HealthState, deadline: tokio::time::Instant) {
+        loop {
+            let report = state.health_report();
+            let hub_up = edge_sync::HUB_COMPONENTS.iter().all(|component| {
+                report
+                    .components
+                    .iter()
+                    .any(|c| c.name == component.name() && c.status == ComponentStatus::Up)
+            });
+            if hub_up {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the hub-dependent components never came up: {report:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Waits until the store has settled through `position`.
+    async fn wait_for_applied(
+        store: &Arc<edge_store::EdgeStore>,
+        position: u64,
+        deadline: tokio::time::Instant,
+    ) {
+        use edge_sync::ChangeApplier as _;
+        loop {
+            if store.applied_position().await.unwrap() == Some(position) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the seeded change set never settled: applied = {:?}",
+                store.applied_position().await
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_real_pipeline_ingests_the_cloud_data_and_the_decision_path_reads_it() {
+        use edge_store::{FactKind, RelationEndpoint};
+        use edge_sync::ChangeApplier as _;
+        let _serialized = WIRING_TESTS.lock().await;
+
+        let hub = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let hub_port = hub.local_addr().unwrap().port();
+        let hub_task = tokio::spawn(serve_data_hub(hub, seed_frames()));
+        let monitor = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let monitor_port = monitor.local_addr().unwrap().port();
+        let monitor_task = tokio::spawn(serve_leafz_monitor(monitor));
+
+        let root = std::env::temp_dir().join(format!("i063-parity-{}", std::process::id()));
+        let config = parity_config(&root, hub_port, monitor_port);
+        let state = Arc::new(HealthState::new(None));
+        let store = Arc::new(edge_store::EdgeStore::open_in_memory().await.unwrap());
+
+        let (supervisor, task, _gate_rx, _stop_rx) =
+            boot_hub_side(&config, &state, Arc::clone(&store), false)
+                .await
+                .unwrap();
+        assert!(supervisor.is_some() && task.is_some());
+
+        // While the hub components come up the gate is closed (the local
+        // components are down), and nothing ingests yet: an empty store
+        // is the deny posture of CONTRACT §1 until the gate opens.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        wait_for_hub_components(&state, deadline).await;
+        assert!(
+            store.applied_position().await.unwrap().is_none(),
+            "nothing ingests before the cold-start gate opens"
+        );
+        for component in edge_sync::LOCAL_COMPONENTS {
+            state.set_component(component, ComponentStatus::Up);
+        }
+
+        // The ingest leg drains the seeded cloud change set: every
+        // position of the stream settles onto the store.
+        wait_for_applied(&store, 7, deadline).await;
+
+        // The decision-path reads — the same facts-graph reads the query
+        // loopback serves OPA — carry exactly the cloud state.
+        let alice_grants = store
+            .assigned_from(&RelationEndpoint::new("actor", &["alice"]))
+            .await
+            .unwrap();
+        assert_eq!(alice_grants.len(), 1, "{alice_grants:?}");
+        assert_eq!(alice_grants[0].key, "admin");
+        assert_eq!(alice_grants[0].target, vec!["document".to_string(), "123".to_string()]);
+        let relations = store
+            .related_touching(&RelationEndpoint::new("instance", &["document", "123"]))
+            .await
+            .unwrap();
+        assert_eq!(relations.len(), 1, "{relations:?}");
+        assert_eq!(relations[0].key, "parent");
+        assert_eq!(relations[0].target, vec!["document".to_string(), "9".to_string()]);
+        let instances = store.live_facts(FactKind::Instance).await.unwrap();
+        assert_eq!(instances.len(), 2, "{instances:?}");
+        let alice = store
+            .fact(FactKind::Actor, &["alice".to_string()])
+            .await
+            .unwrap()
+            .expect("the actor fact the cloud granted");
+        assert_eq!(
+            alice.attributes.as_ref().unwrap()["email"],
+            "alice@x.io"
+        );
+        // The verbatim record rows settle beside the serving rows.
+        assert!(
+            store.get("actor:alice").await.unwrap().is_some(),
+            "the verbatim record row of the cloud change"
+        );
+
+        // Deny without data: the revoked assignment reads as no grant and
+        // a principal the cloud never granted reads as no grant — the
+        // decision inputs are empty, so the evaluation denies.
+        for principal in ["bob", "mallory"] {
+            assert!(
+                store
+                    .assigned_from(&RelationEndpoint::new("actor", &[principal]))
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{principal} must read without any grant"
+            );
+        }
+
+        if let Some(mut supervisor) = supervisor {
+            supervisor.terminate().await;
+        }
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+        monitor_task.abort();
+        hub_task.abort();
         std::fs::remove_dir_all(&root).ok();
     }
 

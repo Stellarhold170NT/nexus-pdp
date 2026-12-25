@@ -20,6 +20,7 @@ pub mod bundle;
 pub mod coldstart;
 pub mod detector;
 pub mod hub;
+pub mod hub_source;
 pub mod import;
 pub mod ingest;
 pub mod leaf;
@@ -43,6 +44,7 @@ pub use hub::{
     MONITOR_PROBE_TIMEOUT,
 };
 pub use import::{SnapshotImporter, SnapshotManifest};
+pub use hub_source::{HubChangeSource, DATA_SUBJECT_PREFIX};
 pub use ingest::{ChangeApplier, IngestSummary, Ingestor};
 pub use leaf::{leaf_config, leaf_creds_file, write_leaf_config, write_leaf_creds};
 pub use offline::{
