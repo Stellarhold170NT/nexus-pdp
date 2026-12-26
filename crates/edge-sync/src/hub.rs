@@ -226,13 +226,11 @@ pub enum SignupPhase {
     Refused { reason: String },
     /// The hub is reachable, but this build cannot perform the exchange
     /// it demands — a NATS URL whose transport it does not speak
-    /// (`ws://`/`tls://`/`nats+tls://`, or an unknown scheme) or the
-    /// NKEY-signed `INFO` nonce proof, both dependency-gated by the
-    /// frozen workspace lock. The deterministic local gap is neither a
-    /// refusal (the hub never saw the signup) nor unreachability (the
-    /// probe answered): the signup record stays, the gate stays closed,
-    /// no retry can change the condition, and the startup readiness
-    /// deadline stops the boot.
+    /// (`ws://`/`tls://`/`nats+tls://`, or an unknown scheme). The
+    /// deterministic local gap is neither a refusal (the hub never saw
+    /// the signup) nor unreachability (the probe answered): the signup
+    /// record stays, the gate stays closed, no retry can change the
+    /// condition, and the startup readiness deadline stops the boot.
     Unsupported { reason: String },
 }
 
@@ -240,12 +238,12 @@ pub enum SignupPhase {
 /// first (unreachable means: no byte before refused, reset, closed, or
 /// five seconds of silence), then the signup round trip — a NATS
 /// request/reply on `opal.signup.<the JWT's sub claim>` with the bundle's
-/// bootstrap user JWT, answered by the hub's status document. On
-/// unreachability the five volume conditions decide offline serve or
-/// refusal; on an exchange this build cannot perform (a NATS URL whose
-/// transport it does not speak, or the NKEY nonce proof, both
-/// dependency-gated) the phase is the
-/// deterministic [`SignupPhase::Unsupported`].
+/// bootstrap user JWT, the greeting's demands answered (the JWT auth
+/// token, the signed NKEY nonce proof when the greeting carries the
+/// challenge), answered by the hub's status document. On unreachability
+/// the five volume conditions decide offline serve or refusal; on an
+/// exchange this build cannot perform (a NATS URL whose transport it does
+/// not speak) the phase is the deterministic [`SignupPhase::Unsupported`].
 ///
 /// # Errors
 /// Returns [`SyncError::Hub`] when the local volume state cannot be read

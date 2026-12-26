@@ -3,28 +3,30 @@
 //! hub distributes — as one [`ChangeSource`] the ingest pipeline consumes.
 //! It dials the bundle's NATS URL the way the signup does — the same
 //! wire transports, the plain TCP wire for `nats://` and the
-//! WebSocket-TLS wire for `wss://` — subscribes the data subject of the
-//! signed-up user, and buffers every change transaction the hub
-//! publishes onto that subscription; the ingest pipeline then pulls from
-//! the buffer with the same resume-from-applied-position contract as the
-//! durable local WAL.
+//! WebSocket-TLS wire for `wss://` — answers the greeting's auth demand
+//! the way the signup does (the JWT auth token, or the signed NKEY nonce
+//! proof when the greeting carries the challenge), subscribes the data
+//! subject of the signed-up user, and buffers every change transaction
+//! the hub publishes onto that subscription; the ingest pipeline then
+//! pulls from the buffer with the same resume-from-applied-position
+//! contract as the durable local WAL.
 //!
 //! The feed speaks the same wire shapes as the signup exchange (edge-sync
-//! `signup.rs`): the server greets first, the client sends `CONNECT`
-//! carrying the bootstrap user JWT as the auth token, then `SUB` and
-//! `PING`. Every `MSG` payload on the subscription is one JSON change
-//! transaction; a payload that does not decode is dropped with a warning,
-//! never invented into a transaction. A duplicate position (a mirror
-//! replay after a reconnect) replaces the buffered copy only when its
-//! content differs; the convergent merge settles either way, so the
-//! ingest result never depends on the replay.
+//! `signup.rs`): the server greets first, the client sends the `CONNECT`
+//! the greeting demands, then `SUB` and `PING`. Every `MSG` payload on
+//! the subscription is one JSON change transaction; a payload that does
+//! not decode is dropped with a warning, never invented into a
+//! transaction. A duplicate position (a mirror replay after a reconnect)
+//! replaces the buffered copy only when its content differs; the
+//! convergent merge settles either way, so the ingest result never
+//! depends on the replay.
 
 use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::signup::{
-    connect_document, greeting_tls_required, jwt_sub_claim, signup_transport, unsupported_reason,
-    HubAddress, SignupTransport, Wire,
+    greeting_connect, jwt_sub_claim, parse_greeting, protocol_error, signup_transport,
+    unsupported_reason, HubAddress, SignupTransport, Wire,
 };
 use crate::types::{ChangeTransaction, SyncError};
 
@@ -83,11 +85,12 @@ impl HubChangeSource {
         }
         let nats_url = bundle.nats_url.clone();
         let jwt = bundle.bootstrap_user_jwt().to_string();
+        let seed = bundle.bootstrap_user_seed().to_string();
         let connect = tokio::time::timeout(FEED_TIMEOUT, async {
             let mut wire = Wire::connect(&nats_url, &address, transport)
                 .await
                 .map_err(|e| SyncError::Hub(format!("the hub data feed failed to connect: {e}")))?;
-            subscribe(&mut wire, &subject, &jwt).await?;
+            subscribe(&mut wire, &subject, &jwt, &seed).await?;
             Ok::<_, SyncError>(wire)
         })
         .await
@@ -142,10 +145,11 @@ impl HubChangeSource {
     }
 }
 
-/// The handshake of one feed connection: greeting, `CONNECT`, the data
-/// subscription, and the liveness `PING` — on the wire the bundle's URL
-/// names. Returns with the wire open for the reader.
-async fn subscribe(wire: &mut Wire, subject: &str, jwt: &str) -> Result<(), SyncError> {
+/// The handshake of one feed connection: greeting, the `CONNECT` the
+/// greeting demands (the JWT auth token, or the signed NKEY nonce proof),
+/// the data subscription, and the liveness `PING` — on the wire the
+/// bundle's URL names. Returns with the wire open for the reader.
+async fn subscribe(wire: &mut Wire, subject: &str, jwt: &str, seed: &str) -> Result<(), SyncError> {
     // The server speaks first; a protocol refusal before the handshake
     // completes is a credential rejection the feed reports.
     let greeting = match tokio::time::timeout(FEED_TIMEOUT, wire.read_line()).await {
@@ -163,14 +167,15 @@ async fn subscribe(wire: &mut Wire, subject: &str, jwt: &str) -> Result<(), Sync
         }
     };
     if greeting.starts_with("-ERR") {
-        let detail = crate::signup::protocol_error(&greeting)
+        let detail = protocol_error(&greeting)
             .unwrap_or(greeting.as_str())
             .to_string();
         return Err(SyncError::Hub(format!("the hub refused the data feed: {detail}")));
     }
+    let parsed = parse_greeting(&greeting)?;
+    let connect = greeting_connect(jwt, seed, &parsed)?;
     let request = format!(
         "CONNECT {connect}\r\nSUB {subject} 1\r\nPING\r\n",
-        connect = connect_document(jwt, greeting_tls_required(&greeting)),
     );
     wire.send(request.as_bytes())
         .await
@@ -254,7 +259,68 @@ impl ChangeSource for HubChangeSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signup::test_support::{NKEY_PUB, NKEY_SEED};
     use crate::types::{ChangeOperation, OperationAction, TransactionId};
+
+    /// The signed handshake of the feed: a hub greeting with an NKEY
+    /// nonce challenge is answered with the signed proof, and the data
+    /// subscription rides after it.
+    #[tokio::test]
+    async fn the_feed_handshake_answers_a_nonce_greeting_with_the_proof() {
+        use base64::Engine as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            br#"{"name":"bootstrap-deadbeef","sub":"UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR"}"#,
+        );
+        let raw = format!(
+            r#"{{"account_pub":"a","bootstrap_user_jwt":"{header}.{payload}.sig","bootstrap_user_seed":"{NKEY_SEED}","nats_url":"nats://127.0.0.1:{port}"}}"#
+        );
+        let bundle = crate::bundle::BootstrapCredsBundle::decode(
+            &base64::engine::general_purpose::STANDARD.encode(raw),
+        )
+        .unwrap();
+        let jwt = bundle.bootstrap_user_jwt().to_string();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt as _;
+            use tokio::io::AsyncWriteExt as _;
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"INFO {\"server_id\":\"NTEST\",\"auth_required\":true,\"nonce\":\"QUJDREVGR0hJSg\"}\r\n")
+                .await
+                .unwrap();
+            // The CONNECT: the jwt field with the bundle JWT and the sig
+            // field with the proof; then the data SUB and the PING.
+            let mut connect = String::new();
+            reader.read_line(&mut connect).await.unwrap();
+            let document: serde_json::Value =
+                serde_json::from_str(connect["CONNECT ".len()..].trim()).unwrap();
+            assert_eq!(document["jwt"], jwt);
+            let sig = document["sig"].as_str().unwrap();
+            let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(sig)
+                .unwrap();
+            let pair = nkeys::KeyPair::from_public_key(NKEY_PUB).unwrap();
+            pair.verify(b"QUJDREVGR0hJSg", &raw)
+                .expect("the feed answers the nonce with its proof");
+            let mut sub = String::new();
+            reader.read_line(&mut sub).await.unwrap();
+            assert!(
+                sub.starts_with(&format!("SUB {DATA_SUBJECT_PREFIX}{}", "UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR")),
+                "{sub}"
+            );
+            let mut ping = String::new();
+            reader.read_line(&mut ping).await.unwrap();
+            assert_eq!(ping.trim(), "PING");
+        });
+        let source = HubChangeSource::connect(&bundle).await.unwrap();
+        server.await.unwrap();
+        // The reader ends with the closed wire; the buffer stays empty.
+        assert_eq!(source.newest().await.unwrap(), None);
+    }
 
     /// One transaction of one operation at `position`.
     fn tx(position: u64, record: &str) -> ChangeTransaction {
