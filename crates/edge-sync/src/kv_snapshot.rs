@@ -65,6 +65,19 @@ impl KvPlane {
         }
     }
 
+    /// The plane a KV bucket subject segment carries (the wire shape:
+    /// `$KV.POLICY_DATA.…` / `$KV.POLICY_FILES.…` — the bucket name the
+    /// subject names, without the stream's `KV_` prefix); `None` for any
+    /// other bucket.
+    #[must_use]
+    pub fn from_bucket(bucket: &str) -> Option<Self> {
+        match bucket {
+            "POLICY_DATA" => Some(Self::PolicyData),
+            "POLICY_FILES" => Some(Self::PolicyFiles),
+            _ => None,
+        }
+    }
+
     /// The KV subject prefix the plane's bucket publishes on.
     #[must_use]
     pub fn subject_prefix(self) -> &'static str {
@@ -74,6 +87,7 @@ impl KvPlane {
         }
     }
 }
+
 
 /// The KV operation of one entry (the `KV-Operation` delivery header;
 /// a delivery without one carries a value, the KV put).
@@ -136,15 +150,28 @@ impl KvEntry {
     }
 }
 
-/// One `JetStream` delivery's header block (`NATS/1.0\r\nKey: Value…`).
-/// The headers this path consumes name the stream, the subject, the
-/// stream sequence, and the KV operation.
+/// One `JetStream` delivery decoded into a KV entry. The live hub hands
+/// the KV entries out in the shape the 2026-12-26 capture shows: a plain
+/// `MSG` whose subject is the bucket subject itself
+/// (`$KV.<stream>.<key…>`) with the ack reply
+/// `$JS.ACK.<stream>.<consumer>.<delivered>.<stream seq>.<nanos>.<pending>`
+/// carrying the stream sequence; the delivery subscriptions on the
+/// `deliver.<env>.{data,kv}.<edge>` subjects ride only the control
+/// frames (idle heartbeats, flow control). A server that instead pushes
+/// the consumer deliveries with their headers is honored too: the
+/// `Nats-Stream` / `Nats-Subject` / `Nats-Sequence` / `KV-Operation`
+/// headers name the same parts. `reply` is the frame's reply subject
+/// when the protocol line carried one.
 #[must_use]
-pub fn decode_kv_entry(headers: &str, payload: &[u8]) -> Option<KvEntry> {
-    let mut stream = None;
-    let mut subject = None;
-    let mut seq = None;
-    let mut delete = false;
+pub fn decode_kv_entry(
+    subject: &str,
+    reply: Option<&str>,
+    headers: &str,
+    payload: &[u8],
+) -> Option<KvEntry> {
+    let mut header_subject = None;
+    let mut header_seq = None;
+    let mut header_delete = None;
     for line in headers.lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -152,30 +179,57 @@ pub fn decode_kv_entry(headers: &str, payload: &[u8]) -> Option<KvEntry> {
         let name = name.trim();
         let value = value.trim();
         match name {
-            "Nats-Stream" => stream = Some(value.to_string()),
-            "Nats-Subject" => subject = Some(value.to_string()),
-            "Nats-Sequence" => seq = value.parse::<u64>().ok(),
-            "KV-Operation" => delete = value.eq_ignore_ascii_case("DEL"),
+            "Nats-Subject" => header_subject = Some(value),
+            "Nats-Sequence" => header_seq = value.parse::<u64>().ok(),
+            "KV-Operation" => header_delete = Some(value.eq_ignore_ascii_case("DEL")),
             _ => {}
         }
     }
-    let stream = stream.as_deref()?;
-    let plane = KvPlane::from_stream(stream)?;
-    let subject = subject?;
-    let key = subject.strip_prefix(plane.subject_prefix())?;
-    if key.is_empty() {
+    // The bucket subject: the frame subject when it names the bucket
+    // (`$KV.…`), else the subject the headers name.
+    let kv_subject = if subject.starts_with(KV_SUBJECT_PREFIX) {
+        Some(subject)
+    } else {
+        header_subject.filter(|candidate| candidate.starts_with(KV_SUBJECT_PREFIX))
+    }?;
+    let kv_subject = kv_subject
+        .strip_prefix(KV_SUBJECT_PREFIX)?
+        .split_once('.')?;
+    let plane = KvPlane::from_bucket(kv_subject.0)?;
+    let bucket_subject = kv_subject.1;
+    if bucket_subject.is_empty() {
         return None;
     }
+    // The convergent order: the stream sequence rides the ack reply. The
+    // live capture's reply tail is `<…>.<delivered>.<stream seq>.<delivery
+    // seq>.<nanos>.<pending>` (the 2026-12-26 capture:
+    // `…-cebf6384211b.1.15528779.1.1798121785196537040.1`), so the stream
+    // sequence is the fourth token from the end; a server that omits the
+    // delivery-sequence token still leaves the sequence header as the
+    // fallback, and a decode without either rides at sequence 0 (the
+    // first write wins, the convergent merge keeps the stored value).
+    let hub_seq = reply
+        .filter(|reply| reply.starts_with("$JS.ACK."))
+        .and_then(|reply| {
+            reply
+                .split('.')
+                .rev()
+                .nth(3)
+                .and_then(|field| field.parse::<u64>().ok())
+        })
+        .or(header_seq)
+        .unwrap_or(0);
+    let operation = if header_delete.unwrap_or(payload.is_empty()) {
+        KvOperation::Delete
+    } else {
+        KvOperation::Put
+    };
     Some(KvEntry {
         plane,
-        key: key.to_string(),
-        operation: if delete {
-            KvOperation::Delete
-        } else {
-            KvOperation::Put
-        },
+        key: bucket_subject.to_string(),
+        operation,
         value: payload.to_vec(),
-        hub_seq: seq.unwrap_or(0),
+        hub_seq,
     })
 }
 
@@ -503,16 +557,16 @@ mod tests {
     use super::*;
     use crate::types::{ChangeOperation, OperationAction, TransactionId};
 
-    /// The data-plane delivery the live hub hands out: the schema key's
-    /// JSON on the environment's subject, with the stream and sequence
-    /// headers.
+    /// The data-plane delivery the live hub hands out — the wire shape
+    /// the 2026-12-26 capture shows: a plain `MSG` on the bucket subject
+    /// with the ack reply carrying the stream sequence.
     #[test]
     fn decodes_a_policy_data_delivery() {
-        let headers = "NATS/1.0\r\nNats-Stream: KV_POLICY_DATA\r\n\
-             Nats-Subject: $KV.POLICY_DATA.80e43af3de984ffcb662f61dd531ca52.data.schema.role_permissions\r\n\
-             Nats-Sequence: 15528779\r\nNats-Time-Stamp: 2026-12-26T10:36:55.461645958Z\r\n\r\n";
+        let subject = "$KV.POLICY_DATA.80e43af3de984ffcb662f61dd531ca52.data.schema.role_permissions";
+        let reply = "$JS.ACK.KV_POLICY_DATA.data-source-80e43af3de984ffcb662f61dd531ca52-cebf6384211b.1.15528779.1.1798121785196537040.1";
         let payload = br#"{"__tenant":{"reader":{"grants":{"doc":["read"]},"attributes":{}}}}"#;
-        let entry = decode_kv_entry(headers, payload).expect("the delivery is a KV entry");
+        let entry =
+            decode_kv_entry(subject, Some(reply), "", payload).expect("the delivery is a KV entry");
         assert_eq!(entry.plane, KvPlane::PolicyData);
         assert_eq!(
             entry.key,
@@ -523,52 +577,74 @@ mod tests {
         assert_eq!(entry.value, payload.as_slice());
     }
 
-    /// The files-plane delivery: the bundle blob under `default.bundle`.
+    /// The files-plane delivery: the bundle blob under `default.bundle`,
+    /// the exact reply the live capture recorded.
     #[test]
     fn decodes_a_policy_files_delivery() {
-        let headers = "NATS/1.0\r\nNats-Stream: KV_POLICY_FILES\r\n\
-             Nats-Subject: $KV.POLICY_FILES.default.bundle\r\n\
-             Nats-Sequence: 9\r\n\r\n";
-        let entry = decode_kv_entry(headers, b"\x1f\x8b\x08bundled-bytes")
-            .expect("the delivery is a KV entry");
+        let reply = "$JS.ACK.KV_POLICY_FILES.kv-source-80e43af3de984ffcb662f61dd531ca52-cebf6384211b.1.9.1.1798064522720959975.0";
+        let entry = decode_kv_entry(
+            "$KV.POLICY_FILES.default.bundle",
+            Some(reply),
+            "",
+            b"\x1f\x8b\x08bundled-bytes",
+        )
+        .expect("the delivery is a KV entry");
         assert_eq!(entry.plane, KvPlane::PolicyFiles);
         assert_eq!(entry.key, "default.bundle");
         assert_eq!(entry.hub_seq, 9);
         assert_eq!(entry.value, b"\x1f\x8b\x08bundled-bytes");
     }
 
-    /// A delete operation rides the `KV-Operation` header.
+    /// A header-carrying delivery (a server that pushes the consumer
+    /// deliveries with their headers) decodes from the headers.
+    #[test]
+    fn decodes_a_header_carrying_delivery() {
+        let headers = "NATS/1.0\r\nNats-Stream: KV_POLICY_DATA\r\n\
+             Nats-Subject: $KV.POLICY_DATA.env.data.schema.role_permissions\r\n\
+             Nats-Sequence: 15528779\r\nNats-Time-Stamp: 2026-12-26T10:36:55.461645958Z\r\n\r\n";
+        let entry = decode_kv_entry(
+            "deliver.env.data.edge1",
+            None,
+            headers,
+            br#"{"reader":{"grants":{}}}"#,
+        )
+        .expect("the delivery is a KV entry");
+        assert_eq!(entry.plane, KvPlane::PolicyData);
+        assert_eq!(entry.key, "env.data.schema.role_permissions");
+        assert_eq!(entry.hub_seq, 15_528_779);
+    }
+
+    /// A delete operation rides the `KV-Operation` header; a raw stream
+    /// delivery of a KV delete carries an empty payload (the bucket's
+    /// tombstone).
     #[test]
     fn decodes_the_kv_operation_header() {
         let headers = "NATS/1.0\r\nNats-Stream: KV_POLICY_DATA\r\n\
              Nats-Subject: $KV.POLICY_DATA.env.data.gone\r\nNats-Sequence: 4\r\n\
              KV-Operation: DEL\r\n\r\n";
-        let entry = decode_kv_entry(headers, b"").unwrap();
+        let entry = decode_kv_entry("deliver.env.data.edge1", None, headers, b"gone").unwrap();
         assert_eq!(entry.operation, KvOperation::Delete);
         let put = decode_kv_entry(
+            "deliver.env.data.edge1",
+            None,
             "NATS/1.0\r\nNats-Stream: KV_POLICY_DATA\r\n\
-             Nats-Subject: $KV.POLICY_DATA.env.data.back\r\nNats-Sequence: 5\r\n\r\n",
+                 Nats-Subject: $KV.POLICY_DATA.env.data.back\r\nNats-Sequence: 5\r\n\r\n",
             b"{}",
         )
         .unwrap();
         assert_eq!(put.operation, KvOperation::Put);
+        let raw_delete =
+            decode_kv_entry("$KV.POLICY_DATA.env.data.gone", None, "", b"").unwrap();
+        assert_eq!(raw_delete.operation, KvOperation::Delete);
     }
 
     /// A delivery that names no KV stream or carries no subject is not
     /// an entry.
     #[test]
     fn a_delivery_outside_the_kv_streams_is_not_an_entry() {
-        assert!(decode_kv_entry("NATS/1.0\r\nNats-Stream: OPAL_WAL\r\n\r\n", b"{}").is_none());
-        assert!(decode_kv_entry(
-            "NATS/1.0\r\nNats-Subject: $KV.POLICY_DATA.env.data.x\r\n\r\n",
-            b"{}"
-        )
-        .is_none());
-        assert!(decode_kv_entry(
-            "NATS/1.0\r\nNats-Stream: KV_POLICY_DATA\r\nNats-Subject: $KV.POLICY_DATA.\r\n\r\n",
-            b"{}"
-        )
-        .is_none());
+        assert!(decode_kv_entry("deliver.env.wal.edge1", None, "", b"{}").is_none());
+        assert!(decode_kv_entry("$KV.OPAL_WAL.env.wal.edge1", None, "", b"{}").is_none());
+        assert!(decode_kv_entry("$KV.POLICY_DATA.", None, "", b"{}").is_none());
     }
 
     /// The synthetic positions of the two planes never collide with each

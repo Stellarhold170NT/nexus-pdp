@@ -183,20 +183,31 @@ impl HubChangeSource {
 
     /// Buffers one wire frame: `line` is the protocol line, `headers`
     /// the header block of an `HMSG` (empty on a plain `MSG`), `payload`
-    /// the frame body. A frame on one of the KV deliver subjects decodes
-    /// as a KV entry (a payload that does not decode is dropped with a
-    /// warning, never invented into an entry); any other `MSG`/`HMSG`
-    /// payload decodes as a change transaction and enters the WAL buffer
-    /// in position order — a duplicate position keeps the first copy (a
-    /// mirror replay carries the same content; if it does not, the
-    /// convergent merge still settles it).
+    /// the frame body. The live hub's wire (the 2026-12-26 capture): the
+    /// KV entries ride plain `MSG`s on the bucket subjects themselves
+    /// (`$KV.<stream>.<key…>`) with the ack reply carrying the stream
+    /// sequence, while the `deliver.<env>.…` subscriptions carry only
+    /// the control frames — so a frame is a KV entry when its subject
+    /// names the bucket namespace (or one of the KV deliver subjects
+    /// this connection subscribed, the shape a header-pushing server
+    /// delivers). A KV payload that does not decode is dropped with a
+    /// warning, never invented into an entry. Any other `MSG`/`HMSG`
+    /// payload decodes as a change transaction and enters the WAL
+    /// buffer in position order — a duplicate position keeps the first
+    /// copy (a mirror replay carries the same content; if it does not,
+    /// the convergent merge still settles it).
     fn buffer_frame(&self, line: &str, headers: &str, payload: &[u8]) {
-        let subject = line
-            .strip_prefix("MSG ")
-            .or_else(|| line.strip_prefix("HMSG "))
-            .and_then(|rest| rest.split_whitespace().next())
-            .unwrap_or_default()
-            .to_string();
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let subject = tokens.get(1).copied().unwrap_or_default();
+        // `MSG <subject> <sid> [reply] <size>` and
+        // `HMSG <subject> <sid> [reply] <hdr> <total>`: with the verb
+        // counted in, a reply subject rides at the fourth token of a
+        // five-token `MSG` line and of a six-token `HMSG` line.
+        let reply = match (tokens.first().copied(), tokens.len()) {
+            (Some("MSG"), 5) | (Some("HMSG"), 6) => Some(tokens[3]),
+            _ => None,
+        };
+
         if subject.is_empty() {
             return;
         }
@@ -206,8 +217,10 @@ impl HubChangeSource {
             tracing::trace!(subject = %subject, "the hub data feed carried a control frame");
             return;
         }
-        if self.kv_deliver_subjects.iter().any(|kv| kv == &subject) {
-            let Some(entry) = decode_kv_entry(headers, payload) else {
+        let kv_frame = subject.starts_with(crate::kv_snapshot::KV_SUBJECT_PREFIX)
+            || self.kv_deliver_subjects.iter().any(|kv| kv == &subject);
+        if kv_frame {
+            let Some(entry) = decode_kv_entry(&subject, reply, headers, payload) else {
                 tracing::warn!(
                     subject = %subject,
                     bytes = payload.len(),
@@ -662,6 +675,11 @@ async fn read_feed(mut wire: Wire, source: std::sync::Arc<HubChangeSource>) {
             }
             let header_block = String::from_utf8_lossy(&blob[..header.min(blob.len())]).into_owned();
             let payload = &blob[header.min(blob.len())..];
+            tracing::debug!(
+                line = %line,
+                header_bytes = header,
+                "the hub data feed carried a header frame"
+            );
             source.buffer_frame(&line, &header_block, payload);
             // Only a JetStream delivery's reply subject is an ack target
             // (`$JS.ACK.…`); a plain publish's reply subject is the
@@ -684,7 +702,17 @@ async fn read_feed(mut wire: Wire, source: std::sync::Arc<HubChangeSource>) {
             if wire.read_exact(2).await.is_err() {
                 return;
             }
+            tracing::debug!(line = %line, "the hub data feed carried a frame");
             source.buffer_frame(&line, "", &payload);
+            // The KV deliveries ride plain frames with the JetStream ack
+            // reply (the 2026-12-26 capture); acknowledging them keeps
+            // the consumer's redelivery floor advancing.
+            if let Some(ack) = tokens.get(2).copied().filter(|r| r.starts_with("$JS.ACK.")) {
+                let ack_line = format!("PUB {ack} 0\r\n\r\n");
+                if wire.send(ack_line.as_bytes()).await.is_err() {
+                    tracing::warn!("the hub data feed ack failed");
+                }
+            }
             // A plain WAL publish carries no ack protocol: the position
             // rides the transaction payload itself.
         }
@@ -1188,6 +1216,30 @@ mod tests {
         let buffer = source.inner.lock().unwrap();
         assert_eq!(buffer.transactions.len(), 0);
         assert_eq!(buffer.kv_entries.len(), 0);
+    }
+
+    /// The exact wire line the live hub delivered on 2026-12-26 — a
+    /// plain `MSG` on the bucket subject with the ack reply — buffers
+    /// as a KV entry with the ack's stream sequence, on neither the WAL
+    /// buffer nor the deliver-subject list.
+    #[tokio::test]
+    async fn the_live_bucket_msg_line_buffers_as_a_kv_entry() {
+        let source = HubChangeSource {
+            inner: Mutex::new(FeedBuffer::default()),
+            kv_deliver_subjects: vec![
+                "deliver.80e43af3de984ffcb662f61dd531ca52.data.cebf6384211b".into(),
+                "deliver.80e43af3de984ffcb662f61dd531ca52.kv.cebf6384211b".into(),
+            ],
+        };
+        let line = "MSG $KV.POLICY_DATA.80e43af3de984ffcb662f61dd531ca52.data.schema.role_permissions 4 $JS.ACK.KV_POLICY_DATA.data-source-80e43af3de984ffcb662f61dd531ca52-cebf6384211b.1.15528779.1.1798121785196537040.1 183";
+        let payload = br#"{"__tenant":{"reader":{"grants":{"doc":["read"]},"attributes":{}}}}"#;
+        source.buffer_frame(line, "", payload);
+        let buffer = source.inner.lock().unwrap();
+        assert_eq!(buffer.transactions.len(), 0);
+        assert_eq!(buffer.kv_entries.len(), 1);
+        assert_eq!(buffer.kv_entries[0].hub_seq, 15_528_779);
+        assert_eq!(buffer.kv_entries[0].plane, crate::kv_snapshot::KvPlane::PolicyData);
+        assert_eq!(buffer.kv_entries[0].value, payload.as_slice());
     }
 
     #[tokio::test]
