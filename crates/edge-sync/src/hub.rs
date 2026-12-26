@@ -225,7 +225,8 @@ pub enum SignupPhase {
     /// is refused with the reason of the five-conditions check.
     Refused { reason: String },
     /// The hub is reachable, but this build cannot perform the exchange
-    /// it demands — a secured NATS URL (`ws://`/`wss://`/`tls://`) or the
+    /// it demands — a NATS URL whose transport it does not speak
+    /// (`ws://`/`tls://`/`nats+tls://`, or an unknown scheme) or the
     /// NKEY-signed `INFO` nonce proof, both dependency-gated by the
     /// frozen workspace lock. The deterministic local gap is neither a
     /// refusal (the hub never saw the signup) nor unreachability (the
@@ -241,8 +242,9 @@ pub enum SignupPhase {
 /// request/reply on `opal.signup.<the JWT's sub claim>` with the bundle's
 /// bootstrap user JWT, answered by the hub's status document. On
 /// unreachability the five volume conditions decide offline serve or
-/// refusal; on an exchange this build cannot perform (a secured NATS URL
-/// or the NKEY nonce proof, both dependency-gated) the phase is the
+/// refusal; on an exchange this build cannot perform (a NATS URL whose
+/// transport it does not speak, or the NKEY nonce proof, both
+/// dependency-gated) the phase is the
 /// deterministic [`SignupPhase::Unsupported`].
 ///
 /// # Errors
@@ -762,11 +764,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wss_bundle_boots_to_the_deterministic_unsupported_phase() {
+    async fn a_tls_bundle_boots_to_the_deterministic_unsupported_phase() {
         // A live TCP peer answers the probe (the hub is reachable), but
-        // the secured NATS URL is a transport this build does not carry:
-        // the phase is the deterministic Unsupported, the signup record
-        // stays, and the gate never opens.
+        // the tls NATS URL is a transport this build does not carry (the
+        // plain wire and the wss WebSocket-TLS transport are): the phase
+        // is the deterministic Unsupported, the signup record stays, and
+        // the gate never opens.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -776,9 +779,9 @@ mod tests {
                 }
             }
         });
-        let dir = std::env::temp_dir().join(format!("hub-pipeline-wss-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hub-pipeline-tls-{}", std::process::id()));
         let mut bundle = crate::signup::test_support::valid_bundle();
-        bundle.nats_url = format!("wss://127.0.0.1:{port}");
+        bundle.nats_url = format!("tls://127.0.0.1:{port}");
         let record = SignupRecord {
             environment: bundle.env_hex().unwrap(),
             account: bundle.account_pub.clone(),
@@ -814,7 +817,7 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         // The strongest Up feed the loop could see: the hub answers the
         // reachability probe (live peer), the local monitor answers with
-        // a connected spoke, and the wss bundle makes the signup
+        // a connected spoke, and the tls bundle makes the signup
         // deterministically Unsupported. The pipeline must still never
         // lift the hub-dependent components: the online gate the wiring
         // arms (edge-pdp arms `GateSet::Online`) stays closed on them
@@ -852,7 +855,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("hub-pipeline-unsupported-{}", std::process::id()));
         let mut bundle = crate::signup::test_support::valid_bundle();
-        bundle.nats_url = format!("wss://127.0.0.1:{hub_port}");
+        bundle.nats_url = format!("tls://127.0.0.1:{hub_port}");
         let config = HubPipelineConfig {
             bundle,
             backend_url: "http://127.0.0.1:1".into(),

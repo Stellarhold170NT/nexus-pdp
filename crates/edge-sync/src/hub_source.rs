@@ -1,11 +1,13 @@
 //! The hub data-feed source (CONTRACT §1, §8): the change stream of the
 //! cloud data — the grants, the relations and the resource attributes the
 //! hub distributes — as one [`ChangeSource`] the ingest pipeline consumes.
-//! It dials the bundle's NATS URL as a plain-NATS client the way the
-//! signup does, subscribes the data subject of the signed-up user, and
-//! buffers every change transaction the hub publishes onto that
-//! subscription; the ingest pipeline then pulls from the buffer with the
-//! same resume-from-applied-position contract as the durable local WAL.
+//! It dials the bundle's NATS URL the way the signup does — the same
+//! wire transports, the plain TCP wire for `nats://` and the
+//! WebSocket-TLS wire for `wss://` — subscribes the data subject of the
+//! signed-up user, and buffers every change transaction the hub
+//! publishes onto that subscription; the ingest pipeline then pulls from
+//! the buffer with the same resume-from-applied-position contract as the
+//! durable local WAL.
 //!
 //! The feed speaks the same wire shapes as the signup exchange (edge-sync
 //! `signup.rs`): the server greets first, the client sends `CONNECT`
@@ -20,10 +22,10 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
-
-use crate::signup::{connect_document, jwt_sub_claim, wire_line, HubAddress};
+use crate::signup::{
+    connect_document, greeting_tls_required, jwt_sub_claim, signup_transport, unsupported_reason,
+    HubAddress, SignupTransport, Wire,
+};
 use crate::types::{ChangeTransaction, SyncError};
 
 use super::source::ChangeSource;
@@ -72,11 +74,21 @@ impl HubChangeSource {
             "{DATA_SUBJECT_PREFIX}{}",
             jwt_sub_claim(bundle.bootstrap_user_jwt())?
         );
+        let transport = signup_transport(&bundle.nats_url);
+        if let SignupTransport::Unsupported { scheme } = transport {
+            return Err(SyncError::Hub(format!(
+                "the hub data feed cannot dial the hub: {}",
+                unsupported_reason(&scheme)
+            )));
+        }
+        let nats_url = bundle.nats_url.clone();
+        let jwt = bundle.bootstrap_user_jwt().to_string();
         let connect = tokio::time::timeout(FEED_TIMEOUT, async {
-            let stream = TcpStream::connect((address.host.as_str(), address.port))
+            let mut wire = Wire::connect(&nats_url, &address, transport)
                 .await
                 .map_err(|e| SyncError::Hub(format!("the hub data feed failed to connect: {e}")))?;
-            subscribe(stream, &subject, bundle.bootstrap_user_jwt()).await
+            subscribe(&mut wire, &subject, &jwt).await?;
+            Ok::<_, SyncError>(wire)
         })
         .await
         .map_err(|_| SyncError::Hub("the hub data feed did not answer within the budget".into()))??;
@@ -131,13 +143,12 @@ impl HubChangeSource {
 }
 
 /// The handshake of one feed connection: greeting, `CONNECT`, the data
-/// subscription, and the liveness `PING`. Returns the connected stream
-/// for the reader.
-async fn subscribe(stream: TcpStream, subject: &str, jwt: &str) -> Result<TcpStream, SyncError> {
-    let mut reader = BufReader::new(stream);
+/// subscription, and the liveness `PING` — on the wire the bundle's URL
+/// names. Returns with the wire open for the reader.
+async fn subscribe(wire: &mut Wire, subject: &str, jwt: &str) -> Result<(), SyncError> {
     // The server speaks first; a protocol refusal before the handshake
     // completes is a credential rejection the feed reports.
-    let greeting = match tokio::time::timeout(FEED_TIMEOUT, wire_line(&mut reader)).await {
+    let greeting = match tokio::time::timeout(FEED_TIMEOUT, wire.read_line()).await {
         Ok(Ok(Some(greeting))) => greeting,
         Ok(Ok(None)) => {
             return Err(SyncError::Hub(
@@ -159,23 +170,20 @@ async fn subscribe(stream: TcpStream, subject: &str, jwt: &str) -> Result<TcpStr
     }
     let request = format!(
         "CONNECT {connect}\r\nSUB {subject} 1\r\nPING\r\n",
-        connect = connect_document(jwt),
+        connect = connect_document(jwt, greeting_tls_required(&greeting)),
     );
-    reader
-        .get_mut()
-        .write_all(request.as_bytes())
+    wire.send(request.as_bytes())
         .await
         .map_err(|e| SyncError::Hub(format!("the hub data feed subscription failed: {e}")))?;
-    Ok(reader.into_inner())
+    Ok(())
 }
 
 /// The reader of one feed connection: frames until the peer closes. The
 /// connection carries no state the store depends on — its end only stops
 /// the buffer from growing.
-async fn read_feed(stream: TcpStream, source: std::sync::Arc<HubChangeSource>) {
-    let mut reader = BufReader::new(stream);
+async fn read_feed(mut wire: Wire, source: std::sync::Arc<HubChangeSource>) {
     loop {
-        let line = match wire_line(&mut reader).await {
+        let line = match wire.read_line().await {
             Ok(Some(line)) => line,
             Ok(None) => return, // the hub closed the feed
             Err(e) => {
@@ -191,12 +199,7 @@ async fn read_feed(stream: TcpStream, source: std::sync::Arc<HubChangeSource>) {
                 .next_back()
                 .and_then(|field| field.parse::<usize>().ok())
                 .unwrap_or(0);
-            let mut payload = vec![0u8; size];
-            if reader.read_exact(&mut payload).await.is_err() {
-                return;
-            }
-            let mut crlf = [0u8; 2];
-            if reader.read_exact(&mut crlf).await.is_err() {
+            let Ok(payload) = wire.read_exact(size).await else { return };            if wire.read_exact(2).await.is_err() {
                 return;
             }
             source.buffer_frame(&line, &payload);

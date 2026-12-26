@@ -13,13 +13,21 @@
 //! Permit hub: the live run answered 404 for it (COMPAT-MATRIX row 30,
 //! ITEM-057), which is the gap this module replaces.
 //!
-//! Two demands the current hub can make are dependency-gated by the
-//! frozen workspace lock (no TLS transport feature, no ed25519): a
-//! `ws://`/`wss://`/`tls://` NATS URL (the live hub serves WebSocket
-//! NATS on 443, which the reference client maps to port 443) and the
-//! NKEY-signed `INFO` nonce proof. Both end in the deterministic
+//! Two demands the current hub can make remain dependency-gated by the
+//! frozen workspace lock: a `ws://`/`tls://`/`nats+tls://` (or unknown)
+//! NATS URL — only the plain NATS wire and the `wss://` WebSocket-TLS
+//! transport are wired — and the NKEY-signed `INFO` nonce proof (no
+//! ed25519 signing dependency). Both end in the deterministic
 //! [`SignupOutcome::Unsupported`] with the missing dependency named —
 //! never a hang, never a wrong signup.
+//!
+//! The `wss://` transport (the live hub serves WebSocket NATS on 443,
+//! which the reference client maps to port 443) rides a WebSocket-TLS
+//! connection (`tokio-tungstenite` with the rustls native-roots store):
+//! the same NATS wire exchange — the `INFO` greeting, the `CONNECT`, the
+//! `_INBOX` reply subscription, the `opal.signup` request, the `PING`,
+//! and the reply — carried in WebSocket data frames instead of raw TCP
+//! bytes. Plain `nats://` URLs keep the raw TCP wire unchanged.
 //!
 //! Unreachable means (CONTRACT §7.3): the host name does not resolve, or
 //! no resolved address sends a byte before it is refused, reset, timed out
@@ -28,8 +36,11 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::bundle::BootstrapCredsBundle;
 use crate::types::SyncError;
@@ -118,29 +129,97 @@ impl HubAddress {
 }
 
 /// The wire transport the bundle's NATS URL names. The live hub serves
-/// WebSocket NATS on 443; the plain NATS wire is the only transport this
-/// build speaks (the frozen workspace lock carries no TLS feature).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SignupTransport {
+/// WebSocket NATS on 443; this build speaks the plain NATS wire and the
+/// WebSocket-TLS transport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SignupTransport {
     /// Plain NATS: dialable with the TCP transport alone.
     Plain,
-    /// A TLS or WebSocket NATS URL, with the scheme for the reason text.
-    Secured { scheme: &'static str },
+    /// WebSocket NATS over TLS (`wss://`): the reference client maps wss
+    /// to port 443.
+    WebSocketTls,
+    /// A transport this build does not speak, with the scheme for the
+    /// reason text.
+    Unsupported { scheme: String },
 }
 
-/// Classifies the transport the bundle's NATS URL names.
-fn signup_transport(nats_url: &str) -> SignupTransport {
-    for (prefix, scheme) in [
-        ("wss://", "wss"),
-        ("ws://", "ws"),
-        ("tls://", "tls"),
-        ("nats+tls://", "nats+tls"),
+/// Classifies the transport the bundle's NATS URL names. `wss://` rides
+/// the WebSocket-TLS connector; a plain `nats://` (or schemeless) URL
+/// keeps the raw TCP wire; every other scheme — `ws://`, `tls://`,
+/// `nats+tls://`, or one the build does not know — is a deterministic
+/// unsupported instead of a plain TCP dial to the wrong wire. The hub
+/// data feed classifies its dial the same way.
+pub(crate) fn signup_transport(nats_url: &str) -> SignupTransport {
+    for (prefix, transport) in [
+        (
+            "wss://",
+            SignupTransport::WebSocketTls,
+        ),
+        (
+            "ws://",
+            SignupTransport::Unsupported {
+                scheme: "ws".into(),
+            },
+        ),
+        (
+            "tls://",
+            SignupTransport::Unsupported {
+                scheme: "tls".into(),
+            },
+        ),
+        (
+            "nats+tls://",
+            SignupTransport::Unsupported {
+                scheme: "nats+tls".into(),
+            },
+        ),
     ] {
         if nats_url.starts_with(prefix) {
-            return SignupTransport::Secured { scheme };
+            return transport;
+        }
+    }
+    // Any other explicit scheme names a transport this build does not
+    // speak (`nats` itself is the plain wire's scheme).
+    if let Some(scheme) = url_scheme(nats_url) {
+        if scheme != "nats" {
+            return SignupTransport::Unsupported {
+                scheme: scheme.to_string(),
+            };
         }
     }
     SignupTransport::Plain
+}
+
+/// The URL scheme before `://` when the text carries one (RFC 3986: an
+/// alphabetic first byte, then alphanumerics and `+`, `-`, `.`).
+fn url_scheme(nats_url: &str) -> Option<&str> {
+    let (scheme, _) = nats_url.split_once("://")?;
+    if scheme.is_empty() {
+        return None;
+    }
+    let mut chars = scheme.chars();
+    if !chars.next()?.is_ascii_alphabetic() {
+        return None;
+    }
+    if chars.any(|c| !(c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.')) {
+        return None;
+    }
+    Some(scheme)
+}
+
+/// The deterministic unsupported reason for a scheme this build does not
+/// speak: the hub never saw a signup, and the reason names the gap.
+pub(crate) fn unsupported_reason(scheme: &str) -> String {
+    format!(
+        "the hub NATS URL uses {scheme}://, and this build speaks the plain NATS wire and the \
+         wss:// WebSocket-TLS transport only; the reference client maps wss to port 443"
+    )
+}
+
+/// The `tls_required` flag of a server greeting line: the demand the
+/// `CONNECT` answers (the feed answers the same demand the signup does).
+pub(crate) fn greeting_tls_required(line: &str) -> bool {
+    parse_greeting(line).is_ok_and(|greeting| greeting.tls_required)
 }
 
 /// Whether the hub answered (CONTRACT §7.3).
@@ -195,8 +274,9 @@ pub enum SignupOutcome {
     /// removes the signup record and retries with the reconnect backoff
     /// (CONTRACT §7.3, §7.4).
     Refused { status: u16 },
-    /// This build cannot perform the exchange the hub demands — a secured
-    /// NATS URL (`ws://`/`wss://`/`tls://`) or the NKEY-signed `INFO`
+    /// This build cannot perform the exchange the hub demands — a NATS
+    /// URL whose transport it does not speak (`ws://`/`tls://`/
+    /// `nats+tls://`, or an unknown scheme) or the NKEY-signed `INFO`
     /// nonce proof — and the frozen workspace lock carries neither
     /// dependency. The hub never saw the signup, so this is neither a
     /// refusal nor unreachability: the signup record stays, the reason
@@ -258,18 +338,20 @@ impl SignupClient {
     /// [`SignupOutcome`], never an error.
     pub async fn signup(&self) -> Result<SignupOutcome, SyncError> {
         match signup_transport(&self.bundle.nats_url) {
-            SignupTransport::Secured { scheme } => Ok(SignupOutcome::Unsupported {
-                reason: format!(
-                    "the hub NATS URL uses {scheme}://, and this build speaks the plain NATS \
-                     wire only (the workspace lock carries no TLS transport); the reference \
-                     client maps wss to port 443"
-                ),
-            }),
-            SignupTransport::Plain => {
+            SignupTransport::Unsupported { scheme } => {
+                Ok(SignupOutcome::Unsupported {
+                    reason: unsupported_reason(&scheme),
+                })
+            }
+            transport => {
                 let address = HubAddress::from_nats_url(&self.bundle.nats_url)?;
                 let jwt = self.bundle.bootstrap_user_jwt();
                 let subject = signup_subject(jwt)?;
-                let exchange = exchange(&address, &subject, jwt);
+                let nats_url = self.bundle.nats_url.clone();
+                let exchange = async {
+                    let mut wire = Wire::connect(&nats_url, &address, transport).await?;
+                    exchange(&mut wire, &subject, jwt).await
+                };
                 match tokio::time::timeout(self.request_timeout, exchange).await {
                     Ok(outcome) => outcome,
                     Err(_) => Err(SyncError::Hub(format!(
@@ -329,11 +411,15 @@ pub(crate) fn jwt_sub_claim(jwt: &str) -> Result<String, SyncError> {
 
 /// The `CONNECT` document the signup sends: the bootstrap user JWT rides
 /// the auth token, and the headers capability opts the client into the
-/// `Nats-Status` header replies (the no-responders refusal shape).
-pub(crate) fn connect_document(jwt: &str) -> String {
+/// `Nats-Status` header replies (the no-responders refusal shape). The
+/// `tls_required` flag mirrors the server greeting (the NATS-spec client
+/// answer to the INFO's `tls_required`): a plain TCP wire answers false,
+/// a `wss://` wire where TLS already wraps the WebSocket answers the
+/// greeting's demand.
+pub(crate) fn connect_document(jwt: &str, tls_required: bool) -> String {
     serde_json::json!({
         "auth_token": jwt,
-        "tls_required": false,
+        "tls_required": tls_required,
         "verbose": false,
         "pedantic": false,
         "name": "edge-pdp-signup",
@@ -364,21 +450,219 @@ fn reply_inbox() -> String {
     )
 }
 
+/// One live signup wire: the plain NATS exchange rides raw TCP; the same
+/// wire shapes ride WebSocket data frames over TLS for a `wss://` hub.
+/// The hub data feed dials the same transports (the consumers speak the
+/// wire the signup signed up over).
+pub(crate) enum Wire {
+    Plain(BufReader<TcpStream>),
+    Ws(Box<WsWire>),
+}
+
+/// The WebSocket state of one `wss://` wire (boxed behind the enum: the
+/// WebSocket stream is far larger than the buffered TCP reader).
+pub(crate) struct WsWire {
+    stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    /// Frame bytes received but not yet consumed: the protocol lines
+    /// and payloads read out of this buffer across frame boundaries.
+    buf: Vec<u8>,
+    /// The peer closed the WebSocket (a close frame or the end of
+    /// the stream); the buffered bytes still read out first.
+    closed: bool,
+}
+
+impl Wire {
+    /// Opens the wire the transport names. The hub probe has already
+    /// answered reachability, so a connect failure here is an exchange
+    /// error, not unreachability (CONTRACT §7.3).
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Hub`] when the TCP connect or the
+    /// WebSocket-TLS handshake fails.
+    pub(crate) async fn connect(
+        nats_url: &str,
+        address: &HubAddress,
+        transport: SignupTransport,
+    ) -> Result<Wire, SyncError> {
+        match transport {
+            SignupTransport::Plain => {
+                let stream = TcpStream::connect((address.host.as_str(), address.port))
+                    .await
+                    .map_err(|e| SyncError::Hub(format!("the hub connection failed: {e}")))?;
+                Ok(Wire::Plain(BufReader::new(stream)))
+            }
+            SignupTransport::WebSocketTls => {
+                let (ws, _) = tokio_tungstenite::connect_async(websocket_url(nats_url))
+                    .await
+                    .map_err(|e| {
+                        SyncError::Hub(format!("the hub WebSocket-TLS connection failed: {e}"))
+                    })?;
+                Ok(Wire::Ws(Box::new(WsWire {
+                    stream: ws,
+                    buf: Vec::new(),
+                    closed: false,
+                })))
+            }
+            // The caller peeled the unsupported schemes off before
+            // dialing: no wire exists for them.
+            SignupTransport::Unsupported { .. } => Err(SyncError::Hub(
+                "the hub NATS URL names a transport this build does not speak".into(),
+            )),
+        }
+    }
+
+    /// Reads one CRLF-terminated protocol line; `None` means the peer
+    /// closed the wire. Over WebSocket the bytes of successive data
+    /// frames concatenate into one stream the line parser reads — a
+    /// greeting or a reply may arrive split across frames, and several
+    /// ops may share one frame.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Hub`] when the wire read fails.
+    pub(crate) async fn read_line(&mut self) -> Result<Option<String>, SyncError> {
+        match self {
+            Wire::Plain(reader) => wire_line(reader).await,
+            Wire::Ws(ws) => {
+                let WsWire { stream, buf, closed } = &mut **ws;
+                loop {
+                    if let Some(position) = buf.iter().position(|byte| *byte == b'\n') {
+                        let mut line = buf.drain(..=position).collect::<Vec<u8>>();
+                        while matches!(line.last(), Some(b'\n' | b'\r')) {
+                            line.pop();
+                        }
+                        return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+                    }
+                    if !next_frame_bytes(stream, buf, closed).await? {
+                        if buf.is_empty() {
+                            return Ok(None);
+                        }
+                        // A trailing partial line still reads, the way the
+                        // TCP `read_until` answers a close mid-line.
+                        let line = std::mem::take(buf);
+                        return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads exactly `size` bytes of payload (the caller reads the CRLF
+    /// terminator with a second call, the way the plain wire counts).
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Hub`] when the peer closes the wire
+    /// mid-payload.
+    pub(crate) async fn read_exact(&mut self, size: usize) -> Result<Vec<u8>, SyncError> {
+        match self {
+            Wire::Plain(reader) => {
+                let mut payload = vec![0u8; size];
+                reader
+                    .read_exact(&mut payload)
+                    .await
+                    .map_err(|e| SyncError::Hub(format!("the hub reply payload failed: {e}")))?;
+                Ok(payload)
+            }
+            Wire::Ws(ws) => {
+                let WsWire { stream, buf, closed } = &mut **ws;
+                while buf.len() < size {
+                    if !next_frame_bytes(stream, buf, closed).await? {
+                        return Err(SyncError::Hub(format!(
+                            "the hub reply payload failed: the hub closed the wire after {} of \
+                             {size} bytes",
+                            buf.len()
+                        )));
+                    }
+                }
+                Ok(buf.drain(..size).collect())
+            }
+        }
+    }
+
+    /// Writes the request bytes: one write on the plain wire, one binary
+    /// data frame on the WebSocket wire (the NATS ops ride the frame
+    /// bytes; the client frames carry the RFC 6455 masking).
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Hub`] when the write fails.
+    pub(crate) async fn send(&mut self, bytes: &[u8]) -> Result<(), SyncError> {
+        match self {
+            Wire::Plain(reader) => reader
+                .get_mut()
+                .write_all(bytes)
+                .await
+                .map_err(|e| SyncError::Hub(format!("the hub signup request failed: {e}"))),
+            Wire::Ws(ws) => ws
+                .stream
+                .send(Message::binary(bytes.to_vec()))
+                .await
+                .map_err(|e| SyncError::Hub(format!("the hub signup request failed: {e}"))),
+        }
+    }
+}
+
+/// Pulls the next data frame's bytes into `buf`; `false` means the wire
+/// closed (a WebSocket close or the end of the stream) with no data.
+/// Control frames keep the wire alive: a ping is answered with the pong
+/// the WebSocket layer queued, flushed here.
+async fn next_frame_bytes(
+    stream: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    buf: &mut Vec<u8>,
+    closed: &mut bool,
+) -> Result<bool, SyncError> {
+    if *closed {
+        return Ok(false);
+    }
+    loop {
+        match stream.next().await {
+            Some(Ok(Message::Binary(bytes))) => {
+                buf.extend_from_slice(&bytes);
+                return Ok(true);
+            }
+            Some(Ok(Message::Text(text))) => {
+                buf.extend_from_slice(text.as_bytes());
+                return Ok(true);
+            }
+            Some(Ok(Message::Ping(_))) => {
+                stream
+                    .flush()
+                    .await
+                    .map_err(|e| SyncError::Hub(format!("the hub signup wire failed: {e}")))?;
+            }
+            Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
+            Some(Ok(Message::Close(_))) | None => {
+                *closed = true;
+                return Ok(false);
+            }
+            Some(Err(error)) => {
+                return Err(SyncError::Hub(format!("the hub signup wire failed: {error}")));
+            }
+        }
+    }
+}
+
+/// The WebSocket URL the handshake dials: the bundle's `wss://` URL with
+/// a path — the handshake requires one, so a URL without a path gains
+/// the root path exactly as the reference client's request does. A path
+/// (and its query) the bundle carries rides along untouched.
+fn websocket_url(nats_url: &str) -> String {
+    match nats_url.strip_prefix("wss://") {
+        Some(rest) if !rest.contains('/') => format!("wss://{rest}/"),
+        _ => nats_url.to_string(),
+    }
+}
+
 /// One NATS wire round trip: the `INFO` greeting, the `CONNECT` carrying
 /// the JWT, the reply subscription, the signup publication on
 /// `opal.signup.<sub>` with the inbox reply subject, the `PING` that
-/// bounds the request processing, and the reply.
+/// bounds the request processing, and the reply — on the plain TCP wire
+/// or over WebSocket data frames, the same shapes either way.
 async fn exchange(
-    address: &HubAddress,
+    wire: &mut Wire,
     subject: &str,
     jwt: &str,
 ) -> Result<SignupOutcome, SyncError> {
-    let stream = TcpStream::connect((address.host.as_str(), address.port))
-        .await
-        .map_err(|e| SyncError::Hub(format!("the hub signup connection failed: {e}")))?;
-    let mut reader = BufReader::new(stream);
     // The server speaks first: the INFO greeting names the auth demands.
-    let greeting_line = wire_line(&mut reader).await?.ok_or_else(|| {
+    let greeting_line = wire.read_line().await?.ok_or_else(|| {
         SyncError::Hub("the hub closed the connection before the greeting".into())
     })?;
     if let Some(error) = protocol_error(&greeting_line) {
@@ -401,19 +685,15 @@ async fn exchange(
     let inbox = reply_inbox();
     let request = format!(
         "CONNECT {connect}\r\nSUB {inbox} 1\r\nPUB {subject} {inbox} {len}\r\n{payload}\r\nPING\r\n",
-        connect = connect_document(jwt),
+        connect = connect_document(jwt, greeting.tls_required),
         len = jwt.len(),
         payload = jwt,
     );
-    reader
-        .get_mut()
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| SyncError::Hub(format!("the hub signup request failed: {e}")))?;
+    wire.send(request.as_bytes()).await?;
     // The reply: any message on the inbox subscription, a protocol error,
     // or the close of the connection.
     loop {
-        let line = wire_line(&mut reader).await?.ok_or_else(|| {
+        let line = wire.read_line().await?.ok_or_else(|| {
             SyncError::Hub("the hub closed the connection during the signup exchange".into())
         })?;
         if let Some(error) = protocol_error(&line) {
@@ -429,10 +709,10 @@ async fn exchange(
             continue;
         }
         if let Some(rest) = line.strip_prefix("HMSG ") {
-            return reply_with_headers(rest, &mut reader).await;
+            return reply_with_headers(rest, wire).await;
         }
         if let Some(rest) = line.strip_prefix("MSG ") {
-            return reply_message(rest, &mut reader).await;
+            return reply_message(rest, wire).await;
         }
         // Anything else (a re-sent INFO, +OK) is not a reply: keep
         // waiting within the exchange budget.
@@ -464,12 +744,14 @@ pub(crate) fn protocol_error(line: &str) -> Option<&str> {
 }
 
 /// The server greeting: the fields the signup path consumes. A greeting
-/// that carries a nonce demands the NKEY-signed proof; a plain
-/// `auth_required` greeting is answered with the JWT auth token. The
-/// nonce is never rendered anywhere.
+/// that carries a nonce demands the NKEY-signed proof; the `tls_required`
+/// flag names the transport security the hub expects the client to
+/// answer with; a plain `auth_required` greeting is answered with the
+/// JWT auth token. The nonce is never rendered anywhere.
 #[derive(Debug, Default)]
 struct ServerGreeting {
     nonce: Option<String>,
+    tls_required: bool,
 }
 
 /// Parses the `INFO` greeting line.
@@ -491,6 +773,10 @@ fn parse_greeting(line: &str) -> Result<ServerGreeting, SyncError> {
             .get("nonce")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
+        tls_required: value
+            .get("tls_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -502,10 +788,10 @@ fn parse_greeting(line: &str) -> Result<ServerGreeting, SyncError> {
 /// the payload carries no status document.
 async fn reply_message(
     rest: &str,
-    reader: &mut BufReader<TcpStream>,
+    wire: &mut Wire,
 ) -> Result<SignupOutcome, SyncError> {
     let size = reply_size(rest, "MSG")?;
-    let payload = read_reply_payload(reader, size).await?;
+    let payload = read_reply_payload(wire, size).await?;
     classify_status_document(&payload)
 }
 
@@ -518,7 +804,7 @@ async fn reply_message(
 /// the payload carries no status document.
 async fn reply_with_headers(
     rest: &str,
-    reader: &mut BufReader<TcpStream>,
+    wire: &mut Wire,
 ) -> Result<SignupOutcome, SyncError> {
     let mut tokens = rest.split_whitespace().collect::<Vec<_>>();
     if tokens.len() < 2 {
@@ -545,7 +831,7 @@ async fn reply_with_headers(
                 preview(rest)
             ))
         })?;
-    let block = read_reply_payload(reader, total).await?;
+    let block = read_reply_payload(wire, total).await?;
     let (headers, payload) = block.split_at(header_size.min(block.len()));
     if let Some(status) = nats_status_header(headers) {
         return Ok(SignupOutcome::Refused { status });
@@ -569,24 +855,15 @@ fn reply_size(rest: &str, kind: &str) -> Result<usize, SyncError> {
         })
 }
 
-/// Reads exactly `size` payload bytes plus the CRLF terminator.
+/// Reads exactly `size` payload bytes plus the CRLF terminator (the
+/// terminator bytes are consumed, not validated — the payload count is
+/// what the reply carries).
 ///
 /// # Errors
 /// Returns [`SyncError::Hub`] when the peer closes mid-payload.
-async fn read_reply_payload(
-    reader: &mut BufReader<TcpStream>,
-    size: usize,
-) -> Result<String, SyncError> {
-    let mut payload = vec![0u8; size];
-    reader
-        .read_exact(&mut payload)
-        .await
-        .map_err(|e| SyncError::Hub(format!("the hub reply payload failed: {e}")))?;
-    let mut terminator = [0u8; 2];
-    reader
-        .read_exact(&mut terminator)
-        .await
-        .map_err(|e| SyncError::Hub(format!("the hub reply terminator failed: {e}")))?;
+async fn read_reply_payload(wire: &mut Wire, size: usize) -> Result<String, SyncError> {
+    let payload = wire.read_exact(size).await?;
+    let _terminator = wire.read_exact(2).await?;
     Ok(String::from_utf8_lossy(&payload).into_owned())
 }
 
@@ -1006,12 +1283,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secured_transports_are_deterministically_unsupported() {
+    async fn non_websocket_tls_and_unknown_schemes_stay_deterministically_unsupported() {
         for url in [
-            "wss://control-plane.permit.io:443",
             "ws://control-plane.permit.io",
             "tls://hub.example.com:4222",
             "nats+tls://hub.example.com:4222",
+            "sftp://hub.example.com:4222",
         ] {
             let bundle = bundle(url);
             let outcome = SignupClient::new(&bundle).signup().await.unwrap();
@@ -1019,8 +1296,207 @@ mod tests {
                 panic!("expected unsupported for {url}, got {outcome:?}")
             };
             assert!(reason.contains("TLS"), "{reason}");
+            assert!(reason.contains("ws"), "{reason}");
             assert!(!outcome.reached_hub());
         }
+    }
+
+    #[test]
+    fn wss_urls_select_the_websocket_tls_transport() {
+        for url in [
+            "wss://control-plane.permit.io:443",
+            "wss://control-plane.permit.io",
+            "wss://control-plane.permit.io/nats",
+        ] {
+            assert_eq!(
+                signup_transport(url),
+                SignupTransport::WebSocketTls,
+                "{url} rides the WebSocket-TLS transport"
+            );
+        }
+        assert_eq!(signup_transport("nats://hub.example.com:4222"), SignupTransport::Plain);
+        assert_eq!(signup_transport("hub.example.com:4222"), SignupTransport::Plain);
+        assert_eq!(
+            signup_transport("tls://hub.example.com:4222"),
+            SignupTransport::Unsupported {
+                scheme: "tls".into()
+            }
+        );
+        assert_eq!(
+            signup_transport("ws://hub.example.com"),
+            SignupTransport::Unsupported {
+                scheme: "ws".into()
+            }
+        );
+        assert_eq!(
+            signup_transport("nats+tls://hub.example.com"),
+            SignupTransport::Unsupported {
+                scheme: "nats+tls".into()
+            }
+        );
+        assert_eq!(
+            signup_transport("sftp://hub.example.com"),
+            SignupTransport::Unsupported {
+                scheme: "sftp".into()
+            }
+        );
+    }
+
+    #[test]
+    fn the_websocket_url_carries_a_path_for_the_handshake() {
+        // The handshake needs a path: a URL without one gains the root
+        // path exactly as the reference client's request does.
+        assert_eq!(
+            websocket_url("wss://control-plane.permit.io:443"),
+            "wss://control-plane.permit.io:443/"
+        );
+        assert_eq!(
+            websocket_url("wss://control-plane.permit.io"),
+            "wss://control-plane.permit.io/"
+        );
+        // A path (and its query) the bundle carries rides untouched.
+        assert_eq!(
+            websocket_url("wss://control-plane.permit.io:443/nats?x=1"),
+            "wss://control-plane.permit.io:443/nats?x=1"
+        );
+        assert_eq!(websocket_url("nats://hub.example.com:4222"), "nats://hub.example.com:4222");
+    }
+
+    /// Serves one signup exchange over WebSocket data frames: sends the
+    /// greeting split across two frames (the line parser reassembles
+    /// across frame boundaries), collects the client ops, hands them to
+    /// `inspect`, then sends the reply split across two frames.
+    async fn serve_one_ws_exchange(
+        listener: tokio::net::TcpListener,
+        greeting: &str,
+        reply: Vec<u8>,
+        inspect: impl FnOnce(&[u8]),
+    ) {
+        use futures_util::StreamExt as _;
+        use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (head, tail) = greeting.split_at(greeting.len() / 2);
+        ws.send(WsMessage::binary(head.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        ws.send(WsMessage::binary(tail.as_bytes().to_vec()))
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        while let Some(message) = ws.next().await {
+            match message.unwrap() {
+                WsMessage::Binary(bytes) => received.extend_from_slice(&bytes),
+                WsMessage::Text(text) => received.extend_from_slice(text.as_bytes()),
+                WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+                WsMessage::Close(_) => break,
+                WsMessage::Frame(_) => {}
+            }
+            if received.windows(4).any(|window| window == b"PING") {
+                break;
+            }
+        }
+        inspect(&received);
+        // The reply rides two frames with a payload split mid-MSG.
+        let (head, tail) = reply.split_at(reply.len() / 2);
+        ws.send(WsMessage::binary(head.to_vec())).await.unwrap();
+        ws.send(WsMessage::binary(tail.to_vec())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_signup_round_trip_rides_websocket_frames() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bundle = bundle(&format!("wss://127.0.0.1:{port}"));
+        let jwt = bundle_jwt(&bundle);
+        let subject = signup_subject(&jwt).unwrap();
+        let server = tokio::spawn({
+            let jwt = jwt.clone();
+            let subject = subject.clone();
+            async move {
+                serve_one_ws_exchange(
+                    listener,
+                    "INFO {\"server_id\":\"NTEST\",\"tls_required\":false}\r\n",
+                    b"PONG\r\nMSG _INBOX.hub 1 14\r\n{\"status\":200}\r\n".to_vec(),
+                    move |received| {
+                        let text = String::from_utf8_lossy(received).into_owned();
+                        let mut ops = text.split("\r\n").filter(|op| !op.is_empty());
+                        // The first op is the CONNECT carrying the bundle's
+                        // bootstrap user JWT as the auth token, answering
+                        // the greeting's tls_required with false.
+                        let connect = ops.next().unwrap();
+                        assert!(connect.starts_with("CONNECT "), "{connect}");
+                        let document: serde_json::Value =
+                            serde_json::from_str(&connect["CONNECT ".len()..]).unwrap();
+                        assert_eq!(document["auth_token"], jwt, "the JWT rides CONNECT");
+                        assert_eq!(document["tls_required"], false);
+                        assert_eq!(document["lang"], "rust");
+                        // The reply subscription is a _INBOX subject.
+                        let sub = ops.next().unwrap();
+                        assert!(sub.starts_with("SUB _INBOX."), "{sub}");
+                        assert!(sub.ends_with(" 1"), "{sub}");
+                        let inbox = sub.split_whitespace().nth(1).unwrap().to_string();
+                        // The signup publication: opal.signup.<sub claim>,
+                        // reply-to the inbox, payload the JWT.
+                        let pub_line = ops.next().unwrap();
+                        assert!(
+                            pub_line.starts_with(&format!("PUB {subject} {inbox} ")),
+                            "{pub_line}"
+                        );
+                        assert_eq!(ops.next().unwrap(), jwt, "the JWT is the request payload");
+                        assert_eq!(ops.next().unwrap(), "PING");
+                    },
+                )
+                .await;
+            }
+        });
+        // The client side of the local exchange: a plaintext WebSocket
+        // (the TLS wrap is the connector's, exercised by the live smoke)
+        // feeding the same wire the signup runs.
+        let request = format!("ws://127.0.0.1:{port}/").into_client_request().unwrap();
+        let socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (ws, _) = tokio_tungstenite::client_async(request, MaybeTlsStream::Plain(socket))
+            .await
+            .unwrap();
+        let mut wire = Wire::Ws(Box::new(WsWire {
+            stream: ws,
+            buf: Vec::new(),
+            closed: false,
+        }));
+        assert_eq!(
+            exchange(&mut wire, &subject, &jwt).await.unwrap(),
+            SignupOutcome::SignedUp,
+            "the status document answers the signup over the frames"
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn the_connect_document_answers_the_greeting_tls_demand() {
+        let jwt = "header.payload.sig";
+        assert!(
+            connect_document(jwt, false).contains("\"tls_required\":false"),
+            "{}",
+            connect_document(jwt, false)
+        );
+        assert!(
+            connect_document(jwt, true).contains("\"tls_required\":true"),
+            "{}",
+            connect_document(jwt, true)
+        );
+        assert!(connect_document(jwt, false).contains("\"auth_token\":\"header.payload.sig\""));
+    }
+
+    #[test]
+    fn the_greeting_tls_flag_is_parsed_from_the_info() {
+        assert!(greeting_tls_required(
+            "INFO {\"server_id\":\"NTEST\",\"tls_required\":true}"
+        ));
+        assert!(!greeting_tls_required(
+            "INFO {\"server_id\":\"NTEST\",\"tls_required\":false}"
+        ));
+        assert!(!greeting_tls_required("INFO {\"server_id\":\"NTEST\"}"));
     }
 
     #[tokio::test]
@@ -1118,10 +1594,10 @@ mod tests {
         };
         let bundle = BootstrapCredsBundle::decode(api_key.trim()).unwrap();
         let outcome = SignupClient::new(&bundle).signup().await;
-        // The real bundle serves wss:// on 443: this build reports the
-        // deterministic Unsupported with the missing TLS transport named
-        // until the dependency lands; a plain-NATS bundle signs up or
-        // gets refused. The key never appears in any message.
+        // The real bundle serves wss:// on 443: the WebSocket-TLS
+        // transport carries the exchange now, so the hub signs the PDP
+        // up, refuses it, or demands a dependency (the NKEY nonce). The
+        // key never appears in any message.
         match &outcome {
             Ok(outcome) => tracing::info!(?outcome, "the live signup round trip settled"),
             Err(err) => tracing::info!(%err, "the live signup round trip did not settle"),
