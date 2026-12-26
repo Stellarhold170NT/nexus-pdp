@@ -13,13 +13,11 @@
 //! Permit hub: the live run answered 404 for it (COMPAT-MATRIX row 30,
 //! ITEM-057), which is the gap this module replaces.
 //!
-//! Two demands the current hub can make remain dependency-gated by the
-//! frozen workspace lock: a `ws://`/`tls://`/`nats+tls://` (or unknown)
-//! NATS URL — only the plain NATS wire and the `wss://` WebSocket-TLS
-//! transport are wired — and the NKEY-signed `INFO` nonce proof (no
-//! ed25519 signing dependency). Both end in the deterministic
-//! [`SignupOutcome::Unsupported`] with the missing dependency named —
-//! never a hang, never a wrong signup.
+//! One demand a hub can make remains dependency-gated by the frozen
+//! workspace lock: a `ws://`/`tls://`/`nats+tls://` (or unknown) NATS URL —
+//! only the plain NATS wire and the `wss://` WebSocket-TLS transport are
+//! wired. It ends in the deterministic [`SignupOutcome::Unsupported`] with
+//! the missing transport named — never a hang, never a wrong signup.
 //!
 //! The `wss://` transport (the live hub serves WebSocket NATS on 443,
 //! which the reference client maps to port 443) rides a WebSocket-TLS
@@ -28,6 +26,21 @@
 //! `_INBOX` reply subscription, the `opal.signup` request, the `PING`,
 //! and the reply — carried in WebSocket data frames instead of raw TCP
 //! bytes. Plain `nats://` URLs keep the raw TCP wire unchanged.
+//!
+//! The NKEY nonce challenge (CONTRACT §7.3): when the greeting carries a
+//! `nonce`, the hub demands the NATS security-protocol proof — the ed25519
+//! signature of the nonce made with the bundle's NKEY seed (`nkeys` crate,
+//! the signer the async-nats client signs with). The nats-server verifies
+//! the signature over the nonce bytes exactly as they ride the `INFO`
+//! line (`server/nkey.go`: the nonce is the base64url text of 11 random
+//! bytes and `c.nonce = []byte(info.Nonce)`; `server/auth.go`: `pub.Verify
+//! (c.nonce, sig)` against the JWT's `sub` public key), and the reference
+//! clients sign exactly those bytes (nats.go `connectProto`, async-nats
+//! `connector.rs`). The proof rides `CONNECT` as `sig` (base64url without
+//! padding — the server decodes raw-URL first, standard base64 second)
+//! with the JWT presented in the `jwt` field the server decodes; the
+//! bearer-token `auth_token` presentation cannot satisfy this auth (the
+//! hub's greeting names `auth_required` with a non-bearer user JWT).
 //!
 //! Unreachable means (CONTRACT §7.3): the host name does not resolve, or
 //! no resolved address sends a byte before it is refused, reset, timed out
@@ -61,12 +74,6 @@ const REPLY_INBOX_PREFIX: &str = "_INBOX.";
 /// exchange before any status document existed, which is a credential
 /// rejection (`-ERR 'Authorization Violation'` and friends).
 const PROTOCOL_REFUSAL_STATUS: u16 = 401;
-
-/// The reason a hub greeting with an NKEY nonce challenge produces: the
-/// signed proof needs ed25519, and the frozen workspace lock carries no
-/// ed25519 dependency.
-const NONCE_UNSUPPORTED_REASON: &str = "the hub greets with an NKEY nonce challenge, and the \
-     ed25519 signing dependency the signed proof needs is not part of this build";
 
 /// The control-plane address the signup dials.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,12 +223,6 @@ pub(crate) fn unsupported_reason(scheme: &str) -> String {
     )
 }
 
-/// The `tls_required` flag of a server greeting line: the demand the
-/// `CONNECT` answers (the feed answers the same demand the signup does).
-pub(crate) fn greeting_tls_required(line: &str) -> bool {
-    parse_greeting(line).is_ok_and(|greeting| greeting.tls_required)
-}
-
 /// Whether the hub answered (CONTRACT §7.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubReachability {
@@ -276,12 +277,12 @@ pub enum SignupOutcome {
     Refused { status: u16 },
     /// This build cannot perform the exchange the hub demands — a NATS
     /// URL whose transport it does not speak (`ws://`/`tls://`/
-    /// `nats+tls://`, or an unknown scheme) or the NKEY-signed `INFO`
-    /// nonce proof — and the frozen workspace lock carries neither
-    /// dependency. The hub never saw the signup, so this is neither a
-    /// refusal nor unreachability: the signup record stays, the reason
-    /// names the missing dependency, and the boot ends at the documented
-    /// readiness deadline instead of retrying a deterministic condition.
+    /// `nats+tls://`, or an unknown scheme) — and the frozen workspace
+    /// lock carries no such transport. The hub never saw the signup, so
+    /// this is neither a refusal nor unreachability: the signup record
+    /// stays, the reason names the missing transport, and the boot ends
+    /// at the documented readiness deadline instead of retrying a
+    /// deterministic condition.
     Unsupported { reason: String },
 }
 
@@ -348,9 +349,10 @@ impl SignupClient {
                 let jwt = self.bundle.bootstrap_user_jwt();
                 let subject = signup_subject(jwt)?;
                 let nats_url = self.bundle.nats_url.clone();
+                let seed = self.bundle.bootstrap_user_seed().to_string();
                 let exchange = async {
                     let mut wire = Wire::connect(&nats_url, &address, transport).await?;
-                    exchange(&mut wire, &subject, jwt).await
+                    exchange(&mut wire, &subject, jwt, &seed).await
                 };
                 match tokio::time::timeout(self.request_timeout, exchange).await {
                     Ok(outcome) => outcome,
@@ -430,6 +432,72 @@ pub(crate) fn connect_document(jwt: &str, tls_required: bool) -> String {
         "no_responders": true,
     })
     .to_string()
+}
+
+/// The `CONNECT` document answering a greeting that carries an NKEY nonce
+/// challenge: the signed proof rides `sig` (the base64url ed25519
+/// signature of the nonce, made with the bundle's NKEY seed) and the JWT
+/// rides the `jwt` field the nats-server decodes for its trusted-operator
+/// auth — the presentation the reference clients make; the bearer-token
+/// `auth_token` cannot satisfy the signature check the server runs on the
+/// nonce. Every other field matches [`connect_document`].
+pub(crate) fn nonce_connect_document(jwt: &str, tls_required: bool, sig: &str) -> String {
+    serde_json::json!({
+        "jwt": jwt,
+        "sig": sig,
+        "tls_required": tls_required,
+        "verbose": false,
+        "pedantic": false,
+        "name": "edge-pdp-signup",
+        "lang": "rust",
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": 1,
+        "headers": true,
+        "no_responders": true,
+    })
+    .to_string()
+}
+
+/// The NKEY nonce proof of the NATS security protocol: the ed25519
+/// signature of the server's `INFO` nonce made with the NKEY seed,
+/// base64url encoded without padding. The signed bytes are the nonce
+/// exactly as they ride the greeting line — the nats-server holds the
+/// greeting text as its verification nonce (`c.nonce =
+/// []byte(info.Nonce)`) and the reference clients sign the same text.
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the seed is not a decodable NKEY seed
+/// (a corrupt bundle) or the signing operation fails.
+pub(crate) fn nonce_signature(seed: &str, nonce: &str) -> Result<String, SyncError> {
+    use base64::Engine as _;
+    let pair = nkeys::KeyPair::from_seed(seed).map_err(|e| {
+        SyncError::Hub(format!("the bootstrap NKEY seed is unusable for the nonce proof: {e}"))
+    })?;
+    let sig = pair
+        .sign(nonce.as_bytes())
+        .map_err(|e| SyncError::Hub(format!("the hub nonce proof failed to sign: {e}")))?;
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig))
+}
+
+/// The `CONNECT` document a greeting demands: the token presentation for
+/// a plain `auth_required` greeting, and the signed NKEY nonce proof when
+/// the greeting carries the challenge — the one path the signup exchange
+/// and the hub data feed both take, so the two speak the same wire.
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the seed cannot sign the nonce proof.
+pub(crate) fn greeting_connect(
+    jwt: &str,
+    seed: &str,
+    greeting: &ServerGreeting,
+) -> Result<String, SyncError> {
+    match &greeting.nonce {
+        Some(nonce) => {
+            let sig = nonce_signature(seed, nonce)?;
+            Ok(nonce_connect_document(jwt, greeting.tls_required, &sig))
+        }
+        None => Ok(connect_document(jwt, greeting.tls_required)),
+    }
 }
 
 /// A unique reply subscription per call: `_INBOX.<hex>`, built from the
@@ -651,15 +719,18 @@ fn websocket_url(nats_url: &str) -> String {
     }
 }
 
-/// One NATS wire round trip: the `INFO` greeting, the `CONNECT` carrying
-/// the JWT, the reply subscription, the signup publication on
-/// `opal.signup.<sub>` with the inbox reply subject, the `PING` that
-/// bounds the request processing, and the reply — on the plain TCP wire
-/// or over WebSocket data frames, the same shapes either way.
+/// One NATS wire round trip: the `INFO` greeting, the `CONNECT` — the
+/// JWT as the auth token, or the signed NKEY nonce proof when the
+/// greeting carries the challenge — the reply subscription, the signup
+/// publication on `opal.signup.<sub>` with the inbox reply subject, the
+/// `PING` that bounds the request processing, and the reply — on the
+/// plain TCP wire or over WebSocket data frames, the same shapes either
+/// way.
 async fn exchange(
     wire: &mut Wire,
     subject: &str,
     jwt: &str,
+    seed: &str,
 ) -> Result<SignupOutcome, SyncError> {
     // The server speaks first: the INFO greeting names the auth demands.
     let greeting_line = wire.read_line().await?.ok_or_else(|| {
@@ -675,17 +746,15 @@ async fn exchange(
         });
     }
     let greeting = parse_greeting(&greeting_line)?;
-    if greeting.nonce.is_some() {
-        return Ok(SignupOutcome::Unsupported {
-            reason: NONCE_UNSUPPORTED_REASON.into(),
-        });
-    }
     // The request: CONNECT, the reply subscription, the signup
-    // publication with the inbox reply subject, and the PING.
+    // publication with the inbox reply subject, and the PING. A greeting
+    // with a nonce demands the signed proof; signing is a deterministic
+    // local operation, so a seed that cannot sign ends the exchange in an
+    // error the boot reports, never a wrong request.
+    let connect = greeting_connect(jwt, seed, &greeting)?;
     let inbox = reply_inbox();
     let request = format!(
         "CONNECT {connect}\r\nSUB {inbox} 1\r\nPUB {subject} {inbox} {len}\r\n{payload}\r\nPING\r\n",
-        connect = connect_document(jwt, greeting.tls_required),
         len = jwt.len(),
         payload = jwt,
     );
@@ -744,14 +813,15 @@ pub(crate) fn protocol_error(line: &str) -> Option<&str> {
 }
 
 /// The server greeting: the fields the signup path consumes. A greeting
-/// that carries a nonce demands the NKEY-signed proof; the `tls_required`
-/// flag names the transport security the hub expects the client to
-/// answer with; a plain `auth_required` greeting is answered with the
-/// JWT auth token. The nonce is never rendered anywhere.
+/// that carries a nonce demands the NKEY-signed proof ([`greeting_connect`]
+/// answers it); the `tls_required` flag names the transport security the
+/// hub expects the client to answer with; a plain `auth_required`
+/// greeting is answered with the JWT auth token. The nonce is never
+/// rendered anywhere.
 #[derive(Debug, Default)]
-struct ServerGreeting {
-    nonce: Option<String>,
-    tls_required: bool,
+pub(crate) struct ServerGreeting {
+    pub(crate) nonce: Option<String>,
+    pub(crate) tls_required: bool,
 }
 
 /// Parses the `INFO` greeting line.
@@ -759,7 +829,7 @@ struct ServerGreeting {
 /// # Errors
 /// Returns [`SyncError::Hub`] when the first server line is not an INFO
 /// document.
-fn parse_greeting(line: &str) -> Result<ServerGreeting, SyncError> {
+pub(crate) fn parse_greeting(line: &str) -> Result<ServerGreeting, SyncError> {
     let json = line.strip_prefix("INFO ").ok_or_else(|| {
         SyncError::Hub(format!(
             "the hub greeting is not a NATS INFO: {}",
@@ -945,6 +1015,12 @@ pub(crate) mod test_support {
     pub(crate) const SEED: &str = "SUACBDFERG1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890AB";
     pub(crate) const SUB: &str = "UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR";
 
+    /// A real (CRC-valid) NKEY seed with its encoded public key: the
+    /// signing material of the nonce-proof tests. The seed is a test
+    /// fixture, not a credential.
+    pub(crate) const NKEY_SEED: &str = "SUAMB2FNMOITAGVE5YPYUFDYD74GBVLPLMAWY6ULI7DSXZAKZRE5CUQWAA";
+    pub(crate) const NKEY_PUB: &str = "UBJ5FK3KG7CTAB6SZJUI4OENMNRAJI3HWONTPQFQWGLXK7URQUIWG2P2";
+
     /// Builds a valid bundle for the pipeline tests: the caller maps it
     /// onto the config under test.
     pub(crate) fn valid_bundle() -> BootstrapCredsBundle {
@@ -968,19 +1044,33 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use crate::bundle::BootstrapCredsBundle;
+    use crate::signup::test_support::{NKEY_PUB, NKEY_SEED};
     use base64::Engine as _;
 
     const SEED: &str = "SUACBDFERG1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890AB";
     const SUB: &str = "UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR";
 
     fn bundle(nats_url: &str) -> BootstrapCredsBundle {
+        bundle_with_seed(nats_url, SEED)
+    }
+
+    fn bundle_with_seed(nats_url: &str, seed: &str) -> BootstrapCredsBundle {
         let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(format!(r#"{{"name":"bootstrap-deadbeef","sub":"{SUB}"}}"#));
         let raw = format!(
-            r#"{{"account_pub":"a","bootstrap_user_jwt":"{header}.{payload}.sig","bootstrap_user_seed":"{SEED}","nats_url":"{nats_url}"}}"#
+            r#"{{"account_pub":"a","bootstrap_user_jwt":"{header}.{payload}.sig","bootstrap_user_seed":"{seed}","nats_url":"{nats_url}"}}"#
         );
         BootstrapCredsBundle::decode(&base64::engine::general_purpose::STANDARD.encode(raw))
+            .unwrap()
+    }
+
+    /// Decodes the base64url signature text the CONNECT `sig` field
+    /// carries.
+    fn decode_sig(sig: &str) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(sig)
             .unwrap()
     }
 
@@ -1257,28 +1347,89 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[test]
+    fn the_nonce_signature_is_the_deterministic_ed25519_proof() {
+        // The golden proof the fixed test seed makes over a fixed nonce
+        // text: base64url without padding, exactly the `sig` field the
+        // server decodes (raw-URL first, standard base64 second).
+        let sig = nonce_signature(NKEY_SEED, "PROBE-NONCE-2026").unwrap();
+        assert_eq!(
+            sig,
+            "1IGCsC4hfVv-oUXy6TGJe3KZohzKc-siJ6JyWpQjg8-3dBqx9Djdwe0T2yoyVGOplyWWxSrk9j7nZApVWmUEAg"
+        );
+        // A different nonce makes a different proof; the same inputs
+        // reproduce the same one (ed25519 is deterministic).
+        let again = nonce_signature(NKEY_SEED, "PROBE-NONCE-2026").unwrap();
+        let other = nonce_signature(NKEY_SEED, "OTHER-NONCE").unwrap();
+        assert_eq!(sig, again);
+        assert_ne!(sig, other);
+        // The proof verifies against the public key the seed encodes.
+        let pair = nkeys::KeyPair::from_public_key(NKEY_PUB).unwrap();
+        pair.verify(b"PROBE-NONCE-2026", &decode_sig(&sig)).unwrap();
+        // A seed outside the NKEY alphabet is a named local error.
+        let error = nonce_signature("SUnot-a-valid-seed", "PROBE-NONCE-2026").unwrap_err();
+        assert!(error.to_string().contains("unusable"), "{error}");
+    }
+
     #[tokio::test]
-    async fn a_nonce_greeting_ends_in_the_deterministic_unsupported_outcome() {
+    async fn a_nonce_greeting_is_answered_with_the_signed_nkey_proof() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bundle = bundle_with_seed(&format!("nats://127.0.0.1:{port}"), NKEY_SEED);
+        let jwt = bundle_jwt(&bundle);
+        let server = tokio::spawn(async move {
+            serve_one_exchange(
+                listener,
+                "INFO {\"server_id\":\"NTEST\",\"auth_required\":true,\"nonce\":\"QUJDREVGR0hJSg\"}\r\n"
+                    .into(),
+                b"PONG\r\nMSG _INBOX.hub 1 14\r\n{\"status\":200}\r\n".to_vec(),
+                move |lines| {
+                    // The first client line is the CONNECT carrying the
+                    // signed proof: the JWT in the `jwt` field the server
+                    // decodes and the base64url signature in `sig`.
+                    assert!(lines[0].starts_with("CONNECT "), "{}", lines[0]);
+                    let document: serde_json::Value =
+                        serde_json::from_str(&lines[0]["CONNECT ".len()..]).unwrap();
+                    assert!(document.get("auth_token").is_none(), "{}", lines[0]);
+                    assert_eq!(document["jwt"], jwt);
+                    let sig = document["sig"].as_str().expect("the sig field");
+                    // The signature verifies against the greeting nonce
+                    // bytes exactly as they ride the INFO line, with the
+                    // public key the seed encodes — the nats-server's
+                    // verification (`pub.Verify(c.nonce, sig)`).
+                    let pair = nkeys::KeyPair::from_public_key(NKEY_PUB).unwrap();
+                    pair.verify(b"QUJDREVGR0hJSg", &decode_sig(sig))
+                        .expect("the nonce proof verifies against the greeting nonce text");
+                },
+            )
+            .await;
+        });
+        let client = SignupClient::new(&bundle);
+        assert_eq!(client.signup().await.unwrap(), SignupOutcome::SignedUp);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_seed_that_cannot_sign_ends_the_exchange_in_an_error() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(async move {
             serve_one_exchange(
                 listener,
-                "INFO {\"server_id\":\"NTEST\",\"auth_required\":true,\"nonce\":\"BASE64NONCE\"}\r\n"
+                "INFO {\"server_id\":\"NTEST\",\"auth_required\":true,\"nonce\":\"QUJDREVGR0hJSg\"}\r\n"
                     .into(),
                 Vec::new(),
                 |_| {},
             )
             .await;
         });
+        // The default test seed carries digits outside the base32
+        // alphabet: the proof cannot be built, and the exchange fails
+        // with the reason named instead of sending a wrong request.
         let bundle = bundle(&format!("nats://127.0.0.1:{port}"));
         let client = SignupClient::new(&bundle);
-        let outcome = client.signup().await.unwrap();
-        let SignupOutcome::Unsupported { reason } = &outcome else {
-            panic!("expected unsupported, got {outcome:?}")
-        };
-        assert!(reason.contains("nonce"), "{reason}");
-        assert!(!outcome.reached_hub(), "the request never went out");
+        let error = client.signup().await.unwrap_err();
+        assert!(error.to_string().contains("unusable"), "{error}");
         server.await.unwrap();
     }
 
@@ -1465,7 +1616,9 @@ mod tests {
             closed: false,
         }));
         assert_eq!(
-            exchange(&mut wire, &subject, &jwt).await.unwrap(),
+            exchange(&mut wire, &subject, &jwt, NKEY_SEED)
+                .await
+                .unwrap(),
             SignupOutcome::SignedUp,
             "the status document answers the signup over the frames"
         );
@@ -1490,13 +1643,21 @@ mod tests {
 
     #[test]
     fn the_greeting_tls_flag_is_parsed_from_the_info() {
-        assert!(greeting_tls_required(
-            "INFO {\"server_id\":\"NTEST\",\"tls_required\":true}"
-        ));
-        assert!(!greeting_tls_required(
-            "INFO {\"server_id\":\"NTEST\",\"tls_required\":false}"
-        ));
-        assert!(!greeting_tls_required("INFO {\"server_id\":\"NTEST\"}"));
+        assert!(parse_greeting("INFO {\"server_id\":\"NTEST\",\"tls_required\":true}")
+            .unwrap()
+            .tls_required);
+        assert!(
+            !parse_greeting("INFO {\"server_id\":\"NTEST\",\"tls_required\":false}")
+                .unwrap()
+                .tls_required
+        );
+        let greeting = parse_greeting("INFO {\"server_id\":\"NTEST\"}").unwrap();
+        assert!(!greeting.tls_required);
+        assert!(greeting.nonce.is_none(), "no nonce means no challenge");
+        let greeting =
+            parse_greeting("INFO {\"server_id\":\"NTEST\",\"nonce\":\"QUJD\"}").unwrap();
+        assert_eq!(greeting.nonce.as_deref(), Some("QUJD"));
+        assert!(parse_greeting("+OK").is_err(), "a non-INFO first line is named");
     }
 
     #[tokio::test]
@@ -1595,9 +1756,9 @@ mod tests {
         let bundle = BootstrapCredsBundle::decode(api_key.trim()).unwrap();
         let outcome = SignupClient::new(&bundle).signup().await;
         // The real bundle serves wss:// on 443: the WebSocket-TLS
-        // transport carries the exchange now, so the hub signs the PDP
-        // up, refuses it, or demands a dependency (the NKEY nonce). The
-        // key never appears in any message.
+        // transport carries the exchange, and a nonce greeting is
+        // answered with the signed NKEY proof, so the hub signs the PDP
+        // up or refuses it. The key never appears in any message.
         match &outcome {
             Ok(outcome) => tracing::info!(?outcome, "the live signup round trip settled"),
             Err(err) => tracing::info!(%err, "the live signup round trip did not settle"),
