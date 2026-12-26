@@ -415,7 +415,11 @@ async fn read_frame(wire: &mut Wire, inbox: &str) -> Result<String, SyncError> {
 /// The bind verdict: a `JetStream` response with an `error` member is the
 /// hub's refusal (the grant names a consumer this account may not bind,
 /// or the delivery subject is outside the export) — an error carrying
-/// the hub's own code, never a silent empty feed.
+/// the hub's own code, never a silent empty feed. An error that proves
+/// the consumer already exists ("consumer already exists", an outdated
+/// reply racing the hub's own provisioning at signup) is not a refusal:
+/// the durable the grant names is bound, and the delivery subscription
+/// rides anyway.
 fn consumer_bind_verdict(response: &str) -> Result<(), SyncError> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(response) else {
         return Err(SyncError::Hub(format!(
@@ -431,6 +435,15 @@ fn consumer_bind_verdict(response: &str) -> Result<(), SyncError> {
             .get("description")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
+        let lower = description.to_ascii_lowercase();
+        if lower.contains("already") || lower.contains("outdated") {
+            tracing::warn!(
+                code,
+                description,
+                "the hub data feed consumer already exists — subscribing its deliveries"
+            );
+            return Ok(());
+        }
         return Err(SyncError::Hub(format!(
             "the hub refused the data feed consumer bind ({code}): {description}"
         )));
