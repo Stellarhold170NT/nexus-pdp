@@ -1505,7 +1505,7 @@ mod tests {
         assert!(!text.contains("verylongsignaturematerial"), "{text}");
         // A non-JSON reply passes through truncated, never a panic.
         let text = scrubbed_preview("not json at all, just long enough to be itself here");
-        assert!(!text.is_empty());
+        assert!(text.contains("not json at all"), "{text}");
     }
 
     #[test]
