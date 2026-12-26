@@ -65,8 +65,8 @@
       "content_hash": "sha256:a05a3a75bbc5fdb94871ca0a4081bf8248f2b0a7260151fbe28d9d371bc960fb"
     },
     "image-footprint": {
-      "anchor": "657856311166415fdb4c3f8cb9b0f006d4b1b83c",
-      "observed_at": "2026-12-26T08:27:41Z",
+      "anchor": "7a038198822091a4580ee1a0534bc8c1834134db",
+      "observed_at": "2026-12-26T08:28:53Z",
       "scope_tree_hash": "sha256v2:4f06f2f2c5fbe56a2f94288caf68ecd7aae2e2fb1ad5696008252d7900729520",
       "scope_file_count": 91,
       "content_hash": "sha256:ffc81c6c93f42747eef6a8d72c844bd3088e4872d7b226e2d7635a6033f42634"
