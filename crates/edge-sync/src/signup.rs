@@ -1043,7 +1043,7 @@ fn classify_status_document(payload: &str) -> Result<SignupOutcome, SyncError> {
     let Some(status) = status else {
         return Err(SyncError::Hub(format!(
             "the hub signup reply carries no status: {}",
-            preview(trimmed)
+            scrubbed_preview(trimmed)
         )));
     };
     if (200..300).contains(&status) {
@@ -1071,6 +1071,42 @@ fn preview(text: &str) -> String {
     }
     let head: String = text.chars().take(LIMIT).collect();
     format!("{head}...")
+}
+
+/// The full reply document for a status-less answer, with any long string
+/// value redacted: the diagnostic a next step needs is the document's
+/// shape and its short reason fields, never credential material (an
+/// issued user JWT or a token the reply might carry on some path). The
+/// keys and the short strings stay legible.
+fn scrubbed_preview(payload: &str) -> String {
+    const VALUE_LIMIT: usize = 48;
+    const TEXT_LIMIT: usize = 512;
+    fn scrub(value: &serde_json::Value) -> serde_json::Value {
+        const VALUE_LIMIT: usize = 48;
+        match value {
+            serde_json::Value::String(text) if text.chars().count() > VALUE_LIMIT => {
+                serde_json::Value::String(format!("<redacted:{}chars>", text.chars().count()))
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(scrub).collect())
+            }
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.iter()
+                    .map(|(key, value)| (key.clone(), scrub(value)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    let text = serde_json::from_str::<serde_json::Value>(payload)
+        .map(|value| scrub(&value).to_string())
+        .unwrap_or_else(|_| payload.to_string());
+    if text.chars().count() <= TEXT_LIMIT {
+        text
+    } else {
+        let head: String = text.chars().take(TEXT_LIMIT).collect();
+        format!("{head}...")
+    }
 }
 
 #[cfg(test)]
@@ -1455,6 +1491,23 @@ mod tests {
         // A seed outside the NKEY alphabet is a named local error.
         let error = nonce_signature("SUnot-a-valid-seed", "PROBE-NONCE-2026").unwrap_err();
         assert!(error.to_string().contains("unusable"), "{error}");
+    }
+
+    #[test]
+    fn the_status_less_reply_is_recorded_scrubbed_but_whole() {
+        // Long string values are redacted (credential material can ride a
+        // reply on some path); the document's shape and short reason
+        // fields stay legible for the diagnostic.
+        let reply = r#"{"success": false, "user_jwt": null, "consumers": null,
+            "sources": ["a"], "msg": "bootstrap refused", "token": "eyJhbGciOi.J9.verylongsignaturematerial-thats-longer-than-the-limit"}"#;
+        let text = scrubbed_preview(reply);
+        assert!(text.contains("\"success\":false"), "{text}");
+        assert!(text.contains("bootstrap refused"), "{text}");
+        assert!(text.contains("<redacted:"), "{text}");
+        assert!(!text.contains("verylongsignaturematerial"), "{text}");
+        // A non-JSON reply passes through truncated, never a panic.
+        let text = scrubbed_preview("not json at all, just long enough to be itself here");
+        assert!(!text.is_empty());
     }
 
     #[test]
