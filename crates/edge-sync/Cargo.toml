@@ -13,6 +13,9 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 # signed proof the nats-server verifies, the same crates the async-nats
 # client signs with).
 nkeys = "0.4.5"
+# The per-attempt signup request id and next-holder token randomness (the
+# same rand the NKEY codec itself keygens with).
+rand = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"

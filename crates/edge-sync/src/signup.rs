@@ -3,9 +3,13 @@
 //! bootstrap bundle carries. The reference images run the signup as a
 //! NATS request/reply: the client dials the bundle's NATS URL, sends
 //! `CONNECT` carrying the bundle's bootstrap user JWT as the auth token,
-//! subscribes a `_INBOX` reply subject, publishes the JWT on
-//! `opal.signup.<the JWT's sub claim>`, and reads the hub's status
-//! document from the reply (the 0.8.12 official trial,
+//! subscribes a `_INBOX` reply subject, publishes the signed signup
+//! request on `opal.signup.<the subject the JWT's permissions name>` —
+//! the edge's own NKEY identity (`user_pub`), its capability census, the
+//! store and client versions, the per-attempt `request_id` and
+//! `next_holder_token`, and the `user_pub_proof` ed25519 signature over
+//! the proof message — and reads the hub's signup reply from the inbox
+//! (the 0.8.12 official trial,
 //! `docs/evidence/nexus-pdp-0.8.12-0fce3c1b-20261224.json`: booted with
 //! only `PDP_API_KEY`, the signup provisioned the NATS user and the
 //! source consumers, and the leaf linked). The pinned 0.8.4 image's HTTP
@@ -309,13 +313,188 @@ impl SignupOutcome {
     }
 }
 
+/// The store major version this workspace ships (the `surrealdb` the
+/// lock carries); the signup request reports it so the hub provisions
+/// the sources the store can ingest.
+const SURREALDB_VERSION: &str = "4.0.1";
+
+/// The prefix string the signup proof signs its message with.
+pub(crate) const SIGNUP_PROOF_PREFIX: &str = "permit-edge-signup-proof/v1";
+
+/// The synthetic status a structured signup refusal (`"success": false`
+/// with an `error_code`) maps onto: the request reached the hub and was
+/// rejected by the signup logic, not by the transport or the protocol.
+const SIGNUP_REFUSAL_STATUS: u16 = 422;
+
+/// The edge's own signup identity: an NKEY pair generated on the first
+/// boot and persisted under the data directory (`identity/user.seed`),
+/// the key the hub provisions the NATS user and the consumers under.
+pub(crate) struct SignupIdentity {
+    pub(crate) seed: String,
+    pub(crate) public_key: String,
+}
+
+/// Loads the persisted signup identity, generating and storing a fresh
+/// NKEY pair on the first boot. The seed file is private (mode 600) in a
+/// private directory (mode 700); a stored seed that no longer decodes is
+/// an error, never a silent regeneration (the hub provisions under the
+/// stored public key, and regenerating would orphan that provisioning).
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the identity directory cannot be
+/// created, the seed file cannot be read or written, or a stored seed is
+/// corrupt.
+pub(crate) fn load_or_create_identity(
+    data_dir: &std::path::Path,
+) -> Result<SignupIdentity, SyncError> {
+    let dir = data_dir.join("identity");
+    let path = dir.join("user.seed");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let seed = existing.trim().to_string();
+        let pair = nkeys::KeyPair::from_seed(&seed).map_err(|e| {
+            SyncError::Hub(format!(
+                "the stored signup identity seed is unusable (remove {} to re-enroll): {e}",
+                path.display()
+            ))
+        })?;
+        return Ok(SignupIdentity {
+            seed,
+            public_key: pair.public_key(),
+        });
+    }
+    let identity = ephemeral_identity()?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| SyncError::Hub(format!("the signup identity directory failed: {e}")))?;
+    std::fs::write(&path, &identity.seed)
+        .map_err(|e| SyncError::Hub(format!("the signup identity seed file failed: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(identity)
+}
+
+/// A signup identity for the exchange alone (no persistence).
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the keygen fails.
+fn ephemeral_identity() -> Result<SignupIdentity, SyncError> {
+    let pair = nkeys::KeyPair::new_user();
+    Ok(SignupIdentity {
+        seed: pair
+            .seed()
+            .map_err(|e| SyncError::Hub(format!("the signup identity keygen failed: {e}")))?,
+        public_key: pair.public_key(),
+    })
+}
+
+/// The per-attempt request id: 16 random bytes, base64url without
+/// padding (22 characters, the captured shape).
+fn request_id_token() -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 16]>())
+}
+
+/// The per-attempt next-holder token: 32 random bytes, base64url without
+/// padding (43 characters, the captured shape).
+fn holder_token() -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>())
+}
+
+/// The lowercase hex SHA-256 of `bytes`.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes).iter().fold(
+        String::with_capacity(64),
+        |mut text, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(text, "{byte:02x}");
+            text
+        },
+    )
+}
+
+/// The proof text the signup request carries: `v1.<unix_secs>.<sig>`,
+/// the ed25519 signature (base64url without padding) of the proof
+/// message the edge's own identity signs — the prefix string, the sign
+/// time in whole seconds, the user public key, and the digests of the
+/// per-attempt holder token and request id, joined with newlines.
+///
+/// # Errors
+/// Returns [`SyncError::Hub`] when the identity seed cannot sign.
+pub(crate) fn signup_proof(
+    seed: &str,
+    user_pub: &str,
+    request_id: &str,
+    next_holder_token: &str,
+    unix_secs: u64,
+) -> Result<String, SyncError> {
+    use base64::Engine as _;
+    let ts = unix_secs.to_string();
+    let message = format!(
+        "{SIGNUP_PROOF_PREFIX}\n{ts}\n{user_pub}\n{holder}\n{request}",
+        holder = sha256_hex(next_holder_token.as_bytes()),
+        request = sha256_hex(request_id.as_bytes()),
+    );
+    let pair = nkeys::KeyPair::from_seed(seed)
+        .map_err(|e| SyncError::Hub(format!("the signup identity seed is unusable: {e}")))?;
+    let sig = pair
+        .sign(message.as_bytes())
+        .map_err(|e| SyncError::Hub(format!("the signup proof failed to sign: {e}")))?;
+    Ok(format!(
+        "v1.{ts}.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig)
+    ))
+}
+
+/// The policy-engine capability census the signup request reports: the
+/// builtin functions and language features this build's policy engine
+/// supports, with a content digest for change detection. The honest
+/// census of this build — the hub provisions the decision sources it
+/// names, so an overstated census would provision sources the engine
+/// cannot run.
+fn capabilities_census() -> serde_json::Value {
+    let content = serde_json::json!({ "builtins": [], "features": [] });
+    serde_json::json!({
+        "builtins": [],
+        "features": [],
+        "digest": format!("sha256:{}", sha256_hex(content.to_string().as_bytes())),
+    })
+}
+
+/// The signup request payload: the JSON envelope the hub's responder
+/// parses (the captured reference shape) — the edge's own NKEY public
+/// key, the capability census, the store and client versions, the
+/// per-attempt request id and next-holder token, and the signed proof.
+pub(crate) fn signup_request_body(
+    user_pub: &str,
+    request_id: &str,
+    next_holder_token: &str,
+    proof: &str,
+) -> String {
+    serde_json::json!({
+        "user_pub": user_pub,
+        "capabilities": capabilities_census(),
+        "surrealdb_version": SURREALDB_VERSION,
+        "version": env!("CARGO_PKG_VERSION"),
+        "request_id": request_id,
+        "next_holder_token": next_holder_token,
+        "user_pub_proof": proof,
+    })
+    .to_string()
+}
+
 /// The `opal.signup` round trip against the hub the bundle names: a NATS
 /// request/reply with the bundle's bootstrap user JWT (the JWT-shaped
 /// edge PDP key inside `PDP_API_KEY`) as the connect auth token and the
-/// request payload, on the subject the JWT's `sub` claim names. A 2xx
-/// status document signs the PDP up; any answered status is a refusal; a
-/// transport failure means the hub did not answer (unreachable); a demand
-/// this build cannot meet is [`SignupOutcome::Unsupported`].
+/// signed signup envelope as the request payload, on the subject the
+/// JWT's permissions name. A success reply signs the PDP up; a refusal
+/// reply is a refusal; a transport failure means the hub did not answer
+/// (unreachable); a demand this build cannot meet is
+/// [`SignupOutcome::Unsupported`].
 #[derive(Clone)]
 pub struct SignupClient {
     bundle: BootstrapCredsBundle,
@@ -348,6 +527,24 @@ impl SignupClient {
     /// past the budget); a hub answer — including a refusal — is a
     /// [`SignupOutcome`], never an error.
     pub async fn signup(&self) -> Result<SignupOutcome, SyncError> {
+        self.signup_in(None).await
+    }
+
+    /// Runs the signup round trip, persisting the edge's own signup
+    /// identity (the NKEY pair the hub provisions the NATS user under)
+    /// in `data_dir` when one is given and reusing it across boots; the
+    /// hub ties the provisioning to that public key. `None` runs the
+    /// exchange with an ephemeral identity (the tests).
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Hub`] when the exchange cannot complete (the
+    /// URL is malformed, the transport failed, or the hub stayed silent
+    /// past the budget); a hub answer — including a refusal — is a
+    /// [`SignupOutcome`], never an error.
+    pub async fn signup_in(
+        &self,
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<SignupOutcome, SyncError> {
         match signup_transport(&self.bundle.nats_url) {
             SignupTransport::Unsupported { scheme } => {
                 Ok(SignupOutcome::Unsupported {
@@ -360,9 +557,13 @@ impl SignupClient {
                 let subject = signup_subject(jwt)?;
                 let nats_url = self.bundle.nats_url.clone();
                 let seed = self.bundle.bootstrap_user_seed().to_string();
+                let identity = match data_dir {
+                    Some(dir) => load_or_create_identity(dir)?,
+                    None => ephemeral_identity()?,
+                };
                 let exchange = async {
                     let mut wire = Wire::connect(&nats_url, &address, transport).await?;
-                    exchange(&mut wire, &subject, jwt, &seed).await
+                    exchange(&mut wire, &subject, jwt, &seed, &identity).await
                 };
                 match tokio::time::timeout(self.request_timeout, exchange).await {
                     Ok(outcome) => outcome,
@@ -790,6 +991,7 @@ async fn exchange(
     subject: &str,
     jwt: &str,
     seed: &str,
+    identity: &SignupIdentity,
 ) -> Result<SignupOutcome, SyncError> {
     // The server speaks first: the INFO greeting names the auth demands.
     let greeting_line = wire.read_line().await?.ok_or_else(|| {
@@ -819,10 +1021,25 @@ async fn exchange(
         Some((subject, prefix)) => (subject, format!("{prefix}.{}", inbox_suffix())),
         None => (subject.to_string(), reply_inbox()),
     };
+    // The request envelope: a fresh per-attempt request id and holder
+    // token, the proof the edge's own identity signs at the current
+    // time, and the JSON body the hub's responder parses.
+    let request_id = request_id_token();
+    let next_holder_token = holder_token();
+    let proof = signup_proof(
+        &identity.seed,
+        &identity.public_key,
+        &request_id,
+        &next_holder_token,
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    )?;
+    let payload =
+        signup_request_body(&identity.public_key, &request_id, &next_holder_token, &proof);
     let request = format!(
         "CONNECT {connect}\r\nSUB {inbox} 1\r\nPUB {subject} {inbox} {len}\r\n{payload}\r\nPING\r\n",
-        len = jwt.len(),
-        payload = jwt,
+        len = payload.len(),
     );
     wire.send(request.as_bytes()).await?;
     // The reply: any message on the inbox subscription, a protocol error,
@@ -1018,13 +1235,18 @@ fn nats_status_header(headers: &str) -> Option<u16> {
     None
 }
 
-/// Classifies the hub's status document: a numeric `status` of 2xx signs
-/// the PDP up; any other status is a refusal (the 404/400/401 shapes the
-/// current hub answers with).
+/// Classifies the hub's signup reply. The current hub answers a JSON
+/// envelope: `"success": true` signs the PDP up and carries the issued
+/// NATS user JWT plus the provisioned source consumers (a success
+/// without either is a protocol violation — fail-closed, never a
+/// signup); `"success": false` names an `error_code` and is a refusal
+/// with the synthetic [`SIGNUP_REFUSAL_STATUS`]. A legacy document with
+/// a numeric `status` keeps its 2xx/other split.
 ///
 /// # Errors
-/// Returns [`SyncError::Hub`] when the reply carries no status document —
-/// an answer the signup cannot interpret is fail-closed, never a signup.
+/// Returns [`SyncError::Hub`] when the reply carries no interpretable
+/// document — an answer the signup cannot interpret is fail-closed,
+/// never a signup.
 fn classify_status_document(payload: &str) -> Result<SignupOutcome, SyncError> {
     let trimmed = payload.trim();
     let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
@@ -1033,6 +1255,53 @@ fn classify_status_document(payload: &str) -> Result<SignupOutcome, SyncError> {
             preview(trimmed)
         )));
     };
+    match value.get("success") {
+        Some(serde_json::Value::Bool(true)) => {
+            let issued = value
+                .get("user_jwt")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let consumers = value.get("consumers");
+            if issued.is_empty()
+                || matches!(consumers, None | Some(serde_json::Value::Null))
+            {
+                return Err(SyncError::Hub(
+                    "the hub signup reply claims success without the issued user JWT and the \
+                     provisioned consumers"
+                        .into(),
+                ));
+            }
+            Ok(SignupOutcome::SignedUp)
+        }
+        Some(serde_json::Value::Bool(false)) => {
+            let code = value
+                .get("error_code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("UNSPECIFIED");
+            let message = value
+                .get("error_message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            tracing::warn!(
+                error_code = code,
+                error_message = %preview(message),
+                "the hub rejected the signup request"
+            );
+            Ok(SignupOutcome::Refused {
+                status: SIGNUP_REFUSAL_STATUS,
+            })
+        }
+        _ => legacy_status_document(&value, trimmed),
+    }
+}
+
+/// The legacy status-document split: a numeric `status` of 2xx signs the
+/// PDP up; any other status is a refusal (the 404/400/401 shapes an
+/// older hub answers with).
+fn legacy_status_document(
+    value: &serde_json::Value,
+    trimmed: &str,
+) -> Result<SignupOutcome, SyncError> {
     let status = match value.get("status") {
         Some(serde_json::Value::Number(number)) => {
             number.as_u64().and_then(|n| u16::try_from(n).ok())
@@ -1339,14 +1608,34 @@ mod tests {
                         assert!(lines[1].ends_with(" 1"), "{}", lines[1]);
                         let inbox = lines[1].split_whitespace().nth(1).unwrap().to_string();
                         // The signup publication: opal.signup.<sub claim>,
-                        // reply-to the inbox, payload the JWT.
+                        // reply-to the inbox, payload the signed request
+                        // envelope.
                         assert!(
                             lines[2]
                                 .starts_with(&format!("PUB {SIGNUP_SUBJECT_PREFIX}{SUB} {inbox} ")),
                             "{}",
                             lines[2]
                         );
-                        assert_eq!(lines[3], jwt, "the JWT is the request payload");
+                        let envelope: serde_json::Value =
+                            serde_json::from_str(&lines[3]).unwrap();
+                        assert_eq!(envelope["user_pub"].as_str().map(str::len), Some(56));
+                        assert_eq!(envelope["version"], env!("CARGO_PKG_VERSION"));
+                        assert_eq!(envelope["surrealdb_version"], "4.0.1");
+                        assert_eq!(envelope["request_id"].as_str().map(str::len), Some(22));
+                        assert_eq!(
+                            envelope["next_holder_token"].as_str().map(str::len),
+                            Some(43)
+                        );
+                        let proof = envelope["user_pub_proof"].as_str().unwrap();
+                        let proof_parts: Vec<&str> = proof.split('.').collect();
+                        assert_eq!(proof_parts.len(), 3, "{proof}");
+                        assert_eq!(proof_parts[0], "v1");
+                        assert!(proof_parts[1].parse::<u64>().is_ok(), "{proof}");
+                        assert_eq!(proof_parts[2].len(), 86, "{proof}");
+                        assert!(envelope["capabilities"]["digest"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("sha256:"));
                         assert_eq!(lines[4], "PING");
                     },
                 )
@@ -1356,6 +1645,120 @@ mod tests {
         let client = SignupClient::new(&bundle);
         assert_eq!(client.signup().await.unwrap(), SignupOutcome::SignedUp);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn the_request_envelope_carries_the_captured_shape() {
+        let identity = ephemeral_identity().unwrap();
+        let request_id = request_id_token();
+        let holder = holder_token();
+        let proof = signup_proof(
+            &identity.seed,
+            &identity.public_key,
+            &request_id,
+            &holder,
+            1_797_000_000,
+        )
+        .unwrap();
+        let body = signup_request_body(&identity.public_key, &request_id, &holder, &proof);
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "capabilities",
+                "next_holder_token",
+                "request_id",
+                "surrealdb_version",
+                "user_pub",
+                "user_pub_proof",
+                "version",
+            ]
+        );
+        let user_pub = value["user_pub"].as_str().unwrap();
+        assert_eq!(user_pub.len(), 56, "{user_pub}");
+        assert!(user_pub.starts_with('U'), "{user_pub}");
+        assert_eq!(value["request_id"].as_str().unwrap().len(), 22);
+        assert_eq!(value["next_holder_token"].as_str().unwrap().len(), 43);
+        assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(value["surrealdb_version"], "4.0.1");
+        assert!(value["capabilities"]["digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"));
+        let parts: Vec<&str> = proof.split('.').collect();
+        assert_eq!(parts.len(), 3, "{proof}");
+        assert_eq!(parts[0], "v1");
+        assert_eq!(parts[1], "1797000000");
+        assert_eq!(parts[2].len(), 86, "{proof}");
+        // ed25519 is deterministic: the same message and key sign to the
+        // same proof text.
+        let again = signup_proof(
+            &identity.seed,
+            &identity.public_key,
+            &request_id,
+            &holder,
+            1_797_000_000,
+        )
+        .unwrap();
+        assert_eq!(proof, again);
+    }
+
+    #[test]
+    fn the_signup_identity_persists_and_is_reused() {
+        let dir = std::env::temp_dir().join(format!(
+            "nx-signup-identity-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let first = load_or_create_identity(&dir).unwrap();
+        assert!(dir.join("identity/user.seed").exists());
+        let again = load_or_create_identity(&dir).unwrap();
+        assert_eq!(first.seed, again.seed);
+        assert_eq!(first.public_key, again.public_key);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_structured_failure_reply_is_a_refusal() {
+        let document = r#"{"config":null,"consumers":null,"error_code":"INVALID_USER_PUB","error_message":"malformed signup request payload","success":false}"#;
+        assert_eq!(
+            classify_status_document(document).unwrap(),
+            SignupOutcome::Refused {
+                status: SIGNUP_REFUSAL_STATUS
+            }
+        );
+    }
+
+    #[test]
+    fn a_success_reply_without_its_provisions_is_fail_closed() {
+        assert!(classify_status_document(r#"{"success":true,"consumers":{}}"#).is_err());
+        assert!(classify_status_document(r#"{"success":true,"user_jwt":"x.y.z"}"#).is_err());
+        assert_eq!(
+            classify_status_document(r#"{"success":true,"user_jwt":"x.y.z","consumers":{"a":{}}}"#)
+                .unwrap(),
+            SignupOutcome::SignedUp
+        );
+    }
+
+    #[test]
+    fn legacy_status_documents_keep_their_split() {
+        assert_eq!(
+            classify_status_document("{\"status\":200}").unwrap(),
+            SignupOutcome::SignedUp
+        );
+        assert_eq!(
+            classify_status_document("{\"status\":404}").unwrap(),
+            SignupOutcome::Refused { status: 404 }
+        );
     }
 
     #[tokio::test]
