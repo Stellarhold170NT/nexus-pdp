@@ -171,9 +171,16 @@ impl HubChangeSource {
         if subject.is_empty() {
             return;
         }
+        if payload.is_empty() {
+            // A JetStream idle-heartbeat or flow-control frame: control,
+            // not data — the quiet budget keeps counting true silence.
+            tracing::trace!(subject = %subject, "the hub data feed carried a control frame");
+            return;
+        }
         let Ok(transaction) = serde_json::from_slice::<ChangeTransaction>(payload) else {
             tracing::warn!(
                 subject = %subject,
+                bytes = payload.len(),
                 "the hub data feed carried a payload that is not a change transaction"
             );
             return;
