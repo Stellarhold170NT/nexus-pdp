@@ -114,17 +114,17 @@ impl HubChangeSource {
         tokio::spawn(async move {
             read_feed(connect, reader_source).await;
         });
-        // The quiet watchdog: one distinct error when the connected
+        // The quiet monitor: one distinct error when the connected
         // subscription delivers nothing within the quiet budget. It exits
         // at the first data frame; a late delivery after the error still
         // ingests through the reader, so the line never fakes a failure
         // the feed recovered from.
-        let watchdog_source = std::sync::Arc::clone(&source);
+        let quiet_monitor_source = std::sync::Arc::clone(&source);
         tokio::spawn(async move {
             let connected_at = Instant::now();
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                let last_live = watchdog_source.last_live();
+                let last_live = quiet_monitor_source.last_live();
                 if last_live.is_some() {
                     return;
                 }
@@ -220,11 +220,11 @@ async fn subscribe(wire: &mut Wire, subject: &str, jwt: &str, seed: &str) -> Res
     Ok(())
 }
 
-/// The quiet-budget decision of one watchdog tick: `Some(quiet_for)` when
-/// no data frame was ever delivered and the connected feed has been quiet
-/// past `budget`, `None` while the budget still runs or data arrived. The
-/// connected moment anchors the budget, so a slow first delivery is not a
-/// false error.
+/// The quiet-budget decision of one quiet-monitor tick: `Some(quiet_for)`
+/// when no data frame was ever delivered and the connected feed has been
+/// quiet past `budget`, `None` while the budget still runs or data
+/// arrived. The connected moment anchors the budget, so a slow first
+/// delivery is not a false error.
 #[must_use]
 fn feed_silence(
     last_live: Option<Instant>,
