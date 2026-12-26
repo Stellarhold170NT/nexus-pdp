@@ -1129,6 +1129,7 @@ fn spawn_ingest_leg(
 ) {
     let bundle = bundle.clone();
     let parallelism = config.behavior.parallelism;
+    let data_dir = config.storage.data_dir.clone();
     tokio::spawn(async move {
         loop {
             if *stop_rx.borrow_and_update() {
@@ -1143,12 +1144,41 @@ fn spawn_ingest_leg(
             }
         }
         // The feed binds the grant the signup handed out (the issued
-        // credentials and the WAL consumer the hub provisioned); the
-        // gate opens only after a signup the hub accepted, so the grant
-        // is the signup's own answer.
+        // credentials and the provisioned consumers); the gate opens only
+        // after a signup the hub accepted, so the grant is the signup's
+        // own answer.
         let grant = feed_grant_rx.borrow_and_update().clone();
         match edge_sync::HubChangeSource::connect(&bundle, grant.as_deref()).await {
             Ok(source) => {
+                // The KV cold-start data (the `KV_POLICY_DATA` /
+                // `KV_POLICY_FILES` entries the feed decoded from the
+                // granted KV consumers) applies onto its own snapshot
+                // store through the same ingest pipeline — a second leg
+                // on the one feed, sharing its liveness. A store that
+                // cannot open leaves the KV entries buffered unapplied
+                // (the WAL leg still runs), the posture a malformed
+                // snapshot document deserves (CONTRACT §8: no serving
+                // from a partial data set).
+                match edge_sync::kv_snapshot::KvSnapshotStore::open(&data_dir) {
+                    Ok(kv_store) => {
+                        let kv_source = Arc::new(
+                            edge_sync::hub_source::KvSourceView::new(Arc::clone(&source)),
+                        );
+                        let kv_ingestor = Arc::new(edge_sync::Ingestor::new(
+                            Arc::new(kv_store),
+                            kv_source,
+                            parallelism,
+                            INGEST_POLL,
+                        ));
+                        tokio::spawn(kv_ingestor.run(stop_rx.clone()));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "the KV snapshot store did not open; the KV cold-start data stays unapplied"
+                        );
+                    }
+                }
                 let ingestor = Arc::new(edge_sync::Ingestor::new(
                     store,
                     source,

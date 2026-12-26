@@ -27,9 +27,11 @@
 //! convergent merge settles either way, so the ingest result never
 //! depends on the replay.
 
+use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use crate::kv_snapshot::{decode_kv_entry, entry_to_transaction, KvEntry};
 use crate::signup::{
     greeting_connect, inbox_suffix, jwt_sub_claim, parse_greeting, permitted_wal_subject,
     protocol_error, signup_transport, unsupported_reason, FeedGrant, HubAddress, SignupTransport,
@@ -53,16 +55,24 @@ const FEED_TIMEOUT: std::time::Duration = crate::signup::HUB_PROBE_TIMEOUT;
 pub const FEED_QUIET_BUDGET: std::time::Duration = std::time::Duration::from_secs(50);
 
 /// The hub data feed as one change source. The buffer holds the
-/// transactions the subscription delivered, ordered by position; the
-/// ingest pipeline fetches out of it from the applied position on.
+/// transactions the WAL subscription delivered, ordered by position, and
+/// the KV entries the granted KV consumers delivered (the cold-start
+/// data); the ingest pipelines fetch out of both from the applied
+/// position on.
 pub struct HubChangeSource {
     inner: Mutex<FeedBuffer>,
+    /// The deliver subjects of the KV bindings this connection
+    /// subscribed: a frame on one of them is a KV entry, not a WAL
+    /// transaction.
+    kv_deliver_subjects: Vec<String>,
 }
 
 #[derive(Default)]
 struct FeedBuffer {
     transactions: Vec<ChangeTransaction>,
+    kv_entries: Vec<KvEntry>,
     newest_seen: Option<u64>,
+    newest_kv_seen: Option<u64>,
     last_live: Option<Instant>,
 }
 
@@ -97,7 +107,17 @@ impl HubChangeSource {
             ),
         };
         let subject = feed_wal_subject(jwt);
-        let targets = grant.and_then(feed_targets);
+        // Every consumer the signup reply names binds: the WAL source and
+        // the KV sources the cold-start data rides (the live capture of
+        // the reference edge, 2026-12-26: `wal-source-…` on `OPAL_WAL`,
+        // `data-source-…` on `KV_POLICY_DATA`, `kv-source-…` on
+        // `KV_POLICY_FILES`).
+        let bindings = grant.map_or_else(Vec::new, feed_bindings);
+        let kv_deliver_subjects: Vec<String> = bindings
+            .iter()
+            .filter(|binding| binding.stream != WAL_STREAM)
+            .map(|binding| binding.deliver_subject.clone())
+            .collect();
         let transport = signup_transport(&bundle.nats_url);
         if let SignupTransport::Unsupported { scheme } = transport {
             return Err(SyncError::Hub(format!(
@@ -112,16 +132,21 @@ impl HubChangeSource {
             let mut wire = Wire::connect(&nats_url, &address, transport)
                 .await
                 .map_err(|e| SyncError::Hub(format!("the hub data feed failed to connect: {e}")))?;
-            subscribe(&mut wire, &subject, targets.as_ref(), &jwt, &seed).await?;
+            subscribe(&mut wire, &subject, &bindings, &jwt, &seed).await?;
             Ok::<_, SyncError>(wire)
         })
         .await
         .map_err(|_| SyncError::Hub("the hub data feed did not answer within the budget".into()))??;
 
-        tracing::info!(subject = %subject, "the hub data feed connected");
+        tracing::info!(
+            subject = %subject,
+            kv_subjects = kv_deliver_subjects.len(),
+            "the hub data feed connected"
+        );
 
         let source = std::sync::Arc::new(Self {
             inner: Mutex::new(FeedBuffer::default()),
+            kv_deliver_subjects,
         });
         let reader_source = std::sync::Arc::clone(&source);
         tokio::spawn(async move {
@@ -156,12 +181,16 @@ impl HubChangeSource {
         Ok(source)
     }
 
-    /// Buffers one wire frame: `line` is the protocol line, `payload` the
-    /// frame body. A `MSG`/`HMSG` payload that decodes as a change
-    /// transaction enters the buffer in position order; a duplicate
-    /// position keeps the first copy (a mirror replay carries the same
-    /// content; if it does not, the convergent merge still settles it).
-    fn buffer_frame(&self, line: &str, payload: &[u8]) {
+    /// Buffers one wire frame: `line` is the protocol line, `headers`
+    /// the header block of an `HMSG` (empty on a plain `MSG`), `payload`
+    /// the frame body. A frame on one of the KV deliver subjects decodes
+    /// as a KV entry (a payload that does not decode is dropped with a
+    /// warning, never invented into an entry); any other `MSG`/`HMSG`
+    /// payload decodes as a change transaction and enters the WAL buffer
+    /// in position order — a duplicate position keeps the first copy (a
+    /// mirror replay carries the same content; if it does not, the
+    /// convergent merge still settles it).
+    fn buffer_frame(&self, line: &str, headers: &str, payload: &[u8]) {
         let subject = line
             .strip_prefix("MSG ")
             .or_else(|| line.strip_prefix("HMSG "))
@@ -175,6 +204,18 @@ impl HubChangeSource {
             // A JetStream idle-heartbeat or flow-control frame: control,
             // not data — the quiet budget keeps counting true silence.
             tracing::trace!(subject = %subject, "the hub data feed carried a control frame");
+            return;
+        }
+        if self.kv_deliver_subjects.iter().any(|kv| kv == &subject) {
+            let Some(entry) = decode_kv_entry(headers, payload) else {
+                tracing::warn!(
+                    subject = %subject,
+                    bytes = payload.len(),
+                    "the hub data feed carried a KV delivery that does not decode"
+                );
+                return;
+            };
+            self.buffer_entry(entry);
             return;
         }
         let Ok(transaction) = serde_json::from_slice::<ChangeTransaction>(payload) else {
@@ -201,6 +242,26 @@ impl HubChangeSource {
         buffer.last_live = Some(Instant::now());
     }
 
+    /// Buffers one decoded KV entry: a redelivery of the same key keeps
+    /// only the strictly newest hub sequence (the KV bucket holds one
+    /// value per key; a replay settles through the convergent merge
+    /// either way).
+    fn buffer_entry(&self, entry: KvEntry) {
+        let position = entry.position();
+        let mut buffer = self.lock();
+        buffer
+            .kv_entries
+            .retain(|kept| !(kept.plane == entry.plane && kept.key == entry.key && kept.hub_seq <= entry.hub_seq));
+        buffer.kv_entries.push(entry);
+        if buffer
+            .newest_kv_seen
+            .is_none_or(|newest| newest < position)
+        {
+            buffer.newest_kv_seen = Some(position);
+        }
+        buffer.last_live = Some(Instant::now());
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, FeedBuffer> {
         self.inner
             .lock()
@@ -210,41 +271,58 @@ impl HubChangeSource {
 
 /// The consumer-config document the consumer bind publishes: an explicit
 /// ack policy (every delivery is acknowledged on its reply subject), all
-/// positions redelivered from the stream's retained start, and the
-/// ack budget the reference sets explicitly (the hub may reap a consumer
-/// that never acks within the default window).
-fn consumer_config(targets: &FeedTargets) -> String {
-    serde_json::json!({
-        "stream_name": "OPAL_WAL",
+/// positions redelivered from the stream's retained start, and the ack
+/// budget the reference sets explicitly (the hub may reap a consumer
+/// that never acks within the default window). A KV binding narrows the
+/// consumer to its plane's KV subjects — the wire-observed shapes the
+/// hub publishes the cold-start values on (`$KV.POLICY_DATA.<env>.…`,
+/// `$KV.POLICY_FILES.…`), so a consumer bound on the hub's shared
+/// streams delivers only this environment's entries.
+fn consumer_config(binding: &FeedBinding) -> String {
+    // The KV buckets publish on `$KV.<stream name>.…` (the wire capture:
+    // `$KV.POLICY_DATA.<env>.data.schema.role_permissions`,
+    // `$KV.POLICY_FILES.default.bundle`), so the filter derives from the
+    // stream name; the data plane narrows further to this environment.
+    let filter = match binding.stream {
+        crate::kv_snapshot::KV_POLICY_DATA_STREAM => {
+            Some(format!("$KV.{}.{}>", binding.stream, binding.env))
+        }
+        crate::kv_snapshot::KV_POLICY_FILES_STREAM => Some(format!("$KV.{}>", binding.stream)),
+        _ => None,
+    };
+    let mut config = serde_json::json!({
+        "stream_name": binding.stream,
         "config": {
-            "durable_name": targets.durable,
-            "deliver_subject": targets.deliver_subject,
+            "durable_name": binding.durable,
+            "deliver_subject": binding.deliver_subject,
             "deliver_policy": "all",
             "ack_policy": "explicit",
             "ack_wait": 600_000_000_000u64,
             "max_ack_pending": 1024,
             "replay_policy": "instant"
         }
-    })
-    .to_string()
+    });
+    if let Some(filter) = filter {
+        config["config"]["filter_subject"] = serde_json::Value::String(filter);
+    }
+    config.to_string()
 }
 
 /// The handshake of one feed connection: greeting, the `CONNECT` the
 /// greeting demands (the issued feed credentials, or the bootstrap
-/// pair), the plain subscription of the WAL subject the credentials
-/// name, and the liveness `PING` — on the wire the bundle's URL names.
-/// The issued feed JWT's subscribe allow-list grants the environment's
-/// WAL subject verbatim (`opal.wal.<env>`; the live capture of the
-/// reference's issued credentials, 2026-12-26). With a WAL consumer in
-/// the grant, the feed first binds it through the hub's `CONSUMER.RESET`
-/// API (the retained WAL history redelivers only through the consumer;
-/// a plain subscription sees live publishes only) and subscribes its
-/// delivery subject; without one, the plain WAL subscription rides.
-/// Returns with the wire open for the reader.
+/// pair), one `CONSUMER.RESET` and one delivery subscription per binding
+/// the grant names (the WAL source, then the KV sources the cold-start
+/// data rides), and the liveness `PING` — on the wire the bundle's URL
+/// names. The issued feed JWT's subscribe allow-list grants the
+/// environment's subjects (the live capture of the reference's issued
+/// credentials, 2026-12-26: `opal.wal.<env>` and the `deliver.<env>.>`
+/// namespace). Without any binding (a legacy reply, or the tests' bare
+/// grants), the plain WAL subscription rides. Returns with the wire open
+/// for the reader.
 async fn subscribe(
     wire: &mut Wire,
     subject: &str,
-    targets: Option<&FeedTargets>,
+    bindings: &[FeedBinding],
     jwt: &str,
     seed: &str,
 ) -> Result<(), SyncError> {
@@ -272,7 +350,7 @@ async fn subscribe(
     }
     let parsed = parse_greeting(&greeting)?;
     let connect = greeting_connect(jwt, seed, &parsed)?;
-    let Some(targets) = targets else {
+    if bindings.is_empty() {
         let request = format!("CONNECT {connect}\r\nSUB {subject} 1\r\nPING\r\n");
         wire.send(request.as_bytes())
             .await
@@ -282,29 +360,39 @@ async fn subscribe(
         // every frame from here (a refusal arrives as -ERR and ends it,
         // the quiet budget reports the silence).
         return Ok(());
-    };
-    // The consumer bind: a request on the hub's consumer-reset API for
-    // the durable the grant names, answered on a reply inbox inside the
-    // environment's granted namespace (`_INBOX_<env>.<suffix>`; the
-    // issued JWT scopes the reply inbox to the environment hex). A bind
-    // the hub refuses (an unknown consumer name, a delivery subject
-    // outside the account's export) is the feed's credential gap — an
-    // error, never a silent empty subscription.
-    let inbox = format!("_INBOX_{}.{}", targets.env, inbox_suffix());
-    let config = consumer_config(targets);
-    let reset_subject = format!("HUB.API.CONSUMER.RESET.OPAL_WAL.{}", targets.durable);
-    let request = format!(
-        "CONNECT {connect}\r\nSUB {inbox} 1\r\nPUB {reset_subject} {inbox} {len}\r\n{config}\r\nPING\r\n",
-        len = config.len(),
-    );
+    }
+    // The consumer binds: one request on the hub's consumer-reset API per
+    // binding, all answered on a reply inbox inside the environment's
+    // granted namespace (`_INBOX_<env>.<suffix>`; the issued JWT scopes
+    // the reply inbox to the environment hex). A bind the hub refuses (an
+    // unknown consumer name, a delivery subject outside the account's
+    // export) is the feed's credential gap — an error, never a silent
+    // empty subscription.
+    let env = bindings[0].env.clone();
+    let inbox = format!("_INBOX_{}.{}", env, inbox_suffix());
+    let mut request = format!("CONNECT {connect}\r\nSUB {inbox} 1\r\n");
+    for binding in bindings {
+        let config = consumer_config(binding);
+        let reset_subject =
+            format!("HUB.API.CONSUMER.RESET.{}.{}", binding.stream, binding.durable);
+        let len = config.len();
+        let _ = write!(request, "PUB {reset_subject} {inbox} {len}\r\n{config}\r\n");
+    }
+    request.push_str("PING\r\n");
     wire.send(request.as_bytes())
         .await
         .map_err(|e| SyncError::Hub(format!("the hub data feed consumer bind failed: {e}")))?;
-    let response = read_frame(wire).await?;
-    consumer_bind_verdict(&response)?;
-    // The delivery subscription rides after the bind, then the PING.
-    let delivery = format!("SUB {} 2\r\nPING\r\n", targets.deliver_subject);
-    wire.send(delivery.as_bytes())
+    for _ in bindings {
+        let response = read_frame(wire).await?;
+        consumer_bind_verdict(&response)?;
+    }
+    // The delivery subscriptions ride after the binds, then the PING.
+    let mut deliveries = String::new();
+    for (offset, binding) in bindings.iter().enumerate() {
+        let _ = writeln!(deliveries, "SUB {} {}", binding.deliver_subject, offset + 2);
+    }
+    deliveries.push_str("PING\r\n");
+    wire.send(deliveries.as_bytes())
         .await
         .map_err(|e| SyncError::Hub(format!("the hub data feed subscription failed: {e}")))?;
     Ok(())
@@ -326,36 +414,87 @@ pub fn feed_wal_subject(jwt: &str) -> String {
     }
 }
 
-/// The feed binding the grant names: the WAL consumer the hub
-/// provisioned at signup (`wal-source-<env>-<edge>`), the delivery
-/// subject that consumer pushes on (`deliver.<env>.wal.<edge>`), and the
-/// environment both derive from — the consumer name itself carries the
-/// segments, so nothing is guessed.
+/// The stream the WAL consumer rides.
+pub const WAL_STREAM: &str = "OPAL_WAL";
+
+/// One consumer binding of the data feed: the stream the consumer rides,
+/// the durable the hub provisioned at signup, and the delivery subject
+/// that consumer pushes on. The segments derive from the consumer name
+/// (`wal-source-<env>-<edge>` rides `OPAL_WAL` and pushes on
+/// `deliver.<env>.wal.<edge>`; `data-source-…` rides `KV_POLICY_DATA`
+/// and pushes on `deliver.<env>.data.<edge>`; `kv-source-…` rides
+/// `KV_POLICY_FILES` and pushes on `deliver.<env>.kv.<edge>` — the live
+/// capture of the reference edge, 2026-12-26), so nothing is guessed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FeedTargets {
+pub struct FeedBinding {
+    pub stream: &'static str,
     pub durable: String,
     pub deliver_subject: String,
     pub env: String,
 }
 
-/// Parses the WAL feed binding out of the signup reply's grant: the
-/// consumer whose name starts `wal-source-`. `None` when the reply named
-/// no WAL consumer (a legacy reply, or the tests' bare grants) — the
-/// feed then falls back to the plain WAL subscription.
+/// Parses the consumer bindings out of the signup reply's grant: every
+/// consumer the reply names whose prefix this feed speaks
+/// (`wal-source-`, `data-source-`, `kv-source-`). Empty when the reply
+/// named none (a legacy reply, or the tests' bare grants) — the feed
+/// then falls back to the plain WAL subscription.
 #[must_use]
-pub fn feed_targets(grant: &FeedGrant) -> Option<FeedTargets> {
-    let durable = grant
-        .consumers
-        .iter()
-        .find(|name| name.starts_with("wal-source-"))?;
-    let rest = durable.strip_prefix("wal-source-")?;
-    let env = rest.split('-').next()?.to_string();
-    let suffix = rest.strip_prefix(&env)?.strip_prefix('-')?;
-    Some(FeedTargets {
-        deliver_subject: format!("deliver.{env}.wal.{suffix}"),
-        durable: durable.clone(),
-        env,
-    })
+pub fn feed_bindings(grant: &FeedGrant) -> Vec<FeedBinding> {
+    let mut bindings = Vec::new();
+    for consumer in &grant.consumers {
+        let Some((prefix, stream, segment)) = binding_shape(consumer) else {
+            continue;
+        };
+        let Some(rest) = consumer.strip_prefix(prefix) else {
+            continue;
+        };
+        let env = rest.split('-').next().unwrap_or_default().to_string();
+        let Some(suffix) = rest.strip_prefix(&env).and_then(|r| r.strip_prefix('-')) else {
+            continue;
+        };
+        if env.is_empty() || suffix.is_empty() {
+            continue;
+        }
+        bindings.push(FeedBinding {
+            stream,
+            durable: consumer.clone(),
+            deliver_subject: format!("deliver.{env}.{segment}.{suffix}"),
+            env,
+        });
+    }
+    bindings
+}
+
+/// The consumer-name prefix, its hub stream, and its deliver-subject
+/// segment.
+#[must_use]
+fn binding_shape(consumer: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    if consumer.starts_with("wal-source-") {
+        Some(("wal-source-", WAL_STREAM, "wal"))
+    } else if consumer.starts_with("data-source-") {
+        Some((
+            "data-source-",
+            crate::kv_snapshot::KV_POLICY_DATA_STREAM,
+            "data",
+        ))
+    } else if consumer.starts_with("kv-source-") {
+        Some((
+            "kv-source-",
+            crate::kv_snapshot::KV_POLICY_FILES_STREAM,
+            "kv",
+        ))
+    } else {
+        None
+    }
+}
+
+/// The WAL feed binding of the grant, for the paths that speak only
+/// about the WAL source. `None` when the reply named no WAL consumer.
+#[must_use]
+pub fn feed_targets(grant: &FeedGrant) -> Option<FeedBinding> {
+    feed_bindings(grant)
+        .into_iter()
+        .find(|binding| binding.stream == WAL_STREAM)
 }
 
 /// Reads the next frame answered on `inbox`: the protocol line, then the
@@ -521,8 +660,9 @@ async fn read_feed(mut wire: Wire, source: std::sync::Arc<HubChangeSource>) {
             if wire.read_exact(2).await.is_err() {
                 return;
             }
+            let header_block = String::from_utf8_lossy(&blob[..header.min(blob.len())]).into_owned();
             let payload = &blob[header.min(blob.len())..];
-            source.buffer_frame(&line, payload);
+            source.buffer_frame(&line, &header_block, payload);
             // Only a JetStream delivery's reply subject is an ack target
             // (`$JS.ACK.…`); a plain publish's reply subject is the
             // producer's own request channel, never ours to answer.
@@ -544,7 +684,7 @@ async fn read_feed(mut wire: Wire, source: std::sync::Arc<HubChangeSource>) {
             if wire.read_exact(2).await.is_err() {
                 return;
             }
-            source.buffer_frame(&line, &payload);
+            source.buffer_frame(&line, "", &payload);
             // A plain WAL publish carries no ack protocol: the position
             // rides the transaction payload itself.
         }
@@ -592,6 +732,72 @@ impl ChangeSource for HubChangeSource {
 
     fn last_live(&self) -> Option<Instant> {
         self.lock().last_live
+    }
+}
+
+/// The KV side of one hub data feed as a change source: the decoded KV
+/// entries the granted KV consumers delivered, carried through the one
+/// ingest pipeline as transactions of the KV position domain. The feed's
+/// liveness is shared with the WAL view — one frame on either marks the
+/// feed live.
+pub struct KvSourceView {
+    source: std::sync::Arc<HubChangeSource>,
+}
+
+impl KvSourceView {
+    /// The KV view of `source`.
+    #[must_use]
+    pub fn new(source: std::sync::Arc<HubChangeSource>) -> Self {
+        Self { source }
+    }
+}
+
+#[async_trait::async_trait]
+impl ChangeSource for KvSourceView {
+    async fn fetch(&self, from: u64, limit: u32) -> Result<Vec<ChangeTransaction>, SyncError> {
+        let mut buffer = self.source.lock();
+        let mut entries: Vec<&KvEntry> = buffer
+            .kv_entries
+            .iter()
+            .filter(|entry| entry.position() >= from)
+            .collect();
+        entries.sort_by_key(|entry| entry.position());
+        let window: Vec<ChangeTransaction> = entries
+            .into_iter()
+            .take(limit as usize)
+            .map(entry_to_transaction)
+            .collect();
+        // The returned window is the consumed prefix; a reconnect replay
+        // settles through the convergent merge.
+        let cutoff = window
+            .last()
+            .map_or(from.saturating_sub(1), |tx| tx.position);
+        buffer
+            .kv_entries
+            .retain(|entry| entry.position() > cutoff);
+        Ok(window)
+    }
+
+    async fn oldest_retained(&self) -> Result<u64, SyncError> {
+        let buffer = self.source.lock();
+        Ok(buffer
+            .kv_entries
+            .iter()
+            .map(KvEntry::position)
+            .min()
+            .unwrap_or(0))
+    }
+
+    async fn newest(&self) -> Result<Option<u64>, SyncError> {
+        Ok(self.source.lock().newest_kv_seen)
+    }
+
+    fn mark_live(&self) {
+        self.source.lock().last_live = Some(Instant::now());
+    }
+
+    fn last_live(&self) -> Option<Instant> {
+        self.source.lock().last_live
     }
 }
 
@@ -871,14 +1077,15 @@ mod tests {
     fn frames_buffer_in_position_order_and_dedupe() {
         let source = HubChangeSource {
             inner: Mutex::new(FeedBuffer::default()),
+            kv_deliver_subjects: Vec::new(),
         };
         for position in [3u64, 1, 2] {
             let (line, payload) = frame(&tx(position, "actor:1"));
-            source.buffer_frame(&line, &payload);
+            source.buffer_frame(&line, "", &payload);
         }
         // A duplicate of position 2 does not double the buffer.
         let (line, payload) = frame(&tx(2, "actor:1"));
-        source.buffer_frame(&line, &payload);
+        source.buffer_frame(&line, "", &payload);
         assert_eq!(source.inner.lock().unwrap().transactions.len(), 3);
         assert!(source.last_live().is_some());
     }
@@ -887,10 +1094,11 @@ mod tests {
     async fn fetch_reads_the_buffer_in_position_order() {
         let source = HubChangeSource {
             inner: Mutex::new(FeedBuffer::default()),
+            kv_deliver_subjects: Vec::new(),
         };
         for position in [3u64, 1, 2] {
             let (line, payload) = frame(&tx(position, "actor:1"));
-            source.buffer_frame(&line, &payload);
+            source.buffer_frame(&line, "", &payload);
         }
         let positions: Vec<u64> = source
             .fetch(1, 10)
@@ -907,20 +1115,90 @@ mod tests {
     async fn a_payload_that_is_not_a_transaction_is_dropped_with_a_warning() {
         let source = HubChangeSource {
             inner: Mutex::new(FeedBuffer::default()),
+            kv_deliver_subjects: Vec::new(),
         };
-        source.buffer_frame("MSG opal.data.test 1 7", b"not json");
+        source.buffer_frame("MSG opal.data.test 1 7", "", b"not json");
         assert_eq!(source.inner.lock().unwrap().transactions.len(), 0);
         assert!(source.newest().await.unwrap().is_none());
+    }
+
+    /// A frame on one of the KV deliver subjects decodes as a KV entry
+    /// and rides the KV buffer — never the WAL buffer — with the fetch
+    /// window handing it out as a transaction of the KV position domain.
+    #[tokio::test]
+    async fn a_kv_deliver_frame_buffers_as_a_kv_entry() {
+        let source = HubChangeSource {
+            inner: Mutex::new(FeedBuffer::default()),
+            kv_deliver_subjects: vec![
+                "deliver.env.data.edge1".into(),
+                "deliver.env.kv.edge1".into(),
+            ],
+        };
+        let headers = "NATS/1.0\r\nNats-Stream: KV_POLICY_DATA\r\n\
+             Nats-Subject: $KV.POLICY_DATA.env.data.schema.role_permissions\r\n\
+             Nats-Sequence: 7\r\n\r\n";
+        source.buffer_frame(
+            &format!("HMSG deliver.env.data.edge1 1 {} {}", headers.len(), headers.len() + 2),
+            headers,
+            br#"{"reader":{"grants":{}}}"#,
+        );
+        let headers = "NATS/1.0\r\nNats-Stream: KV_POLICY_FILES\r\n\
+             Nats-Subject: $KV.POLICY_FILES.default.bundle\r\n\
+             Nats-Sequence: 9\r\n\r\n";
+        source.buffer_frame(
+            &format!("HMSG deliver.env.kv.edge1 2 {} {}", headers.len(), headers.len() + 2),
+            headers,
+            b"bundle-bytes",
+        );
+        // Nothing entered the WAL buffer.
+        assert_eq!(source.inner.lock().unwrap().transactions.len(), 0);
+        // The KV fetch hands both out, ordered by position (the files
+        // plane's stride puts its entries above the data plane's).
+        let window = crate::hub_source::KvSourceView::new(std::sync::Arc::new(source))
+            .fetch(1, 10)
+            .await
+            .unwrap();
+        assert_eq!(window.len(), 2);
+        assert_eq!(window[0].position, crate::kv_snapshot::KV_POSITION_BASE + 7);
+        assert_eq!(
+            window[1].position,
+            crate::kv_snapshot::KV_POSITION_BASE + crate::kv_snapshot::KV_PLANE_STRIDE + 9
+        );
+        assert_eq!(window[1].operations[0].record, "kv:policy-files:default.bundle");
+    }
+
+    /// A KV delivery that does not decode (no stream header, an unknown
+    /// stream) is dropped with a warning — never invented into an entry.
+    #[tokio::test]
+    async fn a_kv_delivery_that_does_not_decode_is_dropped() {
+        let source = HubChangeSource {
+            inner: Mutex::new(FeedBuffer::default()),
+            kv_deliver_subjects: vec!["deliver.env.data.edge1".into()],
+        };
+        source.buffer_frame(
+            "HMSG deliver.env.data.edge1 1 20 22",
+            "NATS/1.0\r\n\r\n",
+            b"{}",
+        );
+        source.buffer_frame(
+            "HMSG deliver.env.data.edge1 2 60 62",
+            "NATS/1.0\r\nNats-Stream: OPAL_WAL\r\n\r\n",
+            b"{}",
+        );
+        let buffer = source.inner.lock().unwrap();
+        assert_eq!(buffer.transactions.len(), 0);
+        assert_eq!(buffer.kv_entries.len(), 0);
     }
 
     #[tokio::test]
     async fn fetch_trims_the_consumed_prefix_and_keeps_the_newest_seen() {
         let source = HubChangeSource {
             inner: Mutex::new(FeedBuffer::default()),
+            kv_deliver_subjects: Vec::new(),
         };
         for position in 1..=5u64 {
             let (line, payload) = frame(&tx(position, "actor:1"));
-            source.buffer_frame(&line, &payload);
+            source.buffer_frame(&line, "", &payload);
         }
         let window = source.fetch(2, 2).await.unwrap();
         assert_eq!(

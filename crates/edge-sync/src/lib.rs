@@ -23,6 +23,7 @@ pub mod hub;
 pub mod hub_source;
 pub mod import;
 pub mod ingest;
+pub mod kv_snapshot;
 pub mod leaf;
 pub mod offline;
 pub mod rebuild;
