@@ -1984,7 +1984,17 @@ mod tests {
                         "{}",
                         lines[2]
                     );
-                    assert_eq!(lines[3], jwt, "the JWT is the request payload");
+                    let envelope: serde_json::Value =
+                        serde_json::from_str(&lines[3]).unwrap();
+                    assert_eq!(
+                        envelope["user_pub"].as_str().map(str::len),
+                        Some(56),
+                        "the envelope carries the edge's own identity"
+                    );
+                    assert!(envelope["user_pub_proof"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("v1."));
                     assert_eq!(lines[4], "PING");
                 },
             )
@@ -2148,6 +2158,8 @@ mod tests {
         let bundle = bundle(&format!("wss://127.0.0.1:{port}"));
         let jwt = bundle_jwt(&bundle);
         let subject = signup_subject(&jwt).unwrap();
+        let identity = ephemeral_identity().unwrap();
+        let expected_pub = identity.public_key.clone();
         let server = tokio::spawn({
             let jwt = jwt.clone();
             let subject = subject.clone();
@@ -2175,13 +2187,24 @@ mod tests {
                         assert!(sub.ends_with(" 1"), "{sub}");
                         let inbox = sub.split_whitespace().nth(1).unwrap().to_string();
                         // The signup publication: opal.signup.<sub claim>,
-                        // reply-to the inbox, payload the JWT.
+                        // reply-to the inbox, payload the signed request
+                        // envelope.
                         let pub_line = ops.next().unwrap();
                         assert!(
                             pub_line.starts_with(&format!("PUB {subject} {inbox} ")),
                             "{pub_line}"
                         );
-                        assert_eq!(ops.next().unwrap(), jwt, "the JWT is the request payload");
+                        let envelope: serde_json::Value =
+                            serde_json::from_str(ops.next().unwrap()).unwrap();
+                        assert_eq!(
+                            envelope["user_pub"],
+                            expected_pub,
+                            "the edge's own identity rides the envelope"
+                        );
+                        assert!(envelope["user_pub_proof"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("v1."));
                         assert_eq!(ops.next().unwrap(), "PING");
                     },
                 )
@@ -2202,7 +2225,7 @@ mod tests {
             closed: false,
         }));
         assert_eq!(
-            exchange(&mut wire, &subject, &jwt, NKEY_SEED)
+            exchange(&mut wire, &subject, &jwt, NKEY_SEED, &identity)
                 .await
                 .unwrap(),
             SignupOutcome::SignedUp,
