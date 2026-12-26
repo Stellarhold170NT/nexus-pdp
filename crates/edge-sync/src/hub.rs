@@ -180,8 +180,8 @@ impl GateSet {
 }
 
 /// The inputs of the hub pipeline (CONTRACT §7.3): the identity bundle,
-/// the control-plane address, and the local surfaces the pipeline
-/// reports on.
+/// the control-plane address, the local surfaces the pipeline reports
+/// on, and the data-feed grant slot the signup publishes into.
 #[derive(Clone)]
 pub struct HubPipelineConfig {
     /// The bundle inside `PDP_API_KEY`.
@@ -205,6 +205,11 @@ pub struct HubPipelineConfig {
     /// The FRESH marker time the volume holds, in wall-clock millis;
     /// `None` when the volume holds none.
     pub fresh_at_millis: Option<i64>,
+    /// The slot the signup publishes the data-feed grant into (the issued
+    /// credentials and the provisioned consumers the feed dials under);
+    /// `None` where the feed is not driven (the unit tests).
+    pub feed_grant_slot:
+        Option<tokio::sync::watch::Sender<Option<std::sync::Arc<crate::signup::FeedGrant>>>>,
 }
 
 /// A conservative default for the leafz poll when the inventory leaves it
@@ -299,8 +304,11 @@ pub async fn run_signup_phase(config: &HubPipelineConfig) -> Result<SignupPhase,
     }
     let client = SignupClient::new(&config.bundle);
     match client.signup_in(Some(&config.data_dir)).await? {
-        SignupOutcome::SignedUp => {
+        SignupOutcome::SignedUp { feed } => {
             tracing::info!("the hub accepted the signup");
+            if let (Some(feed), Some(slot)) = (feed, config.feed_grant_slot.as_ref()) {
+                let _ = slot.send(Some(feed));
+            }
             let record = SignupRecord {
                 environment: config.bundle.env_hex()?,
                 account: config.bundle.account_pub.clone(),
@@ -711,6 +719,7 @@ mod tests {
             max_stale: None,
             served: None,
             fresh_at_millis: None,
+            feed_grant_slot: None,
         });
         // No signup record on the volume: the five conditions refuse.
         let phase = run_signup_phase(&config).await.unwrap();
@@ -736,6 +745,7 @@ mod tests {
             max_stale: None,
             served: None,
             fresh_at_millis: None,
+            feed_grant_slot: None,
         });
         // A signup record for the bundle's identity: the volume qualifies
         // once the ACTIVE and FRESH state is reported by the wiring.
@@ -797,6 +807,7 @@ mod tests {
             max_stale: None,
             served: None,
             fresh_at_millis: None,
+            feed_grant_slot: None,
         };
         let phase = run_signup_phase(&config).await.unwrap();
         match phase {
@@ -865,6 +876,7 @@ mod tests {
             max_stale: None,
             served: None,
             fresh_at_millis: None,
+            feed_grant_slot: None,
         };
         let reporter = Arc::new(RecordingReporter::default());
         let task_reporter = Arc::clone(&reporter);
@@ -940,6 +952,7 @@ mod tests {
             max_stale: Some(Duration::from_secs(120)),
             served: None,
             fresh_at_millis: None,
+            feed_grant_slot: None,
         });
         // The volume qualifies for the offline serve, but the FRESH time is
         // past the stale limit: CONTRACT §7.3 — not_ready, the port never
@@ -982,6 +995,7 @@ mod tests {
             max_stale: None,
             served: None,
             fresh_at_millis: None,
+            feed_grant_slot: None,
         });
         let record = SignupRecord {
             environment: config.bundle.env_hex().unwrap(),

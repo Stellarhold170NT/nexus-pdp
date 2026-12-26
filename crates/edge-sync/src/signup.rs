@@ -86,6 +86,12 @@ pub const SIGNUP_SUBJECT_PREFIX: &str = "opal.signup.";
 /// The reply-subscription prefix of the NATS request the signup publishes.
 const REPLY_INBOX_PREFIX: &str = "_INBOX.";
 
+/// The subject prefix the hub's WAL data rides (`opal.wal.`): the
+/// issued feed JWT names the environment's exact subject, and the hub's
+/// `OPAL_WAL` stream stores the same subjects (the live capture of the
+/// reference edge's issued credentials and stream config, 2026-12-26).
+pub const WAL_SUBJECT_PREFIX: &str = "opal.wal.";
+
 /// The status a protocol-level refusal maps onto: the hub rejected the
 /// exchange before any status document existed, which is a credential
 /// rejection (`-ERR 'Authorization Violation'` and friends).
@@ -174,10 +180,7 @@ pub(crate) enum SignupTransport {
 /// data feed classifies its dial the same way.
 pub(crate) fn signup_transport(nats_url: &str) -> SignupTransport {
     for (prefix, transport) in [
-        (
-            "wss://",
-            SignupTransport::WebSocketTls,
-        ),
+        ("wss://", SignupTransport::WebSocketTls),
         (
             "ws://",
             SignupTransport::Unsupported {
@@ -282,11 +285,29 @@ fn tcp_reason(kind: std::io::ErrorKind) -> &'static str {
     }
 }
 
+/// The data-feed grant a successful signup reply hands out: the issued
+/// NATS user JWT (the credentials the hub provisions the data plane
+/// under — the feed dials with it, not the bootstrap user), the edge
+/// seed that pairs with it (the identity the proof signed), and the
+/// provisioned source consumers' names (the live hub names them
+/// `wal-source-<env>-<edge>`, `kv-source-…`, `data-source-…`; the WAL
+/// consumer is the data feed's durable binding).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedGrant {
+    pub user_jwt: String,
+    pub user_seed: String,
+    pub consumers: Vec<String>,
+}
+
 /// How the signup round trip ended (CONTRACT §7.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignupOutcome {
-    /// The hub accepted the signup.
-    SignedUp,
+    /// The hub accepted the signup, handing out the feed grant when the
+    /// reply carried the issued credentials (the live hub's success
+    /// reply always does; the legacy 2xx status reply never did).
+    SignedUp {
+        feed: Option<std::sync::Arc<FeedGrant>>,
+    },
     /// The hub answered but did not accept: reachable, refused. The start
     /// removes the signup record and retries with the reconnect backoff
     /// (CONTRACT §7.3, §7.4).
@@ -310,7 +331,7 @@ impl SignupOutcome {
     pub fn reached_hub(&self) -> bool {
         matches!(
             self,
-            SignupOutcome::SignedUp | SignupOutcome::Refused { .. }
+            SignupOutcome::SignedUp { .. } | SignupOutcome::Refused { .. }
         )
     }
 }
@@ -473,6 +494,29 @@ fn ephemeral_identity() -> Result<SignupIdentity, SyncError> {
     })
 }
 
+/// The per-edge instance suffix the feed binding derives from: the
+/// hostname's alphanumeric characters, trimmed to twelve (the shape the
+/// live edge logs as its instance id). A host that names nothing yields
+/// the static `edge`.
+#[must_use]
+pub fn instance_suffix() -> String {
+    let raw = std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|text| text.trim().to_string())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_default();
+    let filtered: String = raw
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(12)
+        .collect();
+    if filtered.is_empty() {
+        "edge".into()
+    } else {
+        filtered
+    }
+}
+
 /// The per-attempt request id: 16 random bytes, base64url without
 /// padding (22 characters, the captured shape).
 fn request_id_token() -> String {
@@ -490,14 +534,13 @@ fn holder_token() -> String {
 /// The lowercase hex SHA-256 of `bytes`.
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;
-    sha2::Sha256::digest(bytes).iter().fold(
-        String::with_capacity(64),
-        |mut text, byte| {
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut text, byte| {
             use std::fmt::Write as _;
             let _ = write!(text, "{byte:02x}");
             text
-        },
-    )
+        })
 }
 
 /// The proof text the signup request carries: `v1.<unix_secs>.<sig>`,
@@ -629,11 +672,9 @@ impl SignupClient {
         data_dir: Option<&std::path::Path>,
     ) -> Result<SignupOutcome, SyncError> {
         match signup_transport(&self.bundle.nats_url) {
-            SignupTransport::Unsupported { scheme } => {
-                Ok(SignupOutcome::Unsupported {
-                    reason: unsupported_reason(&scheme),
-                })
-            }
+            SignupTransport::Unsupported { scheme } => Ok(SignupOutcome::Unsupported {
+                reason: unsupported_reason(&scheme),
+            }),
             transport => {
                 let address = HubAddress::from_nats_url(&self.bundle.nats_url)?;
                 let jwt = self.bundle.bootstrap_user_jwt();
@@ -654,18 +695,25 @@ impl SignupClient {
                 let exchange = async {
                     let mut wire = Wire::connect(&nats_url, &address, transport).await?;
                     ExchangeStage::AwaitingGreeting.store(exchange_stage.as_ref());
-                    exchange(&mut wire, &subject, jwt, &seed, &identity, exchange_stage.as_ref())
-                        .await
+                    exchange(
+                        &mut wire,
+                        &subject,
+                        jwt,
+                        &seed,
+                        &identity,
+                        exchange_stage.as_ref(),
+                    )
+                    .await
                 };
                 tokio::time::timeout(self.request_timeout, exchange)
                     .await
                     .map_err(|_| {
                         let stage = ExchangeStage::recorded(&stage);
-                        SyncError::Hub(stage.silence_report(
-                            &subject_for_report,
-                            self.request_timeout,
-                        ))
-                    })?            }
+                        SyncError::Hub(
+                            stage.silence_report(&subject_for_report, self.request_timeout),
+                        )
+                    })?
+            }
         }
     }
 }
@@ -817,7 +865,9 @@ pub(crate) fn nonce_connect_document(jwt: &str, tls_required: bool, sig: &str) -
 pub(crate) fn nonce_signature(seed: &str, nonce: &str) -> Result<String, SyncError> {
     use base64::Engine as _;
     let pair = nkeys::KeyPair::from_seed(seed).map_err(|e| {
-        SyncError::Hub(format!("the bootstrap NKEY seed is unusable for the nonce proof: {e}"))
+        SyncError::Hub(format!(
+            "the bootstrap NKEY seed is unusable for the nonce proof: {e}"
+        ))
     })?;
     let sig = pair
         .sign(nonce.as_bytes())
@@ -846,29 +896,48 @@ pub(crate) fn greeting_connect(
     }
 }
 
-/// A unique reply subscription per call: `_INBOX.<hex>`, built from the
+/// The unique reply subscription per call: `_INBOX.<hex>`, built from the
 /// process id, the clock, and a call counter (the inbox is public on the
 /// wire; only uniqueness matters). The plain-path shape; a JWT with NATS
 /// permissions rides its allowed inbox namespace instead
-/// ([`allowed_subjects`]).
-fn reply_inbox() -> String {
+/// ([`inbox_prefix`]).
+pub(crate) fn reply_inbox() -> String {
     format!("{REPLY_INBOX_PREFIX}{}", inbox_suffix())
 }
 
+/// The exact WAL data subject the JWT's NATS permissions name, when the
+/// subscribe allow-list carries one (`opal.wal.<env>` — the live hub
+/// grants the data feed's subject verbatim). `None` for a JWT without
+/// that entry.
+#[must_use]
+pub fn permitted_wal_subject(jwt: &str) -> Option<String> {
+    use base64::Engine as _;
+    let segment = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(segment)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(segment))
+        .ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    payload
+        .get("nats")?
+        .get("sub")?
+        .get("allow")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .find(|subject| subject.starts_with(WAL_SUBJECT_PREFIX))
+        .map(str::to_string)
+}
+
 /// The unique suffix of a reply inbox: process id, clock, call counter.
-fn inbox_suffix() -> String {
+pub(crate) fn inbox_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    format!(
-        "{REPLY_INBOX_PREFIX}{:08x}{:016x}{:04x}",
-        std::process::id(),
-        nanos,
-        call
-    )
+    format!("{:08x}{:016x}{:04x}", std::process::id(), nanos, call)
 }
 
 /// One live signup wire: the plain NATS exchange rides raw TCP; the same
@@ -944,7 +1013,11 @@ impl Wire {
         match self {
             Wire::Plain(reader) => wire_line(reader).await,
             Wire::Ws(ws) => {
-                let WsWire { stream, buf, closed } = &mut **ws;
+                let WsWire {
+                    stream,
+                    buf,
+                    closed,
+                } = &mut **ws;
                 loop {
                     if let Some(position) = buf.iter().position(|byte| *byte == b'\n') {
                         let mut line = buf.drain(..=position).collect::<Vec<u8>>();
@@ -984,7 +1057,11 @@ impl Wire {
                 Ok(payload)
             }
             Wire::Ws(ws) => {
-                let WsWire { stream, buf, closed } = &mut **ws;
+                let WsWire {
+                    stream,
+                    buf,
+                    closed,
+                } = &mut **ws;
                 while buf.len() < size {
                     if !next_frame_bytes(stream, buf, closed).await? {
                         return Err(SyncError::Hub(format!(
@@ -1055,7 +1132,9 @@ async fn next_frame_bytes(
                 return Ok(false);
             }
             Some(Err(error)) => {
-                return Err(SyncError::Hub(format!("the hub signup wire failed: {error}")));
+                return Err(SyncError::Hub(format!(
+                    "the hub signup wire failed: {error}"
+                )));
             }
         }
     }
@@ -1130,8 +1209,12 @@ async fn exchange(
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
     )?;
-    let payload =
-        signup_request_body(&identity.public_key, &request_id, &next_holder_token, &proof);
+    let payload = signup_request_body(
+        &identity.public_key,
+        &request_id,
+        &next_holder_token,
+        &proof,
+    );
     let request = format!(
         "CONNECT {connect}\r\nSUB {inbox} 1\r\nPUB {subject} {inbox} {len}\r\n{payload}\r\nPING\r\n",
         len = payload.len(),
@@ -1159,10 +1242,10 @@ async fn exchange(
             continue;
         }
         if let Some(rest) = line.strip_prefix("HMSG ") {
-            return reply_with_headers(rest, wire).await;
+            return reply_with_headers(rest, wire, &identity.seed).await;
         }
         if let Some(rest) = line.strip_prefix("MSG ") {
-            return reply_message(rest, wire).await;
+            return reply_message(rest, wire, &identity.seed).await;
         }
         // Anything else (a re-sent INFO, +OK) is not a reply: keep
         // waiting within the exchange budget.
@@ -1170,7 +1253,9 @@ async fn exchange(
 }
 
 /// Reads one CRLF-terminated protocol line; `None` means the peer closed.
-pub(crate) async fn wire_line(reader: &mut BufReader<TcpStream>) -> Result<Option<String>, SyncError> {
+pub(crate) async fn wire_line(
+    reader: &mut BufReader<TcpStream>,
+) -> Result<Option<String>, SyncError> {
     let mut line = Vec::new();
     let read = reader
         .read_until(b'\n', &mut line)
@@ -1240,10 +1325,11 @@ pub(crate) fn parse_greeting(line: &str) -> Result<ServerGreeting, SyncError> {
 async fn reply_message(
     rest: &str,
     wire: &mut Wire,
+    seed: &str,
 ) -> Result<SignupOutcome, SyncError> {
     let size = reply_size(rest, "MSG")?;
     let payload = read_reply_payload(wire, size).await?;
-    classify_status_document(&payload)
+    classify_status_document(&payload, seed)
 }
 
 /// Classifies a `HMSG` reply: a `Nats-Status` header names the refusal
@@ -1256,6 +1342,7 @@ async fn reply_message(
 async fn reply_with_headers(
     rest: &str,
     wire: &mut Wire,
+    seed: &str,
 ) -> Result<SignupOutcome, SyncError> {
     let mut tokens = rest.split_whitespace().collect::<Vec<_>>();
     if tokens.len() < 2 {
@@ -1287,7 +1374,7 @@ async fn reply_with_headers(
     if let Some(status) = nats_status_header(headers) {
         return Ok(SignupOutcome::Refused { status });
     }
-    classify_status_document(payload)
+    classify_status_document(payload, seed)
 }
 
 /// The size token of a `MSG`/`HMSG` reply line (the last one).
@@ -1345,7 +1432,7 @@ fn nats_status_header(headers: &str) -> Option<u16> {
 /// Returns [`SyncError::Hub`] when the reply carries no interpretable
 /// document — an answer the signup cannot interpret is fail-closed,
 /// never a signup.
-fn classify_status_document(payload: &str) -> Result<SignupOutcome, SyncError> {
+fn classify_status_document(payload: &str, seed: &str) -> Result<SignupOutcome, SyncError> {
     let trimmed = payload.trim();
     let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
         return Err(SyncError::Hub(format!(
@@ -1360,16 +1447,19 @@ fn classify_status_document(payload: &str) -> Result<SignupOutcome, SyncError> {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
             let consumers = value.get("consumers");
-            if issued.is_empty()
-                || matches!(consumers, None | Some(serde_json::Value::Null))
-            {
+            if issued.is_empty() || matches!(consumers, None | Some(serde_json::Value::Null)) {
                 return Err(SyncError::Hub(
                     "the hub signup reply claims success without the issued user JWT and the \
                      provisioned consumers"
                         .into(),
                 ));
             }
-            Ok(SignupOutcome::SignedUp)
+            let feed = std::sync::Arc::new(FeedGrant {
+                user_jwt: issued.to_string(),
+                user_seed: seed.to_string(),
+                consumers: consumer_names(consumers.expect("checked non-null above")),
+            });
+            Ok(SignupOutcome::SignedUp { feed: Some(feed) })
         }
         Some(serde_json::Value::Bool(false)) => {
             let code = value
@@ -1414,9 +1504,25 @@ fn legacy_status_document(
         )));
     };
     if (200..300).contains(&status) {
-        Ok(SignupOutcome::SignedUp)
+        Ok(SignupOutcome::SignedUp { feed: None })
     } else {
         Ok(SignupOutcome::Refused { status })
+    }
+}
+
+/// The consumer names the reply's `consumers` field carries: an array of
+/// names, or an object keyed by name (the two shapes the live hub and
+/// the captured documents use). Anything else is no names — the feed
+/// then falls back to the derived naming.
+fn consumer_names(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_string))
+            .collect(),
+        serde_json::Value::Object(map) => map.keys().cloned().collect(),
+        serde_json::Value::String(name) => vec![name.clone()],
+        _ => Vec::new(),
     }
 }
 
@@ -1714,8 +1820,7 @@ mod tests {
                             "{}",
                             lines[2]
                         );
-                        let envelope: serde_json::Value =
-                            serde_json::from_str(&lines[3]).unwrap();
+                        let envelope: serde_json::Value = serde_json::from_str(&lines[3]).unwrap();
                         assert_eq!(envelope["user_pub"].as_str().map(str::len), Some(56));
                         assert_eq!(envelope["version"], env!("CARGO_PKG_VERSION"));
                         assert_eq!(envelope["surrealdb_version"], "4.0.1");
@@ -1741,7 +1846,10 @@ mod tests {
             }
         });
         let client = SignupClient::new(&bundle);
-        assert_eq!(client.signup().await.unwrap(), SignupOutcome::SignedUp);
+        assert_eq!(
+            client.signup().await.unwrap(),
+            SignupOutcome::SignedUp { feed: None }
+        );
         server.await.unwrap();
     }
 
@@ -1829,7 +1937,7 @@ mod tests {
     fn a_structured_failure_reply_is_a_refusal() {
         let document = r#"{"config":null,"consumers":null,"error_code":"INVALID_USER_PUB","error_message":"malformed signup request payload","success":false}"#;
         assert_eq!(
-            classify_status_document(document).unwrap(),
+            classify_status_document(document, "").unwrap(),
             SignupOutcome::Refused {
                 status: SIGNUP_REFUSAL_STATUS
             }
@@ -1838,23 +1946,29 @@ mod tests {
 
     #[test]
     fn a_success_reply_without_its_provisions_is_fail_closed() {
-        assert!(classify_status_document(r#"{"success":true,"consumers":{}}"#).is_err());
-        assert!(classify_status_document(r#"{"success":true,"user_jwt":"x.y.z"}"#).is_err());
-        assert_eq!(
-            classify_status_document(r#"{"success":true,"user_jwt":"x.y.z","consumers":{"a":{}}}"#)
-                .unwrap(),
-            SignupOutcome::SignedUp
-        );
+        assert!(classify_status_document(r#"{"success":true,"consumers":{}}"#, "").is_err());
+        assert!(classify_status_document(r#"{"success":true,"user_jwt":"x.y.z"}"#, "").is_err());
+        let granted = classify_status_document(
+            r#"{"success":true,"user_jwt":"x.y.z","consumers":{"a":{}}}"#,
+            "SUACBDFERG1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890AB",
+        )
+        .unwrap();
+        let SignupOutcome::SignedUp { feed } = granted else {
+            panic!("a success reply with provisions is a signup")
+        };
+        let feed = feed.expect("a success reply carries the feed grant");
+        assert_eq!(feed.user_jwt, "x.y.z");
+        assert_eq!(feed.consumers, vec!["a".to_string()]);
     }
 
     #[test]
     fn legacy_status_documents_keep_their_split() {
         assert_eq!(
-            classify_status_document("{\"status\":200}").unwrap(),
-            SignupOutcome::SignedUp
+            classify_status_document("{\"status\":200}", "").unwrap(),
+            SignupOutcome::SignedUp { feed: None }
         );
         assert_eq!(
-            classify_status_document("{\"status\":404}").unwrap(),
+            classify_status_document("{\"status\":404}", "").unwrap(),
             SignupOutcome::Refused { status: 404 }
         );
     }
@@ -2013,7 +2127,10 @@ mod tests {
         let budget = Duration::from_secs(5);
         let subject = format!("{SIGNUP_SUBJECT_PREFIX}userpub");
         let dialing = ExchangeStage::Dialing.silence_report(&subject, budget);
-        assert!(dialing.contains("connection was never accepted"), "{dialing}");
+        assert!(
+            dialing.contains("connection was never accepted"),
+            "{dialing}"
+        );
         let greeting = ExchangeStage::AwaitingGreeting.silence_report(&subject, budget);
         assert!(greeting.contains("no INFO greeting"), "{greeting}");
         let publish = ExchangeStage::PublishingRequest.silence_report(&subject, budget);
@@ -2179,7 +2296,10 @@ mod tests {
             .await;
         });
         let client = SignupClient::new(&bundle);
-        assert_eq!(client.signup().await.unwrap(), SignupOutcome::SignedUp);
+        assert_eq!(
+            client.signup().await.unwrap(),
+            SignupOutcome::SignedUp { feed: None }
+        );
         server.await.unwrap();
     }
 
@@ -2239,8 +2359,14 @@ mod tests {
                 "{url} rides the WebSocket-TLS transport"
             );
         }
-        assert_eq!(signup_transport("nats://hub.example.com:4222"), SignupTransport::Plain);
-        assert_eq!(signup_transport("hub.example.com:4222"), SignupTransport::Plain);
+        assert_eq!(
+            signup_transport("nats://hub.example.com:4222"),
+            SignupTransport::Plain
+        );
+        assert_eq!(
+            signup_transport("hub.example.com:4222"),
+            SignupTransport::Plain
+        );
         assert_eq!(
             signup_transport("tls://hub.example.com:4222"),
             SignupTransport::Unsupported {
@@ -2284,7 +2410,10 @@ mod tests {
             websocket_url("wss://control-plane.permit.io:443/nats?x=1"),
             "wss://control-plane.permit.io:443/nats?x=1"
         );
-        assert_eq!(websocket_url("nats://hub.example.com:4222"), "nats://hub.example.com:4222");
+        assert_eq!(
+            websocket_url("nats://hub.example.com:4222"),
+            "nats://hub.example.com:4222"
+        );
     }
 
     /// Serves one signup exchange over WebSocket data frames: sends the
@@ -2375,8 +2504,7 @@ mod tests {
                         let envelope: serde_json::Value =
                             serde_json::from_str(ops.next().unwrap()).unwrap();
                         assert_eq!(
-                            envelope["user_pub"],
-                            expected_pub,
+                            envelope["user_pub"], expected_pub,
                             "the edge's own identity rides the envelope"
                         );
                         assert!(envelope["user_pub_proof"]
@@ -2392,7 +2520,9 @@ mod tests {
         // The client side of the local exchange: a plaintext WebSocket
         // (the TLS wrap is the connector's, exercised by the live smoke)
         // feeding the same wire the signup runs.
-        let request = format!("ws://127.0.0.1:{port}/").into_client_request().unwrap();
+        let request = format!("ws://127.0.0.1:{port}/")
+            .into_client_request()
+            .unwrap();
         let socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let (ws, _) = tokio_tungstenite::client_async(request, MaybeTlsStream::Plain(socket))
             .await
@@ -2413,7 +2543,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            SignupOutcome::SignedUp,
+            SignupOutcome::SignedUp { feed: None },
             "the status document answers the signup over the frames"
         );
         server.await.unwrap();
@@ -2437,9 +2567,11 @@ mod tests {
 
     #[test]
     fn the_greeting_tls_flag_is_parsed_from_the_info() {
-        assert!(parse_greeting("INFO {\"server_id\":\"NTEST\",\"tls_required\":true}")
-            .unwrap()
-            .tls_required);
+        assert!(
+            parse_greeting("INFO {\"server_id\":\"NTEST\",\"tls_required\":true}")
+                .unwrap()
+                .tls_required
+        );
         assert!(
             !parse_greeting("INFO {\"server_id\":\"NTEST\",\"tls_required\":false}")
                 .unwrap()
@@ -2448,10 +2580,12 @@ mod tests {
         let greeting = parse_greeting("INFO {\"server_id\":\"NTEST\"}").unwrap();
         assert!(!greeting.tls_required);
         assert!(greeting.nonce.is_none(), "no nonce means no challenge");
-        let greeting =
-            parse_greeting("INFO {\"server_id\":\"NTEST\",\"nonce\":\"QUJD\"}").unwrap();
+        let greeting = parse_greeting("INFO {\"server_id\":\"NTEST\",\"nonce\":\"QUJD\"}").unwrap();
         assert_eq!(greeting.nonce.as_deref(), Some("QUJD"));
-        assert!(parse_greeting("+OK").is_err(), "a non-INFO first line is named");
+        assert!(
+            parse_greeting("+OK").is_err(),
+            "a non-INFO first line is named"
+        );
     }
 
     #[tokio::test]
@@ -2526,15 +2660,15 @@ mod tests {
     #[test]
     fn a_status_document_classifies_by_its_status() {
         assert_eq!(
-            classify_status_document("{\"status\":200}").unwrap(),
-            SignupOutcome::SignedUp
+            classify_status_document("{\"status\":200}", "").unwrap(),
+            SignupOutcome::SignedUp { feed: None }
         );
         assert_eq!(
-            classify_status_document("{\"status\":404,\"error\":\"no route\"}").unwrap(),
+            classify_status_document("{\"status\":404,\"error\":\"no route\"}", "").unwrap(),
             SignupOutcome::Refused { status: 404 }
         );
-        assert!(classify_status_document("not json").is_err());
-        assert!(classify_status_document("{\"ok\":true}").is_err());
+        assert!(classify_status_document("not json", "").is_err());
+        assert!(classify_status_document("{\"ok\":true}", "").is_err());
     }
 
     /// The live round trip against the real control plane; runs only when
