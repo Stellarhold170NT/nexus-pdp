@@ -218,9 +218,9 @@ impl HubChangeSource {
             return;
         }
         let kv_frame = subject.starts_with(crate::kv_snapshot::KV_SUBJECT_PREFIX)
-            || self.kv_deliver_subjects.iter().any(|kv| kv == &subject);
+            || self.kv_deliver_subjects.iter().any(|kv| kv == subject);
         if kv_frame {
-            let Some(entry) = decode_kv_entry(&subject, reply, headers, payload) else {
+            let Some(entry) = decode_kv_entry(subject, reply, headers, payload) else {
                 tracing::warn!(
                     subject = %subject,
                     bytes = payload.len(),
