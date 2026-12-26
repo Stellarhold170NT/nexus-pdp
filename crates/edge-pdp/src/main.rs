@@ -833,6 +833,7 @@ fn supervisor_options(config: &Config) -> SupervisorOptions {
 }
 
 async fn run(config: Config, options: RunOptions) -> ExitCode {
+    let started = std::time::Instant::now();
     let state = Arc::new(HealthState::new(config.offline.max_stale));
 
     let (signal_tx, signal_rx) = watch::channel(false);
@@ -957,20 +958,17 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         stop_rx.clone(),
         gate_rx,
         readiness_deadline,
+        started,
     )
     .await
     {
         ColdStart::Terminated => {
             return cold_start_shutdown(&state, handles, ExitCode::SUCCESS).await;
         }
-        ColdStart::HubStopped => {
-            return cold_start_shutdown(&state, handles, ExitCode::from(1)).await;
-        }
-        ColdStart::DeadlineElapsed => {
-            tracing::error!(
-                deadline_secs = readiness_deadline.as_secs(),
-                "the startup readiness deadline elapsed without the cold-start gate opening"
-            );
+        // Both stop conditions log their cause at the decision site (the
+        // hub stop through the reporter, the deadline in the wait) and
+        // exit with code 1 (CONTRACT §7.3, §7.4).
+        ColdStart::HubStopped | ColdStart::DeadlineElapsed => {
             return cold_start_shutdown(&state, handles, ExitCode::from(1)).await;
         }
         ColdStart::Ready => {}
@@ -1472,19 +1470,35 @@ enum ColdStart {
 }
 
 /// Waits for the cold-start gate to open, a termination signal, a hub
-/// stop, or the startup readiness deadline, whichever comes first.
+/// stop, or the startup readiness deadline, whichever comes first. A
+/// gate that opens reports the readiness evidence once — the elapsed
+/// boot time — and a deadline that elapses logs its error here, at the
+/// decision site.
 async fn wait_for_cold_start(
     state: &HealthState,
     signal_rx: watch::Receiver<bool>,
     stop_rx: watch::Receiver<bool>,
     gate_rx: watch::Receiver<GateSet>,
     deadline: Duration,
+    started: std::time::Instant,
 ) -> ColdStart {
     tokio::select! {
         () = signal_wait(signal_rx) => ColdStart::Terminated,
         () = stop_wait(stop_rx) => ColdStart::HubStopped,
         up = wait_for_gate(state, gate_rx, deadline) => {
-            if up { ColdStart::Ready } else { ColdStart::DeadlineElapsed }
+            if up {
+                tracing::info!(
+                    elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "the cold-start gate opened: every gating component reports up"
+                );
+                ColdStart::Ready
+            } else {
+                tracing::error!(
+                    deadline_secs = deadline.as_secs(),
+                    "the startup readiness deadline elapsed without the cold-start gate opening"
+                );
+                ColdStart::DeadlineElapsed
+            }
         }
     }
 }
@@ -1691,7 +1705,8 @@ mod tests {
                 signal_rx,
                 watch::channel(false).1,
                 watch::channel(GateSet::Online).1,
-                Duration::from_secs(5)
+                Duration::from_secs(5),
+                std::time::Instant::now()
             )
             .await,
             ColdStart::Terminated
@@ -1707,7 +1722,8 @@ mod tests {
                 watch::channel(false).1,
                 watch::channel(false).1,
                 watch::channel(GateSet::Online).1,
-                Duration::from_millis(50)
+                Duration::from_millis(50),
+                std::time::Instant::now()
             )
             .await,
             ColdStart::DeadlineElapsed
@@ -1725,7 +1741,8 @@ mod tests {
                 watch::channel(false).1,
                 stop_rx,
                 watch::channel(GateSet::Online).1,
-                Duration::from_secs(5)
+                Duration::from_secs(5),
+                std::time::Instant::now()
             )
             .await,
             ColdStart::HubStopped

@@ -170,6 +170,15 @@ mod tests {
             .unwrap()
             .port()
     }
+
+    /// The port lifecycle of the loopback tests: one holder at a time.
+    /// The ports are drawn by binding and releasing a listener, so a
+    /// sibling redraw-loop can rebind a port this test just released in
+    /// the instant between the close and the refusal probe — the kernel
+    /// hands the just-freed ephemeral port out first. Holding the
+    /// lifecycle across boot, close, and probe keeps the sibling draws
+    /// out of that window.
+    static PORT_LIFECYCLE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     /// One plain HTTP/1.1 request over a fresh connection; the server
     /// closes the connection (`Connection: close`), so the read runs to
     /// the end.
@@ -229,6 +238,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_loopback_servers_bind_loopback_only() {
+        let _ports = PORT_LIFECYCLE.lock().await;
         let (state, mut handles) = booted(&[]).await;
         assert_eq!(handles.query_addr.ip().to_string(), "127.0.0.1");
         assert_eq!(handles.bundle_addr.ip().to_string(), "127.0.0.1");
@@ -243,6 +253,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_query_loopback_serves_the_store_under_its_token_gate() {
+        let _ports = PORT_LIFECYCLE.lock().await;
         let (_state, mut handles) = booted(&[("EDGE_QUERY_LOOPBACK_TOKEN", "loopback-token")]).await;
         // Without the bearer the loopback fails closed (CONTRACT §1).
         let (status, _) = call(
@@ -270,6 +281,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_bundle_loopback_answers_until_a_bundle_is_published() {
+        let _ports = PORT_LIFECYCLE.lock().await;
         let (_state, mut handles) = booted(&[]).await;
         let (status, body) = call(handles.bundle_addr.port(), "GET", "/bundle", None, "").await;
         assert_eq!(status, 404);
@@ -279,6 +291,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_close_signal_shuts_both_servers_down() {
+        let _ports = PORT_LIFECYCLE.lock().await;
         let (_state, mut handles) = booted(&[]).await;
         let query_port = handles.query_addr.port();
         let bundle_port = handles.bundle_addr.port();

@@ -42,6 +42,15 @@ pub const DATA_SUBJECT_PREFIX: &str = "opal.data.";
 /// probe window applies here too, so a silent hub never hangs the boot.
 const FEED_TIMEOUT: std::time::Duration = crate::signup::HUB_PROBE_TIMEOUT;
 
+/// The quiet budget of a connected feed: the hub's fact-pack (the
+/// snapshot the ingest applies) should begin arriving once the data
+/// subscription is up, and a subscription that stays empty past this
+/// budget is the distinct no-data error — not a silent success, and not
+/// a connection failure. The budget pins the live-hub observation the
+/// boot smoke made: the signup accepted, the leaf linked, and the data
+/// subject still carried nothing after 50 seconds.
+pub const FEED_QUIET_BUDGET: std::time::Duration = std::time::Duration::from_secs(50);
+
 /// The hub data feed as one change source. The buffer holds the
 /// transactions the subscription delivered, ordered by position; the
 /// ingest pipeline fetches out of it from the applied position on.
@@ -96,12 +105,40 @@ impl HubChangeSource {
         .await
         .map_err(|_| SyncError::Hub("the hub data feed did not answer within the budget".into()))??;
 
+        tracing::info!("the hub data feed connected");
+
         let source = std::sync::Arc::new(Self {
             inner: Mutex::new(FeedBuffer::default()),
         });
         let reader_source = std::sync::Arc::clone(&source);
         tokio::spawn(async move {
             read_feed(connect, reader_source).await;
+        });
+        // The quiet monitor: one distinct error when the connected
+        // subscription delivers nothing within the quiet budget. It exits
+        // at the first data frame; a late delivery after the error still
+        // ingests through the reader, so the line never fakes a failure
+        // the feed recovered from.
+        let quiet_monitor_source = std::sync::Arc::clone(&source);
+        tokio::spawn(async move {
+            let connected_at = Instant::now();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let last_live = quiet_monitor_source.last_live();
+                if last_live.is_some() {
+                    return;
+                }
+                if let Some(quiet_for) = feed_silence(None, connected_at, FEED_QUIET_BUDGET) {
+                    tracing::error!(
+                        quiet_for_secs = quiet_for.as_secs(),
+                        budget_secs = FEED_QUIET_BUDGET.as_secs(),
+                        "the hub published nothing on the data feed within the quiet budget: \
+                         the signed-up data subscription delivered no transaction, so no \
+                         snapshot can ingest"
+                    );
+                    return;
+                }
+            }
         });
         Ok(source)
     }
@@ -181,6 +218,24 @@ async fn subscribe(wire: &mut Wire, subject: &str, jwt: &str, seed: &str) -> Res
         .await
         .map_err(|e| SyncError::Hub(format!("the hub data feed subscription failed: {e}")))?;
     Ok(())
+}
+
+/// The quiet-budget decision of one quiet-monitor tick: `Some(quiet_for)`
+/// when no data frame was ever delivered and the connected feed has been
+/// quiet past `budget`, `None` while the budget still runs or data
+/// arrived. The connected moment anchors the budget, so a slow first
+/// delivery is not a false error.
+#[must_use]
+fn feed_silence(
+    last_live: Option<Instant>,
+    connected_at: Instant,
+    budget: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if last_live.is_some() {
+        return None;
+    }
+    let quiet_for = connected_at.elapsed();
+    (quiet_for >= budget).then_some(quiet_for)
 }
 
 /// The reader of one feed connection: frames until the peer closes. The
@@ -320,6 +375,28 @@ mod tests {
         server.await.unwrap();
         // The reader ends with the closed wire; the buffer stays empty.
         assert_eq!(source.newest().await.unwrap(), None);
+    }
+
+    #[test]
+    fn the_quiet_budget_errors_only_past_the_budget_with_no_data() {
+        // A connected feed that delivered nothing past the budget: the
+        // error condition, with the quiet time it reports.
+        let connected_at = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(51))
+            .unwrap();
+        let quiet = feed_silence(None, connected_at, FEED_QUIET_BUDGET)
+            .expect("a feed quiet past the budget is the error condition");
+        assert!(quiet >= FEED_QUIET_BUDGET);
+        // Data arrived: never the error, however long the feed runs.
+        assert_eq!(
+            feed_silence(Some(Instant::now()), connected_at, FEED_QUIET_BUDGET),
+            None
+        );
+        // Still inside the budget: no error yet.
+        let fresh = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(feed_silence(None, fresh, FEED_QUIET_BUDGET), None);
     }
 
     /// One transaction of one operation at `position`.
