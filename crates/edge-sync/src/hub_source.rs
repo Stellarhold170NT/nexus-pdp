@@ -259,7 +259,68 @@ impl ChangeSource for HubChangeSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signup::test_support::{NKEY_PUB, NKEY_SEED};
     use crate::types::{ChangeOperation, OperationAction, TransactionId};
+
+    /// The signed handshake of the feed: a hub greeting with an NKEY
+    /// nonce challenge is answered with the signed proof, and the data
+    /// subscription rides after it.
+    #[tokio::test]
+    async fn the_feed_handshake_answers_a_nonce_greeting_with_the_proof() {
+        use base64::Engine as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            br#"{"name":"bootstrap-deadbeef","sub":"UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR"}"#,
+        );
+        let raw = format!(
+            r#"{{"account_pub":"a","bootstrap_user_jwt":"{header}.{payload}.sig","bootstrap_user_seed":"{NKEY_SEED}","nats_url":"nats://127.0.0.1:{port}"}}"#
+        );
+        let bundle = crate::bundle::BootstrapCredsBundle::decode(
+            &base64::engine::general_purpose::STANDARD.encode(raw),
+        )
+        .unwrap();
+        let jwt = bundle.bootstrap_user_jwt().to_string();
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt as _;
+            use tokio::io::AsyncWriteExt as _;
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"INFO {\"server_id\":\"NTEST\",\"auth_required\":true,\"nonce\":\"QUJDREVGR0hJSg\"}\r\n")
+                .await
+                .unwrap();
+            // The CONNECT: the jwt field with the bundle JWT and the sig
+            // field with the proof; then the data SUB and the PING.
+            let mut connect = String::new();
+            reader.read_line(&mut connect).await.unwrap();
+            let document: serde_json::Value =
+                serde_json::from_str(connect["CONNECT ".len()..].trim()).unwrap();
+            assert_eq!(document["jwt"], jwt);
+            let sig = document["sig"].as_str().unwrap();
+            let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(sig)
+                .unwrap();
+            let pair = nkeys::KeyPair::from_public_key(NKEY_PUB).unwrap();
+            pair.verify(b"QUJDREVGR0hJSg", &raw)
+                .expect("the feed answers the nonce with its proof");
+            let mut sub = String::new();
+            reader.read_line(&mut sub).await.unwrap();
+            assert!(
+                sub.starts_with(&format!("SUB {DATA_SUBJECT_PREFIX}{}", "UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR")),
+                "{sub}"
+            );
+            let mut ping = String::new();
+            reader.read_line(&mut ping).await.unwrap();
+            assert_eq!(ping.trim(), "PING");
+        });
+        let source = HubChangeSource::connect(&bundle).await.unwrap();
+        server.await.unwrap();
+        // The reader ends with the closed wire; the buffer stays empty.
+        assert_eq!(source.newest().await.unwrap(), None);
+    }
 
     /// One transaction of one operation at `position`.
     fn tx(position: u64, record: &str) -> ChangeTransaction {
