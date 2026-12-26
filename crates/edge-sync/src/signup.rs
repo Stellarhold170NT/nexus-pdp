@@ -42,6 +42,16 @@
 //! bearer-token `auth_token` presentation cannot satisfy this auth (the
 //! hub's greeting names `auth_required` with a non-bearer user JWT).
 //!
+//! The hub's user JWT also carries NATS permissions that scope the
+//! subjects: the exchange must publish the signup request on the exact
+//! subject the JWT's publish allow-list names and subscribe the reply on
+//! the inbox namespace its subscribe allow-list names — the nats-server
+//! denies anything else with `Permissions Violation` (the live hub
+//! scopes both to the environment hex and denies the default `_INBOX.>`
+//! shape). A JWT without permissions keeps the derived shapes
+//! (`opal.signup.<the JWT's sub claim>`, `_INBOX.<unique>`), so plain
+//! NATS behavior is unchanged.
+//!
 //! Unreachable means (CONTRACT §7.3): the host name does not resolve, or
 //! no resolved address sends a byte before it is refused, reset, timed out
 //! after [`HUB_PROBE_TIMEOUT`], or closed. Any answer, including a
@@ -368,7 +378,9 @@ impl SignupClient {
 
 /// The signup request subject: `opal.signup.` + the JWT's `sub` claim —
 /// the user public key the hub provisions the NATS user and the source
-/// consumers under.
+/// consumers under. The derived shape for a JWT without NATS
+/// permissions; a permissions-bearing JWT (the real hub mints them per
+/// environment) rides its allowed subjects ([`allowed_subjects`]).
 ///
 /// # Errors
 /// Returns [`SyncError::Hub`] when the JWT carries no `sub` claim or one
@@ -409,6 +421,46 @@ pub(crate) fn jwt_sub_claim(jwt: &str) -> Result<String, SyncError> {
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| SyncError::Hub("the bootstrap JWT payload has no string 'sub' claim".into()))
+}
+
+/// The subjects the hub's NATS user permissions allow, when the
+/// bootstrap JWT carries them: the publish allow-list names the exact
+/// signup subject and the subscribe allow-list names the reply-inbox
+/// namespace (a subject prefix token ending in `.>`). The nats-server
+/// denies every subscription and publication outside these lists with
+/// `Permissions Violation`, so the real hub's exchange must ride exactly
+/// the subjects its user JWT names — the live hub scopes both to the
+/// environment hex (`opal.signup.<hex>`, `_INBOX_<hex>.>`) and denies
+/// the default `_INBOX.>` shape outright. A JWT without permissions (the
+/// plain self-hosted path) keeps the derived shapes.
+fn allowed_subjects(jwt: &str) -> Option<(String, String)> {
+    use base64::Engine as _;
+    let segment = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(segment)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(segment))
+        .ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let nats = payload.get("nats")?;
+    let subject = nats
+        .get("pub")?
+        .get("allow")?
+        .as_array()?
+        .first()?
+        .as_str()?
+        .to_string();
+    let inbox_prefix = nats
+        .get("sub")?
+        .get("allow")?
+        .as_array()?
+        .first()?
+        .as_str()?
+        .strip_suffix(".>")?
+        .to_string();
+    if subject.is_empty() || inbox_prefix.is_empty() {
+        return None;
+    }
+    Some((subject, inbox_prefix))
 }
 
 /// The `CONNECT` document the signup sends: the bootstrap user JWT rides
@@ -502,8 +554,15 @@ pub(crate) fn greeting_connect(
 
 /// A unique reply subscription per call: `_INBOX.<hex>`, built from the
 /// process id, the clock, and a call counter (the inbox is public on the
-/// wire; only uniqueness matters).
+/// wire; only uniqueness matters). The plain-path shape; a JWT with NATS
+/// permissions rides its allowed inbox namespace instead
+/// ([`allowed_subjects`]).
 fn reply_inbox() -> String {
+    format!("{REPLY_INBOX_PREFIX}{}", inbox_suffix())
+}
+
+/// The unique suffix of a reply inbox: process id, clock, call counter.
+fn inbox_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
@@ -750,9 +809,16 @@ async fn exchange(
     // publication with the inbox reply subject, and the PING. A greeting
     // with a nonce demands the signed proof; signing is a deterministic
     // local operation, so a seed that cannot sign ends the exchange in an
-    // error the boot reports, never a wrong request.
+    // error the boot reports, never a wrong request. The subjects ride
+    // the JWT's NATS permissions when it carries them: the server denies
+    // a subscription or publication outside its allow-list with
+    // `Permissions Violation`, so the real hub's exchange must use the
+    // subjects its user JWT names instead of the derived shapes.
     let connect = greeting_connect(jwt, seed, &greeting)?;
-    let inbox = reply_inbox();
+    let (subject, inbox) = match allowed_subjects(jwt) {
+        Some((subject, prefix)) => (subject, format!("{prefix}.{}", inbox_suffix())),
+        None => (subject.to_string(), reply_inbox()),
+    };
     let request = format!(
         "CONNECT {connect}\r\nSUB {inbox} 1\r\nPUB {subject} {inbox} {len}\r\n{payload}\r\nPING\r\n",
         len = jwt.len(),
@@ -1055,15 +1121,35 @@ mod tests {
     }
 
     fn bundle_with_seed(nats_url: &str, seed: &str) -> BootstrapCredsBundle {
+        bundle_with_nats_claim(nats_url, seed, None)
+    }
+
+    /// A bundle whose JWT carries the `nats` claim `nats_claim` (raw
+    /// JSON text) — the permissions shape the real hub mints.
+    fn bundle_with_nats_claim(
+        nats_url: &str,
+        seed: &str,
+        nats_claim: Option<&str>,
+    ) -> BootstrapCredsBundle {
         let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(format!(r#"{{"name":"bootstrap-deadbeef","sub":"{SUB}"}}"#));
+        let nats = nats_claim.map_or_else(String::new, |claim| format!(r#","nats":{claim}"#));
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"name":"bootstrap-deadbeef","sub":"{SUB}"{nats}}}"#
+        ));
         let raw = format!(
             r#"{{"account_pub":"a","bootstrap_user_jwt":"{header}.{payload}.sig","bootstrap_user_seed":"{seed}","nats_url":"{nats_url}"}}"#
         );
         BootstrapCredsBundle::decode(&base64::engine::general_purpose::STANDARD.encode(raw))
             .unwrap()
     }
+
+    /// The `nats` claim of the live hub's shape: the signup subject and
+    /// the reply-inbox namespace scoped to an environment hex token, the
+    /// default `_INBOX.>` denied.
+    const HUB_NATS_CLAIM: &str = concat!(
+        r#"{"bearer_token":false,"pub":{"allow":["opal.signup.00112233445566778899aabbccddeeff"]},"#,
+        r#""sub":{"allow":["_INBOX_00112233445566778899aabbccddeeff.>"],"deny":["_INBOX.>"]}}"#
+    );
 
     /// Decodes the base64url signature text the CONNECT `sig` field
     /// carries.
@@ -1371,11 +1457,37 @@ mod tests {
         assert!(error.to_string().contains("unusable"), "{error}");
     }
 
+    #[test]
+    fn a_permissions_bearing_jwt_names_the_hub_scoped_subjects() {
+        // The live hub mints the user JWT with nats permissions that
+        // scope the signup subject and the reply-inbox namespace to the
+        // environment hex and deny the default inbox shape.
+        let perms =
+            bundle_with_nats_claim("nats://hub.example.com:4222", SEED, Some(HUB_NATS_CLAIM));
+        let (subject, inbox_prefix) =
+            allowed_subjects(perms.bootstrap_user_jwt()).expect("the perms parse");
+        assert_eq!(subject, "opal.signup.00112233445566778899aabbccddeeff");
+        assert_eq!(inbox_prefix, "_INBOX_00112233445566778899aabbccddeeff");
+        // The plain-path JWT carries no permissions: the derived shapes
+        // stay.
+        let plain = bundle("nats://hub.example.com:4222");
+        assert!(allowed_subjects(plain.bootstrap_user_jwt()).is_none());
+        // A malformed perms claim degrades to the plain path, never a
+        // panic.
+        let malformed =
+            bundle_with_nats_claim("nats://hub.example.com:4222", SEED, Some(r#"{"pub":{}}"#));
+        assert!(allowed_subjects(malformed.bootstrap_user_jwt()).is_none());
+    }
+
     #[tokio::test]
     async fn a_nonce_greeting_is_answered_with_the_signed_nkey_proof() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let bundle = bundle_with_seed(&format!("nats://127.0.0.1:{port}"), NKEY_SEED);
+        let bundle = bundle_with_nats_claim(
+            &format!("nats://127.0.0.1:{port}"),
+            NKEY_SEED,
+            Some(HUB_NATS_CLAIM),
+        );
         let jwt = bundle_jwt(&bundle);
         let server = tokio::spawn(async move {
             serve_one_exchange(
@@ -1400,6 +1512,26 @@ mod tests {
                     let pair = nkeys::KeyPair::from_public_key(NKEY_PUB).unwrap();
                     pair.verify(b"QUJDREVGR0hJSg", &decode_sig(sig))
                         .expect("the nonce proof verifies against the greeting nonce text");
+                    // The reply subscription rides the JWT's allowed
+                    // inbox namespace, not the default `_INBOX.>` shape
+                    // the perms deny; the signup publication rides the
+                    // allowed subject.
+                    assert!(
+                        lines[1].starts_with("SUB _INBOX_00112233445566778899aabbccddeeff."),
+                        "{}",
+                        lines[1]
+                    );
+                    assert!(lines[1].ends_with(" 1"), "{}", lines[1]);
+                    let inbox = lines[1].split_whitespace().nth(1).unwrap();
+                    assert!(
+                        lines[2].starts_with(&format!(
+                            "PUB opal.signup.00112233445566778899aabbccddeeff {inbox} "
+                        )),
+                        "{}",
+                        lines[2]
+                    );
+                    assert_eq!(lines[3], jwt, "the JWT is the request payload");
+                    assert_eq!(lines[4], "PING");
                 },
             )
             .await;
