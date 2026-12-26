@@ -31,90 +31,13 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::signup::{
-    greeting_connect, inbox_prefix, inbox_suffix, jwt_sub_claim, parse_greeting, protocol_error,
+    greeting_connect, jwt_sub_claim, parse_greeting, permitted_wal_subject, protocol_error,
     signup_transport, unsupported_reason, FeedGrant, HubAddress, SignupTransport, Wire,
+    WAL_SUBJECT_PREFIX,
 };
 use crate::types::{ChangeTransaction, SyncError};
 
 use super::source::ChangeSource;
-
-/// The stream the hub serves the account's WAL change transactions on,
-/// and the `JetStream` API prefix the edge account reaches it through (the
-/// live capture: the hub exports the consumer API under `HUB.API`, and
-/// the account's WAL stream is `OPAL_WAL` with subjects `opal.wal.>`).
-pub const WAL_STREAM: &str = "OPAL_WAL";
-pub const HUB_JS_API_PREFIX: &str = "HUB.API";
-
-/// The feed binding the hub serves: the durable WAL consumer's name, the
-/// delivery subject its deliveries land on, and the environment id both
-/// derive from.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FeedTargets {
-    pub durable: String,
-    pub deliver_subject: String,
-    pub env: String,
-}
-
-/// Derives the feed binding from the signup reply's grant: the WAL
-/// consumer the hub provisioned is the name starting `wal-source-`
-/// (the live reply names `wal-source-<env>-<edge>`), the delivery
-/// subject mirrors the leaf's binding shape
-/// `deliver.<env>.wal.<edge-suffix>`. With no grant (a legacy reply, or
-/// the tests' bare bundle) the shape falls back to the derived names —
-/// the environment from the bootstrap JWT's sub claim, the edge suffix
-/// from the given instance name.
-#[must_use]
-pub fn feed_targets(grant: Option<&FeedGrant>, jwt: &str, instance: &str) -> FeedTargets {
-    let wal = grant.and_then(|grant| {
-        grant
-            .consumers
-            .iter()
-            .find(|name| name.starts_with("wal-source-"))
-            .cloned()
-    });
-    let Some(durable) = wal else {
-        let env = jwt_sub_claim(jwt).unwrap_or_else(|_| "unknown".into());
-        return FeedTargets {
-            durable: format!("wal-source-{env}-{instance}"),
-            deliver_subject: format!("deliver.{env}.wal.{instance}"),
-            env,
-        };
-    };    // The env and the edge suffix ride the consumer name's segments: the
-    // live naming is `wal-source-<env>-<suffix>` with a 32-hex env; the
-    // suffix is everything after the env segment.
-    let rest = durable.strip_prefix("wal-source-").unwrap_or(&durable);
-    let env = rest.split('-').next().unwrap_or(rest).to_string();
-    let suffix = rest
-        .strip_prefix(&env)
-        .and_then(|tail| tail.strip_prefix('-'))
-        .unwrap_or(instance);
-    FeedTargets {
-        deliver_subject: format!("deliver.{env}.wal.{suffix}"),
-        durable,
-        env,
-    }
-}
-
-/// The consumer-config document the consumer bind publishes: an explicit
-/// ack policy (every delivery is acknowledged on its reply subject), all
-/// positions redelivered from the stream's retained start, and the
-/// ack budget the reference sets explicitly (the hub may reap a consumer
-/// that never acks within the default window).
-fn consumer_config(targets: &FeedTargets) -> String {
-    serde_json::json!({
-        "stream_name": WAL_STREAM,
-        "config": {
-            "durable_name": targets.durable,
-            "deliver_subject": targets.deliver_subject,
-            "deliver_policy": "all",
-            "ack_policy": "explicit",
-            "ack_wait": 600_000_000_000u64,
-            "max_ack_pending": 1024,
-            "replay_policy": "instant"
-        }
-    })
-    .to_string()
-}
 
 /// The connect/read budget of the feed handshake: the signup's hub
 /// probe window applies here too, so a silent hub never hangs the boot.
@@ -144,19 +67,19 @@ struct FeedBuffer {
 }
 
 impl HubChangeSource {
-    /// Dials the bundle's NATS URL under the signup's feed grant, binds
-    /// the WAL consumer the grant names, subscribes its delivery
-    /// subject, and leaves the reader task buffering what the hub
-    /// publishes. The connection failure is an error of this call;
-    /// everything after the handshake (a close, a refusal, an
-    /// undecodable payload) only ends the reader, and the feed keeps
-    /// answering the pipeline with what it buffered — the edge serves
-    /// the volume data until the feed returns.
+    /// Dials the bundle's NATS URL under the signup's feed grant,
+    /// subscribes the WAL subject the credentials name, and leaves the
+    /// reader task buffering what the hub publishes. The connection
+    /// failure is an error of this call; everything after the handshake
+    /// (a close, a refusal, an undecodable payload) only ends the
+    /// reader, and the feed keeps answering the pipeline with what it
+    /// buffered — the edge serves the volume data until the feed
+    /// returns.
     ///
     /// # Errors
     /// Returns [`SyncError::Hub`] when the subject derivation fails or
     /// the handshake produces no subscription (connect, greeting,
-    /// consumer bind, or write failure within [`FEED_TIMEOUT`]).
+    /// subscription, or write failure within [`FEED_TIMEOUT`]).
     pub async fn connect(
         bundle: &crate::bundle::BootstrapCredsBundle,
         grant: Option<&FeedGrant>,
@@ -173,7 +96,7 @@ impl HubChangeSource {
                 bundle.bootstrap_user_seed(),
             ),
         };
-        let targets = feed_targets(grant, jwt, &crate::signup::instance_suffix());
+        let subject = feed_wal_subject(jwt);
         let transport = signup_transport(&bundle.nats_url);
         if let SignupTransport::Unsupported { scheme } = transport {
             return Err(SyncError::Hub(format!(
@@ -188,18 +111,13 @@ impl HubChangeSource {
             let mut wire = Wire::connect(&nats_url, &address, transport)
                 .await
                 .map_err(|e| SyncError::Hub(format!("the hub data feed failed to connect: {e}")))?;
-            subscribe(&mut wire, &targets, &jwt, &seed).await?;
+            subscribe(&mut wire, &subject, &jwt, &seed).await?;
             Ok::<_, SyncError>(wire)
         })
         .await
         .map_err(|_| SyncError::Hub("the hub data feed did not answer within the budget".into()))??;
 
-        tracing::info!(
-            consumer = %targets.durable,
-            deliver = %targets.deliver_subject,
-            env = %targets.env,
-            "the hub data feed connected"
-        );
+        tracing::info!(subject = %subject, "the hub data feed connected");
 
         let source = std::sync::Arc::new(Self {
             inner: Mutex::new(FeedBuffer::default()),
@@ -284,12 +202,16 @@ impl HubChangeSource {
 
 /// The handshake of one feed connection: greeting, the `CONNECT` the
 /// greeting demands (the issued feed credentials, or the bootstrap
-/// pair), the WAL consumer bind through the hub's `JetStream` API prefix,
-/// the delivery subscription, and the liveness `PING` — on the wire the
-/// bundle's URL names. Returns with the wire open for the reader.
+/// pair), the plain subscription of the WAL subject the credentials
+/// name, and the liveness `PING` — on the wire the bundle's URL names.
+/// The issued feed JWT's subscribe allow-list grants the environment's
+/// WAL subject verbatim (`opal.wal.<env>`; the live capture of the
+/// reference's issued credentials, 2026-12-26), so the feed subscribes
+/// exactly that — no consumer API, no reply inbox. Returns with the
+/// wire open for the reader.
 async fn subscribe(
     wire: &mut Wire,
-    targets: &FeedTargets,
+    subject: &str,
     jwt: &str,
     seed: &str,
 ) -> Result<(), SyncError> {
@@ -317,140 +239,31 @@ async fn subscribe(
     }
     let parsed = parse_greeting(&greeting)?;
     let connect = greeting_connect(jwt, seed, &parsed)?;
-    // The consumer bind: a request on the hub's consumer API for the
-    // durable the grant names, answered on the inbox subscription the
-    // issued credentials allow (the live hub scopes the feed JWT's
-    // reply namespace to the environment hex, `_INBOX_<env>.>`). A bind
-    // the hub refuses (an unknown consumer name, a delivery subject
-    // outside the account's export) is the feed's credential gap — an
-    // error, never a silent empty subscription.
-    let inbox = format!("{}.{}", inbox_prefix(jwt), inbox_suffix());
-    let config = consumer_config(targets);
-    let create_subject = format!("{HUB_JS_API_PREFIX}.CONSUMER.CREATE.{WAL_STREAM}.{}", targets.durable);
-    let request = format!(
-        "CONNECT {connect}\r\nSUB {inbox} 1\r\nPUB {create_subject} {inbox} {len}\r\n{config}\r\nPING\r\n",
-        len = config.len(),
-    );
+    let request = format!("CONNECT {connect}\r\nSUB {subject} 1\r\nPING\r\n");
     wire.send(request.as_bytes())
         .await
-        .map_err(|e| SyncError::Hub(format!("the hub data feed consumer bind failed: {e}")))?;
-    let response = read_frame(wire, &inbox).await?;
-    consumer_bind_verdict(&response)?;
-    // The delivery subscription rides after the bind, then the PING.
-    let delivery = format!("SUB {} 2\r\nPING\r\n", targets.deliver_subject);
-    wire.send(delivery.as_bytes())
-        .await
         .map_err(|e| SyncError::Hub(format!("the hub data feed subscription failed: {e}")))?;
+    // Fire-and-forget: the subscription is live once written, and a
+    // first push delivery may race the PONG — the reader consumes every
+    // frame from here (a refusal arrives as -ERR and ends it, the
+    // quiet budget reports the silence).
     Ok(())
 }
 
-/// Reads the next frame answered on `inbox`: the protocol line, then the
-/// payload (with its header block when the line is an `HMSG`).
-async fn read_frame(wire: &mut Wire, inbox: &str) -> Result<String, SyncError> {
-    loop {
-        let line = match tokio::time::timeout(FEED_TIMEOUT, wire.read_line()).await {
-            Ok(Ok(Some(line))) => line,
-            Ok(Ok(None)) => {
-                return Err(SyncError::Hub(
-                    "the hub closed the feed connection during the consumer bind".into(),
-                ))
-            }
-            Ok(Err(e)) => return Err(SyncError::Hub(format!("the hub data feed read failed: {e}"))),
-            Err(_) => {
-                return Err(SyncError::Hub(
-                    "the hub data feed consumer bind did not answer within the budget".into(),
-                ))
-            }
-        };
-        if line.starts_with("-ERR") {
-            let detail = protocol_error(&line).unwrap_or(line.as_str()).to_string();
-            return Err(SyncError::Hub(format!("the hub refused the data feed: {detail}")));
-        }
-        if line.starts_with("PONG") || line.starts_with("+OK") || line.starts_with("INFO ") {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("HMSG ") {
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if tokens.len() < 4 {
-                return Err(SyncError::Hub("the hub data feed consumer bind answered a malformed header frame".into()));
-            }
-            let header: usize = tokens[tokens.len() - 2]
-                .parse()
-                .map_err(|_| SyncError::Hub("the hub data feed consumer bind answered a malformed header size".into()))?;
-            let total: usize = tokens[tokens.len() - 1]
-                .parse()
-                .map_err(|_| SyncError::Hub("the hub data feed consumer bind answered a malformed frame size".into()))?;
-            let blob = wire
-                .read_exact(total)
-                .await
-                .map_err(|e| SyncError::Hub(format!("the hub data feed read failed: {e}")))?;
-            if wire.read_exact(2).await.is_err() {
-                return Err(SyncError::Hub("the hub closed the feed connection during the consumer bind".into()));
-            }
-            let _ = inbox;
-            return Ok(String::from_utf8_lossy(&blob[header.min(blob.len())..]).into_owned());
-        }
-        if let Some(rest) = line.strip_prefix("MSG ") {
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if tokens.len() < 3 {
-                return Err(SyncError::Hub("the hub data feed consumer bind answered a malformed frame".into()));
-            }
-            let size: usize = tokens[tokens.len() - 1]
-                .parse()
-                .map_err(|_| SyncError::Hub("the hub data feed consumer bind answered a malformed frame size".into()))?;
-            let payload = wire
-                .read_exact(size)
-                .await
-                .map_err(|e| SyncError::Hub(format!("the hub data feed read failed: {e}")))?;
-            if wire.read_exact(2).await.is_err() {
-                return Err(SyncError::Hub(
-                    "the hub closed the feed connection during the consumer bind".into(),
-                ));
-            }
-            let _ = inbox;
-            return Ok(String::from_utf8_lossy(&payload).into_owned());
-        }
-        // Anything else (a re-sent INFO, +OK): not the bind answer.
+/// The WAL subject the feed subscribes: the exact subject the
+/// credentials' NATS permissions name (`opal.wal.<env>` — the live hub
+/// grants it verbatim), or the derived `opal.wal.<sub-claim>` shape when
+/// the JWT carries no permissions (the stub exchanges and self-hosted
+/// plain path).
+#[must_use]
+pub fn feed_wal_subject(jwt: &str) -> String {
+    if let Some(subject) = permitted_wal_subject(jwt) {
+        return subject;
     }
-}
-
-/// The bind verdict: a `JetStream` response with an `error` member is the
-/// hub's refusal (the grant names a consumer this account may not bind,
-/// or the delivery subject is outside the export) — an error carrying
-/// the hub's own code, never a silent empty feed. An error that proves
-/// the consumer already exists ("consumer already exists", an outdated
-/// reply racing the hub's own provisioning at signup) is not a refusal:
-/// the durable the grant names is bound, and the delivery subscription
-/// rides anyway.
-fn consumer_bind_verdict(response: &str) -> Result<(), SyncError> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(response) else {
-        return Err(SyncError::Hub(format!(
-            "the hub data feed consumer bind answered no JetStream document: {response}"
-        )));
-    };
-    if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
-        let code = error
-            .get("code")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let description = error
-            .get("description")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        let lower = description.to_ascii_lowercase();
-        if lower.contains("already") || lower.contains("outdated") {
-            tracing::warn!(
-                code,
-                description,
-                "the hub data feed consumer already exists — subscribing its deliveries"
-            );
-            return Ok(());
-        }
-        return Err(SyncError::Hub(format!(
-            "the hub refused the data feed consumer bind ({code}): {description}"
-        )));
+    match jwt_sub_claim(jwt) {
+        Ok(env) => format!("{WAL_SUBJECT_PREFIX}{env}"),
+        Err(_) => format!("{WAL_SUBJECT_PREFIX}unknown"),
     }
-    Ok(())
 }
 
 /// The quiet-budget decision of one quiet-monitor tick: `Some(quiet_for)`
@@ -486,6 +299,14 @@ async fn read_feed(mut wire: Wire, source: std::sync::Arc<HubChangeSource>) {
                 return;
             }
         };
+        if line.starts_with("-ERR") {
+            let detail = protocol_error(&line).unwrap_or(line.as_str());
+            tracing::warn!(
+                detail = %detail,
+                "the hub data feed subscription was refused; the feed ends and the quiet budget reports"
+            );
+            return;
+        }
         if let Some(rest) = line.strip_prefix("HMSG ") {
             // HMSG <subject> <sid> [reply] <header-bytes> <total-bytes>;
             // the payload follows the header block, each with its CRLF.
@@ -503,7 +324,10 @@ async fn read_feed(mut wire: Wire, source: std::sync::Arc<HubChangeSource>) {
             }
             let payload = &blob[header.min(blob.len())..];
             source.buffer_frame(&line, payload);
-            if let Some(ack) = reply {
+            // Only a JetStream delivery's reply subject is an ack target
+            // (`$JS.ACK.…`); a plain publish's reply subject is the
+            // producer's own request channel, never ours to answer.
+            if let Some(ack) = reply.filter(|reply| reply.starts_with("$JS.ACK.")) {
                 let ack_line = format!("PUB {ack} 0\r\n\r\n");
                 if wire.send(ack_line.as_bytes()).await.is_err() {
                     tracing::warn!("the hub data feed ack failed");
@@ -522,8 +346,8 @@ async fn read_feed(mut wire: Wire, source: std::sync::Arc<HubChangeSource>) {
                 return;
             }
             source.buffer_frame(&line, &payload);
-            // A headerless delivery the hub answers without an ack
-            // subject (the tests' plain frames): nothing to acknowledge.
+            // A plain WAL publish carries no ack protocol: the position
+            // rides the transaction payload itself.
         }
         // PING, +OK, a re-sent INFO: not data, keep reading.
     }
@@ -578,39 +402,49 @@ mod tests {
     use crate::signup::test_support::{NKEY_PUB, NKEY_SEED};
     use crate::types::{ChangeOperation, OperationAction, TransactionId};
 
+    /// The issued feed JWT the live hub hands out: the environment's
+    /// WAL subject rides the subscribe allow-list verbatim.
+    fn issued_jwt(env: &str) -> (String, String) {
+        use base64::Engine as _;
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            format!(
+                r#"{{"name":"bootstrap-80e43af3de984ffcb662f61dd531ca52","sub":"UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR","nats":{{"pub":{{"allow":["opal.signup.{env}","HUB.API.CONSUMER.RESET.OPAL_WAL.wal-source-{env}-edge0001","$JS.ACK.OPAL_WAL.wal-source-{env}-edge0001.>"]}},"sub":{{"allow":["opal.wal.{env}","deliver.{env}.>","_INBOX_{env}.>"],"deny":["_INBOX.>"]}}}}}}"#
+            )
+            .as_bytes(),
+        );
+        (format!("{header}.{payload}.sig"), payload)
+    }
+
     /// The signed handshake of the feed: a hub greeting with an NKEY
-    /// nonce challenge is answered with the proof, the consumer bind is
-    /// requested on the hub's `JetStream` API prefix for the durable the
-    /// grant names, and the delivery subscription rides after the bind
-    /// answer.
+    /// nonce challenge is answered with the proof of the issued
+    /// credentials, and the WAL subject the issued JWT names is the
+    /// subscription — the exact subject, no derivation, no consumer
+    /// API, no reply inbox.
     #[tokio::test]
-    async fn the_feed_handshake_binds_the_grant_consumer_and_subscribes_the_delivery() {
+    async fn the_feed_handshake_subscribes_the_wal_subject_the_credentials_name() {
         use base64::Engine as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
-        let sub = "UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR";
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            format!(r#"{{"name":"bootstrap-deadbeef","sub":"{sub}"}}"#).as_bytes(),
-        );
-        let durable = format!("wal-source-{sub}-edge0001");
-        let deliver = format!("deliver.{sub}.wal.edge0001");
+        let env = "80e43af3de984ffcb662f61dd531ca52";
+        let (jwt, _) = issued_jwt(env);
         let raw = format!(
-            r#"{{"account_pub":"a","bootstrap_user_jwt":"{header}.{payload}.sig","bootstrap_user_seed":"{NKEY_SEED}","nats_url":"nats://127.0.0.1:{port}"}}"#
+            r#"{{"account_pub":"a","bootstrap_user_jwt":"{jwt}","bootstrap_user_seed":"{NKEY_SEED}","nats_url":"nats://127.0.0.1:{port}"}}"#
         );
         let bundle = crate::bundle::BootstrapCredsBundle::decode(
             &base64::engine::general_purpose::STANDARD.encode(raw),
         )
         .unwrap();
         let grant = FeedGrant {
-            user_jwt: format!("{header}.{payload}.sig"),
+            user_jwt: jwt.clone(),
             user_seed: NKEY_SEED.into(),
-            consumers: vec![durable.clone(), "kv-source-other".into()],
+            consumers: vec![format!("wal-source-{env}-edge0001")],
         };
-        let expected_deliver = deliver.clone();
-        let expected_durable = durable.clone();
+        let expected = format!("opal.wal.{env}");
+        let expected_jwt = jwt.clone();
         let server = tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+            use tokio::io::AsyncBufReadExt as _;
+            use tokio::io::AsyncWriteExt as _;
             let (stream, _) = listener.accept().await.unwrap();
             let mut reader = tokio::io::BufReader::new(stream);
             reader
@@ -618,16 +452,14 @@ mod tests {
                 .write_all(b"INFO {\"server_id\":\"NTEST\",\"auth_required\":true,\"nonce\":\"QUJDREVGR0hJSg\"}\r\n")
                 .await
                 .unwrap();
-            // The CONNECT (the issued credentials), the bind's inbox
-            // subscription, and the CREATE request on the hub's JetStream
-            // API prefix.
+            // The CONNECT (the issued credentials) and the WAL SUB, then
+            // the liveness PING.
             let mut line = String::new();
             reader.read_line(&mut line).await.unwrap();
             let document: serde_json::Value =
                 serde_json::from_str(line["CONNECT ".len()..].trim()).unwrap();
             assert_eq!(
-                document["jwt"],
-                format!("{header}.{payload}.sig"),
+                document["jwt"], expected_jwt,
                 "the feed dials under the issued credentials"
             );
             let sig = document["sig"].as_str().unwrap();
@@ -637,118 +469,83 @@ mod tests {
             let pair = nkeys::KeyPair::from_public_key(NKEY_PUB).unwrap();
             pair.verify(b"QUJDREVGR0hJSg", &raw)
                 .expect("the feed answers the nonce with its proof");
-            let mut inbox_line = String::new();
-            reader.read_line(&mut inbox_line).await.unwrap();
-            let inbox = inbox_line
-                .strip_prefix("SUB ")
-                .and_then(|rest| rest.split_whitespace().next())
-                .unwrap()
-                .to_string();
-            let mut pub_line = String::new();
-            reader.read_line(&mut pub_line).await.unwrap();
+            let mut sub = String::new();
+            reader.read_line(&mut sub).await.unwrap();
             assert!(
-                pub_line.starts_with(&format!(
-                    "PUB {HUB_JS_API_PREFIX}.CONSUMER.CREATE.{WAL_STREAM}.{expected_durable} {inbox} "
-                )),
-                "{pub_line}"
+                sub.starts_with(&format!("SUB {expected} 1")),
+                "{sub}"
             );
-            let size: usize = pub_line.split_whitespace().next_back().unwrap().parse().unwrap();
-            let mut config = vec![0u8; size + 2];
-            reader.read_exact(&mut config).await.unwrap();
-            let bound: serde_json::Value =
-                serde_json::from_slice(&config[..size]).unwrap();
-            assert_eq!(bound["stream_name"], "OPAL_WAL");
-            assert_eq!(bound["config"]["durable_name"], expected_durable);
-            assert_eq!(bound["config"]["deliver_subject"], expected_deliver);
-            assert_eq!(bound["config"]["ack_policy"], "explicit");
-            // The first write closes with the liveness PING; answer it on
-            // the way to the bind.
             let mut ping = String::new();
             reader.read_line(&mut ping).await.unwrap();
             assert_eq!(ping.trim(), "PING");
-            // The bind answer on the inbox, then the delivery SUB.
-            let answer = serde_json::json!({"type":"io.nats.jetstream.api.v1.consumer_create_response"});
-            let body = answer.to_string();
+            reader.get_mut().write_all(b"PONG\r\n").await.unwrap();
+            // One WAL publish on the subscribed subject: the feed buffers
+            // it, and the plain publish carries no ack.
+            let tx = serde_json::json!({
+                "transaction_id": "01ARZ3NDEKTSV4RRFFQ69G5FAVQ",
+                "position": 7,
+                "timestamp_millis": 1_700_000_000_000u64,
+                "operations": []
+            });
+            let body = tx.to_string();
             reader
                 .get_mut()
-                .write_all(format!("MSG {inbox} 1 {}\r\n{body}\r\n", body.len()).as_bytes())
+                .write_all(format!("MSG {expected} 1 {}\r\n{body}\r\n", body.len()).as_bytes())
                 .await
                 .unwrap();
-            let mut deliver_line = String::new();
-            reader.read_line(&mut deliver_line).await.unwrap();
-            assert!(
-                deliver_line.starts_with(&format!("SUB {expected_deliver} 2")),
-                "{deliver_line}"
-            );
-            let mut ping = String::new();
-            reader.read_line(&mut ping).await.unwrap();
-            assert_eq!(ping.trim(), "PING");
         });
         let source = HubChangeSource::connect(&bundle, Some(&grant)).await.unwrap();
         server.await.unwrap();
-        // The reader ends with the closed wire; the buffer stays empty.
-        assert_eq!(source.newest().await.unwrap(), None);
+        // The delivered publish is buffered at its position; the reader
+        // task drains its first frames on its own schedule.
+        let mut window = Vec::new();
+        for _ in 0..100 {
+            window = source.fetch(7, 10).await.unwrap();
+            if !window.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(window.len(), 1);
+        assert_eq!(window[0].position, 7);
     }
 
-    /// The bind answer the hub refuses (an error member) is the feed's
-    /// error, naming the hub's own code.
+    /// A feed the hub refuses at the protocol level (-ERR) is the feed's
+    /// error, naming the hub's own detail — never a silent empty feed.
     #[tokio::test]
-    async fn a_refused_consumer_bind_is_an_error_naming_the_hub_code() {
+    async fn a_refused_feed_subscription_is_an_error_naming_the_hub_detail() {
         use base64::Engine as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
-        let sub = "UBEAQOALUSERPUB1234567890ABCDEFGHIJKLMNOPQR";
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            format!(r#"{{"name":"bootstrap-deadbeef","sub":"{sub}"}}"#).as_bytes(),
-        );
+        let env = "80e43af3de984ffcb662f61dd531ca52";
+        let (jwt, _) = issued_jwt(env);
         let raw = format!(
-            r#"{{"account_pub":"a","bootstrap_user_jwt":"{header}.{payload}.sig","bootstrap_user_seed":"{NKEY_SEED}","nats_url":"nats://127.0.0.1:{port}"}}"#
+            r#"{{"account_pub":"a","bootstrap_user_jwt":"{jwt}","bootstrap_user_seed":"{NKEY_SEED}","nats_url":"nats://127.0.0.1:{port}"}}"#
         );
         let bundle = crate::bundle::BootstrapCredsBundle::decode(
             &base64::engine::general_purpose::STANDARD.encode(raw),
         )
         .unwrap();
         let grant = FeedGrant {
-            user_jwt: format!("{header}.{payload}.sig"),
+            user_jwt: jwt,
             user_seed: NKEY_SEED.into(),
             consumers: vec!["wal-source-other".into()],
         };
         let server = tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+            use tokio::io::AsyncWriteExt as _;
             let (stream, _) = listener.accept().await.unwrap();
             let mut reader = tokio::io::BufReader::new(stream);
             reader
                 .get_mut()
-                .write_all(b"INFO {\"server_id\":\"NTEST\",\"auth_required\":false}\r\n")
-                .await
-                .unwrap();
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap(); // CONNECT
-            let mut inbox_line = String::new();
-            reader.read_line(&mut inbox_line).await.unwrap(); // SUB inbox
-            let inbox = inbox_line
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .to_string();
-            let mut pub_line = String::new();
-            reader.read_line(&mut pub_line).await.unwrap();
-            let size: usize = pub_line.split_whitespace().next_back().unwrap().parse().unwrap();
-            let mut config = vec![0u8; size + 2];
-            reader.read_exact(&mut config).await.unwrap();
-            let body = r#"{"type":"io.nats.jetstream.api.v1.consumer_create_response","error":{"code":403,"description":"consumer name not granted"}}"#;
-            reader
-                .get_mut()
-                .write_all(format!("MSG {inbox} 1 {}\r\n{body}\r\n", body.len()).as_bytes())
+                .write_all(b"-ERR 'authorization violation'\r\n")
                 .await
                 .unwrap();
         });
         let Err(error) = HubChangeSource::connect(&bundle, Some(&grant)).await else {
-            panic!("a refused consumer bind is an error, never a live feed")
+            panic!("a refused feed is an error, never a live feed")
         };
         assert!(
-            error.to_string().contains("consumer name not granted"),
+            error.to_string().contains("authorization violation"),
             "{error}"
         );
         server.await.unwrap();

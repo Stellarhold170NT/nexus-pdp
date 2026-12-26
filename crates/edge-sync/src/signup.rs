@@ -86,6 +86,12 @@ pub const SIGNUP_SUBJECT_PREFIX: &str = "opal.signup.";
 /// The reply-subscription prefix of the NATS request the signup publishes.
 const REPLY_INBOX_PREFIX: &str = "_INBOX.";
 
+/// The subject prefix the hub's WAL data rides (`opal.wal.`): the
+/// issued feed JWT names the environment's exact subject, and the hub's
+/// `OPAL_WAL` stream stores the same subjects (the live capture of the
+/// reference edge's issued credentials and stream config, 2026-12-26).
+pub const WAL_SUBJECT_PREFIX: &str = "opal.wal.";
+
 /// The status a protocol-level refusal maps onto: the hub rejected the
 /// exchange before any status document existed, which is a credential
 /// rejection (`-ERR 'Authorization Violation'` and friends).
@@ -899,16 +905,28 @@ pub(crate) fn reply_inbox() -> String {
     format!("{REPLY_INBOX_PREFIX}{}", inbox_suffix())
 }
 
-/// The reply-inbox namespace the JWT's NATS permissions allow, when it
-/// carries them: the subscribe allow-list names the namespace (a subject
-/// prefix token ending in `.>` — the live hub scopes it to the
-/// environment hex, `_INBOX_<hex>.>`). A JWT without permissions keeps
-/// the plain `_INBOX.` shape.
-pub(crate) fn inbox_prefix(jwt: &str) -> String {
-    allowed_subjects(jwt).map_or_else(
-        || REPLY_INBOX_PREFIX.to_string(),
-        |(_, prefix)| prefix,
-    )
+/// The exact WAL data subject the JWT's NATS permissions name, when the
+/// subscribe allow-list carries one (`opal.wal.<env>` — the live hub
+/// grants the data feed's subject verbatim). `None` for a JWT without
+/// that entry.
+#[must_use]
+pub fn permitted_wal_subject(jwt: &str) -> Option<String> {
+    use base64::Engine as _;
+    let segment = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(segment)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(segment))
+        .ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    payload
+        .get("nats")?
+        .get("sub")?
+        .get("allow")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .find(|subject| subject.starts_with(WAL_SUBJECT_PREFIX))
+        .map(str::to_string)
 }
 
 /// The unique suffix of a reply inbox: process id, clock, call counter.

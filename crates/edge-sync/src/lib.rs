@@ -44,9 +44,7 @@ pub use hub::{
     MONITOR_PROBE_TIMEOUT,
 };
 pub use import::{SnapshotImporter, SnapshotManifest};
-pub use hub_source::{
-    feed_targets, HubChangeSource, FeedTargets, HUB_JS_API_PREFIX, WAL_STREAM,
-};
+pub use hub_source::{feed_wal_subject, HubChangeSource};
 pub use ingest::{ChangeApplier, IngestSummary, Ingestor};
 pub use leaf::{leaf_config, leaf_creds_file, write_leaf_config, write_leaf_creds};
 pub use offline::{
@@ -59,8 +57,8 @@ pub use rebuild::{
 };
 pub use retention::{Retention, RetentionView, WalPurge};
 pub use signup::{
-    instance_suffix, probe_hub, FeedGrant, HubAddress, HubReachability, SignupClient,
-    SignupOutcome, HUB_PROBE_TIMEOUT,
+    instance_suffix, permitted_wal_subject, probe_hub, FeedGrant, HubAddress, HubReachability,
+    SignupClient, SignupOutcome, HUB_PROBE_TIMEOUT,
 };
 pub use source::{ChangeSource, MemorySource};
 pub use types::{

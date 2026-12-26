@@ -2175,7 +2175,7 @@ mod tests {
     /// subscribes — every `SUB` of the delivery subject pulls the seeded
     /// cloud change set out of the stub, the way the hub's consumer
     /// redelivers the account's WAL onto a fresh bind.
-    async fn serve_data_hub(listener: tokio::net::TcpListener, seed: &'static [u8]) {
+    async fn serve_data_hub(listener: tokio::net::TcpListener, _seed: &'static [u8]) {
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -2205,26 +2205,25 @@ mod tests {
                         if reader.read_exact(&mut payload).await.is_err() {
                             return;
                         }
-                        // The consumer bind on the hub's JetStream API:
-                        // the stub grants the durable and answers the
-                        // bind document; the signup request answers the
-                        // legacy status document.
-                        let answer: &[u8] = if fields
-                            .first()
-                            .is_some_and(|subject| subject.starts_with("HUB.API.CONSUMER.CREATE"))
-                        {
-                            br#"{"type":"io.nats.jetstream.api.v1.consumer_create_response"}"#
-                        } else {
-                            br#"{"status":200}"#
-                        };
+                        // The signup request: the hub answers the status
+                        // document on the reply subject.
+                        let answer: &[u8] = br#"{"status":200}"#;
                         let _ = reader
                             .get_mut()
                             .write_all(format!("MSG _INBOX.hub 1 {}\r\n", answer.len()).as_bytes())
                             .await;
                         let _ = reader.get_mut().write_all(answer).await;
                         let _ = reader.get_mut().write_all(b"\r\n").await;
-                    } else if line.starts_with("SUB deliver.") {
-                        let _ = reader.get_mut().write_all(seed).await;
+                    } else if let Some(rest) = line.strip_prefix("SUB ") {
+                        // The data feed subscribes the WAL subject the
+                        // credentials name; the stub replays the seeded
+                        // cloud change set on that exact subject, the way
+                        // the hub publishes the account's WAL.
+                        let subject = rest.split_whitespace().next().unwrap_or_default();
+                        if subject.starts_with("opal.wal.") {
+                            let frames = seed_frames_for(subject);
+                            let _ = reader.get_mut().write_all(frames).await;
+                        }
                     }
                     // CONNECT and anything else: no answer needed.
                 }
@@ -2274,16 +2273,31 @@ mod tests {
     /// The data-feed frames of the seeded change set, serialized the way
     /// the sync path writes the transactions on the wire.
     fn seed_frames() -> &'static [u8] {
+        seed_frames_for("opal.wal.stub-env")
+    }
+
+    /// The seeded change set framed on `subject`, memoized per subject.
+    fn seed_frames_for(subject: &str) -> &'static [u8] {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, &'static [u8]>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap();
+        if let Some(frames) = guard.get(subject) {
+            return frames;
+        }
         let mut frames = Vec::new();
         for transaction in seed_transactions() {
             let payload = serde_json::to_vec(&transaction).unwrap();
             frames.extend_from_slice(
-                format!("MSG deliver.env.wal.stub 1 {}\r\n", payload.len()).as_bytes(),
+                format!("MSG {subject} 1 {}\r\n", payload.len()).as_bytes(),
             );
             frames.extend_from_slice(&payload);
             frames.extend_from_slice(b"\r\n");
         }
-        Box::leak(frames.into_boxed_slice())
+        let frames: &'static [u8] = Box::leak(frames.into_boxed_slice());
+        guard.insert(subject.to_string(), frames);
+        frames
     }
 
     /// The real-mode configuration of the parity run: the bundle key
