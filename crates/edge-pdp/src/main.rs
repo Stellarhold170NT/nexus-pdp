@@ -1037,6 +1037,13 @@ async fn boot_hub(
         .map_err(|e| e.to_string())?
         .map(|fresh| fresh.at_millis);
 
+    // The data-feed grant the signup hands out (the issued credentials
+    // and the provisioned consumers) flows to the ingestion leg through
+    // this watch: the leg binds the feed the grant names once the
+    // cold-start gate opens.
+    let (feed_grant_tx, feed_grant_rx) =
+        tokio::sync::watch::channel::<Option<std::sync::Arc<edge_sync::FeedGrant>>>(None);
+
     let pipeline_config = edge_sync::HubPipelineConfig {
         bundle,
         backend_url: config.credentials.backend_url.clone(),
@@ -1051,6 +1058,7 @@ async fn boot_hub(
         max_stale: config.offline.max_stale,
         served,
         fresh_at_millis,
+        feed_grant_slot: Some(feed_grant_tx),
     };
 
     // The nats child receives the leafnodes config through `--config`
@@ -1093,6 +1101,7 @@ async fn boot_hub(
     spawn_ingest_leg(
         config,
         &ingest_bundle,
+        feed_grant_rx,
         Arc::clone(state),
         store,
         gate_rx.clone(),
@@ -1110,6 +1119,9 @@ async fn boot_hub(
 fn spawn_ingest_leg(
     config: &Config,
     bundle: &edge_sync::BootstrapCredsBundle,
+    mut feed_grant_rx: tokio::sync::watch::Receiver<
+        Option<std::sync::Arc<edge_sync::FeedGrant>>,
+    >,
     state: Arc<HealthState>,
     store: Arc<edge_store::EdgeStore>,
     gate_rx: watch::Receiver<GateSet>,
@@ -1130,7 +1142,12 @@ fn spawn_ingest_leg(
                 _ = stop_rx.changed() => {}
             }
         }
-        match edge_sync::HubChangeSource::connect(&bundle).await {
+        // The feed binds the grant the signup handed out (the issued
+        // credentials and the WAL consumer the hub provisioned); the
+        // gate opens only after a signup the hub accepted, so the grant
+        // is the signup's own answer.
+        let grant = feed_grant_rx.borrow_and_update().clone();
+        match edge_sync::HubChangeSource::connect(&bundle, grant.as_deref()).await {
             Ok(source) => {
                 let ingestor = Arc::new(edge_sync::Ingestor::new(
                     store,
@@ -2153,10 +2170,11 @@ mod tests {
     }
 
     /// Serves both hub exchanges on one listener: the signup request/reply
-    /// the pipeline consumes, and the data feed the ingest leg subscribes
-    /// — every `SUB` of the data subject pulls the seeded cloud change
-    /// set out of the stub, the way the hub's KV mirror replays the
-    /// account's data onto a fresh consumer.
+    /// the pipeline consumes, the WAL consumer bind the feed asks the
+    /// hub's `JetStream` API for, and the data feed the ingest leg
+    /// subscribes — every `SUB` of the delivery subject pulls the seeded
+    /// cloud change set out of the stub, the way the hub's consumer
+    /// redelivers the account's WAL onto a fresh bind.
     async fn serve_data_hub(listener: tokio::net::TcpListener, seed: &'static [u8]) {
         use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
         loop {
@@ -2178,22 +2196,34 @@ mod tests {
                     if line == "PING" {
                         let _ = reader.get_mut().write_all(b"PONG\r\n").await;
                     } else if let Some(rest) = line.strip_prefix("PUB ") {
-                        let size = rest
-                            .split_whitespace()
-                            .next_back()
+                        let fields = rest.split_whitespace().collect::<Vec<_>>();
+                        let size = fields
+                            .last()
                             .and_then(|field| field.parse::<usize>().ok())
                             .unwrap_or(0);
                         let mut payload = vec![0u8; size + 2];
                         if reader.read_exact(&mut payload).await.is_err() {
                             return;
                         }
-                        // The signup request: the hub answers the status
-                        // document on the reply subject.
+                        // The consumer bind on the hub's JetStream API:
+                        // the stub grants the durable and answers the
+                        // bind document; the signup request answers the
+                        // legacy status document.
+                        let answer: &[u8] = if fields
+                            .first()
+                            .is_some_and(|subject| subject.starts_with("HUB.API.CONSUMER.CREATE"))
+                        {
+                            br#"{"type":"io.nats.jetstream.api.v1.consumer_create_response"}"#
+                        } else {
+                            br#"{"status":200}"#
+                        };
                         let _ = reader
                             .get_mut()
-                            .write_all(b"MSG _INBOX.hub 1 14\r\n{\"status\":200}\r\n")
+                            .write_all(format!("MSG _INBOX.hub 1 {}\r\n", answer.len()).as_bytes())
                             .await;
-                    } else if line.starts_with("SUB opal.data.") {
+                        let _ = reader.get_mut().write_all(answer).await;
+                        let _ = reader.get_mut().write_all(b"\r\n").await;
+                    } else if line.starts_with("SUB deliver.") {
                         let _ = reader.get_mut().write_all(seed).await;
                     }
                     // CONNECT and anything else: no answer needed.
@@ -2248,7 +2278,7 @@ mod tests {
         for transaction in seed_transactions() {
             let payload = serde_json::to_vec(&transaction).unwrap();
             frames.extend_from_slice(
-                format!("MSG opal.data.seed 1 {}\r\n", payload.len()).as_bytes(),
+                format!("MSG deliver.env.wal.stub 1 {}\r\n", payload.len()).as_bytes(),
             );
             frames.extend_from_slice(&payload);
             frames.extend_from_slice(b"\r\n");
