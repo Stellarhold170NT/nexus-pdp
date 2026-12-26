@@ -61,6 +61,8 @@
 //! after [`HUB_PROBE_TIMEOUT`], or closed. Any answer, including a
 //! refusal, means reachable.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
@@ -313,6 +315,87 @@ impl SignupOutcome {
     }
 }
 
+/// The stage of one signup exchange, recorded while the exchange runs so a
+/// hub that goes silent is reported with the stage the silence began at —
+/// never a bare timeout. The live hub answers a fresh signup, and it can
+/// also stay silent on a re-signup of an identity it already provisioned;
+/// the report must let the operator tell the two silences apart from what
+/// the edge actually got (the connection, the greeting, the request on
+/// its subject).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExchangeStage {
+    /// The wire dial (the plain TCP connect or the WebSocket-TLS
+    /// handshake) has not returned.
+    Dialing,
+    /// The wire is open; the `INFO` greeting has not arrived.
+    AwaitingGreeting,
+    /// The greeting arrived; the request write has not returned.
+    PublishingRequest,
+    /// The request is on the wire; no reply has arrived.
+    AwaitingReply,
+}
+
+impl ExchangeStage {
+    const DIALING: u8 = 0;
+    const AWAITING_GREETING: u8 = 1;
+    const PUBLISHING_REQUEST: u8 = 2;
+    const AWAITING_REPLY: u8 = 3;
+
+    /// Stores this stage into the exchange's atomic recorder.
+    fn store(self, recorder: &AtomicU8) {
+        let value = match self {
+            ExchangeStage::Dialing => Self::DIALING,
+            ExchangeStage::AwaitingGreeting => Self::AWAITING_GREETING,
+            ExchangeStage::PublishingRequest => Self::PUBLISHING_REQUEST,
+            ExchangeStage::AwaitingReply => Self::AWAITING_REPLY,
+        };
+        recorder.store(value, Ordering::Relaxed);
+    }
+
+    /// Reads the stage the exchange sat in when its budget elapsed.
+    #[must_use]
+    pub(crate) fn recorded(recorder: &AtomicU8) -> ExchangeStage {
+        match recorder.load(Ordering::Relaxed) {
+            Self::AWAITING_GREETING => ExchangeStage::AwaitingGreeting,
+            Self::PUBLISHING_REQUEST => ExchangeStage::PublishingRequest,
+            Self::AWAITING_REPLY => ExchangeStage::AwaitingReply,
+            _ => ExchangeStage::Dialing,
+        }
+    }
+
+    /// The verbatim report of a hub that stayed silent in this stage until
+    /// the exchange budget elapsed. The reply-stage report names the
+    /// subject the request rode (`opal.signup.<user_pub>` — a public key,
+    /// not a credential) and the two hub-side causes a silent request
+    /// means, so the error is actionable instead of a bare timeout.
+    #[must_use]
+    pub(crate) fn silence_report(self, subject: &str, budget: Duration) -> String {
+        match self {
+            ExchangeStage::Dialing => format!(
+                "the hub did not answer the signup: the connection was never accepted within {}",
+                budget_text(budget)
+            ),
+            ExchangeStage::AwaitingGreeting => format!(
+                "the hub did not answer the signup: it accepted the connection but sent no INFO \
+                 greeting within {}",
+                budget_text(budget)
+            ),
+            ExchangeStage::PublishingRequest => format!(
+                "the hub did not answer the signup: it greeted the connection but the request \
+                 did not publish within {}",
+                budget_text(budget)
+            ),
+            ExchangeStage::AwaitingReply => format!(
+                "the hub did not answer the signup: the request was published on {subject} but \
+                 no reply arrived within {} — the hub is silent after the request; the identity \
+                 may be fenced while a live signup instance holds it, or the hub's signup \
+                 responder did not answer",
+                budget_text(budget)
+            ),
+        }
+    }
+}
+
 /// The store major version this workspace ships (the `surrealdb` the
 /// lock carries); the signup request reports it so the hub provisions
 /// the sources the store can ingest.
@@ -561,18 +644,28 @@ impl SignupClient {
                     Some(dir) => load_or_create_identity(dir)?,
                     None => ephemeral_identity()?,
                 };
+                // The stage recorder outlives the exchange: on a timeout it
+                // names the stage the silence began at, so the error says
+                // what the hub never sent (the connection, the greeting,
+                // the reply) instead of a bare budget note.
+                let stage = Arc::new(AtomicU8::new(0));
+                let exchange_stage = Arc::clone(&stage);
+                let subject_for_report = subject.clone();
                 let exchange = async {
                     let mut wire = Wire::connect(&nats_url, &address, transport).await?;
-                    exchange(&mut wire, &subject, jwt, &seed, &identity).await
+                    ExchangeStage::AwaitingGreeting.store(exchange_stage.as_ref());
+                    exchange(&mut wire, &subject, jwt, &seed, &identity, exchange_stage.as_ref())
+                        .await
                 };
-                match tokio::time::timeout(self.request_timeout, exchange).await {
-                    Ok(outcome) => outcome,
-                    Err(_) => Err(SyncError::Hub(format!(
-                        "the hub did not answer the signup within {}",
-                        budget_text(self.request_timeout)
-                    ))),
-                }
-            }
+                tokio::time::timeout(self.request_timeout, exchange)
+                    .await
+                    .map_err(|_| {
+                        let stage = ExchangeStage::recorded(&stage);
+                        SyncError::Hub(stage.silence_report(
+                            &subject_for_report,
+                            self.request_timeout,
+                        ))
+                    })?            }
         }
     }
 }
@@ -992,6 +1085,7 @@ async fn exchange(
     jwt: &str,
     seed: &str,
     identity: &SignupIdentity,
+    stage: &AtomicU8,
 ) -> Result<SignupOutcome, SyncError> {
     // The server speaks first: the INFO greeting names the auth demands.
     let greeting_line = wire.read_line().await?.ok_or_else(|| {
@@ -1007,6 +1101,7 @@ async fn exchange(
         });
     }
     let greeting = parse_greeting(&greeting_line)?;
+    ExchangeStage::PublishingRequest.store(stage);
     // The request: CONNECT, the reply subscription, the signup
     // publication with the inbox reply subject, and the PING. A greeting
     // with a nonce demands the signed proof; signing is a deterministic
@@ -1043,7 +1138,10 @@ async fn exchange(
     );
     wire.send(request.as_bytes()).await?;
     // The reply: any message on the inbox subscription, a protocol error,
-    // or the close of the connection.
+    // or the close of the connection. The stage recorder moves to the
+    // reply wait before the first read: a budget that elapses here is a
+    // hub silent after the request, the report the timeout builds from.
+    ExchangeStage::AwaitingReply.store(stage);
     loop {
         let line = wire.read_line().await?.ok_or_else(|| {
             SyncError::Hub("the hub closed the connection during the signup exchange".into())
@@ -1870,6 +1968,86 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn a_hub_silent_after_the_request_names_the_stage_and_the_subject() {
+        // The greeting arrives and the request goes out; the hub then
+        // holds the connection with no reply until the budget elapses.
+        // The timeout error must name the reply wait — the hub is silent
+        // after the request — and the subject the request rode, so the
+        // silence is attributable instead of a bare budget note.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let subject = format!(
+            "{SIGNUP_SUBJECT_PREFIX}{}",
+            crate::signup::test_support::SUB
+        );
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            reader
+                .get_mut()
+                .write_all(b"INFO {\"server_id\":\"NTEST\"}\r\n")
+                .await
+                .unwrap();
+            // Drain the client's request lines, then hold the connection
+            // silent past the client's budget.
+            let mut drain = String::new();
+            let _ = reader.read_line(&mut drain).await;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            drop(reader);
+        });
+        let bundle = bundle(&format!("nats://127.0.0.1:{port}"));
+        let client = SignupClient::with_timeout(&bundle, Duration::from_millis(120));
+        let error = client.signup().await.unwrap_err().to_string();
+        assert!(error.contains("no reply arrived"), "{error}");
+        assert!(error.contains(&subject), "{error}");
+        assert!(
+            error.contains("silent after the request"),
+            "the report must name the request-wait silence: {error}"
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn the_silence_report_names_what_each_stage_lacked() {
+        let budget = Duration::from_secs(5);
+        let subject = format!("{SIGNUP_SUBJECT_PREFIX}userpub");
+        let dialing = ExchangeStage::Dialing.silence_report(&subject, budget);
+        assert!(dialing.contains("connection was never accepted"), "{dialing}");
+        let greeting = ExchangeStage::AwaitingGreeting.silence_report(&subject, budget);
+        assert!(greeting.contains("no INFO greeting"), "{greeting}");
+        let publish = ExchangeStage::PublishingRequest.silence_report(&subject, budget);
+        assert!(publish.contains("did not publish"), "{publish}");
+        let reply = ExchangeStage::AwaitingReply.silence_report(&subject, budget);
+        assert!(reply.contains(&subject), "{reply}");
+        assert!(reply.contains("silent after the request"), "{reply}");
+        // The stages before the reply never render the subject: the
+        // request had not been published yet.
+        assert!(!dialing.contains(&subject), "{dialing}");
+        assert!(!greeting.contains(&subject), "{greeting}");
+    }
+
+    #[test]
+    fn the_stage_recorder_round_trips_through_the_atomic() {
+        let recorder = AtomicU8::new(0);
+        assert_eq!(ExchangeStage::recorded(&recorder), ExchangeStage::Dialing);
+        ExchangeStage::AwaitingGreeting.store(&recorder);
+        assert_eq!(
+            ExchangeStage::recorded(&recorder),
+            ExchangeStage::AwaitingGreeting
+        );
+        ExchangeStage::PublishingRequest.store(&recorder);
+        assert_eq!(
+            ExchangeStage::recorded(&recorder),
+            ExchangeStage::PublishingRequest
+        );
+        ExchangeStage::AwaitingReply.store(&recorder);
+        assert_eq!(
+            ExchangeStage::recorded(&recorder),
+            ExchangeStage::AwaitingReply
+        );
+    }
+
     #[test]
     fn the_nonce_signature_is_the_deterministic_ed25519_proof() {
         // The golden proof the fixed test seed makes over a fixed nonce
@@ -2225,9 +2403,16 @@ mod tests {
             closed: false,
         }));
         assert_eq!(
-            exchange(&mut wire, &subject, &jwt, NKEY_SEED, &identity)
-                .await
-                .unwrap(),
+            exchange(
+                &mut wire,
+                &subject,
+                &jwt,
+                NKEY_SEED,
+                &identity,
+                &AtomicU8::new(0)
+            )
+            .await
+            .unwrap(),
             SignupOutcome::SignedUp,
             "the status document answers the signup over the frames"
         );

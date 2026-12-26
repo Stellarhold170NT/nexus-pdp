@@ -300,6 +300,7 @@ pub async fn run_signup_phase(config: &HubPipelineConfig) -> Result<SignupPhase,
     let client = SignupClient::new(&config.bundle);
     match client.signup_in(Some(&config.data_dir)).await? {
         SignupOutcome::SignedUp => {
+            tracing::info!("the hub accepted the signup");
             let record = SignupRecord {
                 environment: config.bundle.env_hex()?,
                 account: config.bundle.account_pub.clone(),

@@ -135,24 +135,39 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
     }
 
     /// Runs until `shutdown` closes, catching up once per poll interval.
-    /// Reports every pass at debug level; the health reporting and the
-    /// stale-episode transitions belong to the caller that owns the
-    /// shared state (ADR-007).
+    /// The first pass of a boot that settles any transaction is the
+    /// snapshot application and reports once at INFO — the observable
+    /// success of the ingest stage, with the message counts and the
+    /// through-position; every later pass stays at debug. The health
+    /// reporting and the stale-episode transitions belong to the caller
+    /// that owns the shared state (ADR-007).
     pub async fn run(self: Arc<Self>, shutdown: tokio::sync::watch::Receiver<bool>) {
         let mut shutdown = shutdown;
+        let mut snapshot_logged = false;
         loop {
             if *shutdown.borrow_and_update() {
                 break;
             }
             match self.catch_up_once().await {
                 Ok(summary) if summary.position.is_some() => {
-                    tracing::debug!(
-                        applied = summary.applied,
-                        stale = summary.stale,
-                        replayed = summary.replayed,
-                        position = ?summary.position,
-                        "ingest pass settled transactions"
-                    );
+                    if is_snapshot_pass(snapshot_logged, &summary) {
+                        tracing::info!(
+                            applied = summary.applied,
+                            stale = summary.stale,
+                            replayed = summary.replayed,
+                            position = ?summary.position,
+                            "the hub snapshot applied onto the store"
+                        );
+                        snapshot_logged = true;
+                    } else {
+                        tracing::debug!(
+                            applied = summary.applied,
+                            stale = summary.stale,
+                            replayed = summary.replayed,
+                            position = ?summary.position,
+                            "ingest pass settled transactions"
+                        );
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -163,6 +178,14 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
             let _ = tokio::time::timeout(self.poll_interval, shutdown.changed()).await;
         }
     }
+}
+
+/// Whether this settled pass is the snapshot application of the boot: the
+/// first pass that settles any transaction and has not logged yet. The
+/// caller reports it once at INFO — one line per boot — and every later
+/// pass stays at debug.
+fn is_snapshot_pass(snapshot_logged: bool, summary: &IngestSummary) -> bool {
+    !snapshot_logged && summary.position.is_some()
 }
 
 #[cfg(test)]
@@ -331,5 +354,40 @@ mod tests {
         let source = Arc::new(MemorySource::new());
         let summary = ingestor(store, source).catch_up_once().await.unwrap();
         assert_eq!(summary, IngestSummary::default());
+    }
+
+    #[test]
+    fn the_snapshot_pass_is_the_first_settled_pass_of_the_boot() {
+        let summary = IngestSummary {
+            applied: 3,
+            stale: 1,
+            replayed: 0,
+            position: Some(4),
+        };
+        // The first pass that settles transactions: the snapshot pass.
+        assert!(is_snapshot_pass(false, &summary));
+        // Every later pass stays at debug — one line per boot.
+        assert!(!is_snapshot_pass(true, &summary));
+        // A pass that settles nothing is never the snapshot pass, even
+        // before the first line: a quiet stream is not an application.
+        let quiet = IngestSummary::default();
+        assert!(!is_snapshot_pass(false, &quiet));
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_pass_logs_once_across_passes() {
+        // Two settled passes in a row: the decision flips after the
+        // first, so the boot reports the application exactly once.
+        let store = Arc::new(RecordingStore::default());
+        let source = Arc::new(MemorySource::new());
+        for p in 1..=2u64 {
+            source.publish(tx(p, 1_000 + p, "actor:1"));
+        }
+        let pipeline = ingestor(store.clone(), source.clone());
+        let first = pipeline.catch_up_once().await.unwrap();
+        assert!(is_snapshot_pass(false, &first));
+        source.publish(tx(3, 1_003, "actor:1"));
+        let second = pipeline.catch_up_once().await.unwrap();
+        assert!(!is_snapshot_pass(true, &second));
     }
 }
