@@ -31,7 +31,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::signup::{
-    greeting_connect, jwt_sub_claim, parse_greeting, protocol_error, reply_inbox,
+    greeting_connect, inbox_prefix, inbox_suffix, jwt_sub_claim, parse_greeting, protocol_error,
     signup_transport, unsupported_reason, FeedGrant, HubAddress, SignupTransport, Wire,
 };
 use crate::types::{ChangeTransaction, SyncError};
@@ -318,11 +318,13 @@ async fn subscribe(
     let parsed = parse_greeting(&greeting)?;
     let connect = greeting_connect(jwt, seed, &parsed)?;
     // The consumer bind: a request on the hub's consumer API for the
-    // durable the grant names, answered on the inbox subscription. A
-    // bind the hub refuses (an unknown consumer name, a delivery subject
+    // durable the grant names, answered on the inbox subscription the
+    // issued credentials allow (the live hub scopes the feed JWT's
+    // reply namespace to the environment hex, `_INBOX_<env>.>`). A bind
+    // the hub refuses (an unknown consumer name, a delivery subject
     // outside the account's export) is the feed's credential gap — an
     // error, never a silent empty subscription.
-    let inbox = reply_inbox();
+    let inbox = format!("{}.{}", inbox_prefix(jwt), inbox_suffix());
     let config = consumer_config(targets);
     let create_subject = format!("{HUB_JS_API_PREFIX}.CONSUMER.CREATE.{WAL_STREAM}.{}", targets.durable);
     let request = format!(

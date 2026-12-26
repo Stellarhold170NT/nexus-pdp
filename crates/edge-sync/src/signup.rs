@@ -890,29 +890,36 @@ pub(crate) fn greeting_connect(
     }
 }
 
-/// A unique reply subscription per call: `_INBOX.<hex>`, built from the
+/// The unique reply subscription per call: `_INBOX.<hex>`, built from the
 /// process id, the clock, and a call counter (the inbox is public on the
 /// wire; only uniqueness matters). The plain-path shape; a JWT with NATS
 /// permissions rides its allowed inbox namespace instead
-/// ([`allowed_subjects`]).
+/// ([`inbox_prefix`]).
 pub(crate) fn reply_inbox() -> String {
     format!("{REPLY_INBOX_PREFIX}{}", inbox_suffix())
 }
 
+/// The reply-inbox namespace the JWT's NATS permissions allow, when it
+/// carries them: the subscribe allow-list names the namespace (a subject
+/// prefix token ending in `.>` — the live hub scopes it to the
+/// environment hex, `_INBOX_<hex>.>`). A JWT without permissions keeps
+/// the plain `_INBOX.` shape.
+pub(crate) fn inbox_prefix(jwt: &str) -> String {
+    allowed_subjects(jwt).map_or_else(
+        || REPLY_INBOX_PREFIX.to_string(),
+        |(_, prefix)| prefix,
+    )
+}
+
 /// The unique suffix of a reply inbox: process id, clock, call counter.
-fn inbox_suffix() -> String {
+pub(crate) fn inbox_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let call = CALLS.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    format!(
-        "{REPLY_INBOX_PREFIX}{:08x}{:016x}{:04x}",
-        std::process::id(),
-        nanos,
-        call
-    )
+    format!("{:08x}{:016x}{:04x}", std::process::id(), nanos, call)
 }
 
 /// One live signup wire: the plain NATS exchange rides raw TCP; the same
