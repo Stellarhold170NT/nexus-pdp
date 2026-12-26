@@ -298,7 +298,7 @@ pub async fn run_signup_phase(config: &HubPipelineConfig) -> Result<SignupPhase,
         });
     }
     let client = SignupClient::new(&config.bundle);
-    match client.signup().await? {
+    match client.signup_in(Some(&config.data_dir)).await? {
         SignupOutcome::SignedUp => {
             let record = SignupRecord {
                 environment: config.bundle.env_hex()?,
