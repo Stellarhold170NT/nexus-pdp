@@ -1079,7 +1079,6 @@ fn preview(text: &str) -> String {
 /// issued user JWT or a token the reply might carry on some path). The
 /// keys and the short strings stay legible.
 fn scrubbed_preview(payload: &str) -> String {
-    const VALUE_LIMIT: usize = 48;
     const TEXT_LIMIT: usize = 512;
     fn scrub(value: &serde_json::Value) -> serde_json::Value {
         const VALUE_LIMIT: usize = 48;
@@ -1099,8 +1098,7 @@ fn scrubbed_preview(payload: &str) -> String {
         }
     }
     let text = serde_json::from_str::<serde_json::Value>(payload)
-        .map(|value| scrub(&value).to_string())
-        .unwrap_or_else(|_| payload.to_string());
+        .map_or_else(|_| payload.to_string(), |value| scrub(&value).to_string());
     if text.chars().count() <= TEXT_LIMIT {
         text
     } else {
