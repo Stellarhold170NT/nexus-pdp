@@ -23,9 +23,9 @@
       "content_hash": "sha256:ab4993a676f19426eb8ae05ebea23f1158830e74d9c1abc0f53a99d658d02ff6"
     },
     "compat-matrix": {
-      "anchor": "4d1e446b9b0f98b95d23446930a5da64156b05a6",
-      "observed_at": "2026-12-26T01:07:46Z",
-      "scope_tree_hash": "sha256v2:beaa94fbc366998f116372455a92cd5ca0fcf4b16d5542b8a2f31187e5b79762",
+      "anchor": "ded74b012031b4bd9f8c3edec0c2e927584d9709",
+      "observed_at": "2026-12-26T03:20:01Z",
+      "scope_tree_hash": "sha256v2:dcf0f1eab9e6e1fdb70673eb62f9458ed1be26a87702b96bc48e5e9582d69532",
       "scope_file_count": 229,
       "content_hash": "sha256:3e6ceb222831917482885df1b780063a755c02c349d8f63805875ff13a0071b6"
     },
@@ -37,16 +37,16 @@
       "content_hash": "sha256:def3027e87e9117f88b9d35916e4accf41e0fddabccb90a6dc7b1f50c513c8e9"
     },
     "copybara-plan": {
-      "anchor": "4d1e446b9b0f98b95d23446930a5da64156b05a6",
-      "observed_at": "2026-12-26T01:08:01Z",
-      "scope_tree_hash": "sha256v2:0f5154805432d765915c4d89fa6035270380e25f29dbfe0ec706258830f84640",
+      "anchor": "ded74b012031b4bd9f8c3edec0c2e927584d9709",
+      "observed_at": "2026-12-26T03:20:36Z",
+      "scope_tree_hash": "sha256v2:2a0af4107c8765b52a8c7edc925ab4a838d07942985a77f00408551ed2a24f91",
       "scope_file_count": 231,
       "content_hash": "sha256:c690ebae34d0ce34d94a5dbad288c80397db6fedf0f45fcbbc34c33bbd75cdce"
     },
     "execution-plan": {
-      "anchor": "4d1e446b9b0f98b95d23446930a5da64156b05a6",
-      "observed_at": "2026-12-26T01:08:14Z",
-      "scope_tree_hash": "sha256v2:b967492d27ca9ddc6556c45dbca53ef3fd82193e27d0ab83f3ee0b19c05c86a6",
+      "anchor": "ded74b012031b4bd9f8c3edec0c2e927584d9709",
+      "observed_at": "2026-12-26T03:21:07Z",
+      "scope_tree_hash": "sha256v2:49b6bb6a5d37f38421899c373d062b1e3aeff783dfea6572125933dfa54522b4",
       "scope_file_count": 230,
       "content_hash": "sha256:e019f08c722dce6865874521678c52931f58fd82bf76bbe29ddcfa4fe5d4b9dd"
     },
@@ -65,9 +65,9 @@
       "content_hash": "sha256:a05a3a75bbc5fdb94871ca0a4081bf8248f2b0a7260151fbe28d9d371bc960fb"
     },
     "image-footprint": {
-      "anchor": "4d1e446b9b0f98b95d23446930a5da64156b05a6",
-      "observed_at": "2026-12-26T01:08:29Z",
-      "scope_tree_hash": "sha256v2:a105ef070ba6b1a98b7e3276c8c75faabc03d7b00a7a9bbcb2e67ba59c2f192a",
+      "anchor": "ded74b012031b4bd9f8c3edec0c2e927584d9709",
+      "observed_at": "2026-12-26T03:21:43Z",
+      "scope_tree_hash": "sha256v2:e309014753abc931e9ed127679a04a301b77a576f6c435c61a76a0cc105ab13e",
       "scope_file_count": 91,
       "content_hash": "sha256:ffc81c6c93f42747eef6a8d72c844bd3088e4872d7b226e2d7635a6033f42634"
     },
