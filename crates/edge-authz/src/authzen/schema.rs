@@ -76,7 +76,7 @@ impl From<AuthZenSubject> for User {
 impl From<AuthZenResource> for Resource {
     fn from(value: AuthZenResource) -> Self {
         let mut properties = value.properties.unwrap_or_default();
-        let tenant = take_string(&mut properties, "tenant");
+        let tenant = take_tenant(&mut properties);
         Resource {
             r#type: value.r#type,
             key: value.id,
@@ -84,6 +84,19 @@ impl From<AuthZenResource> for Resource {
             attributes: properties,
             context: HashMap::new(),
         }
+    }
+}
+
+/// Removes the `tenant` property and names the tenant it means. A value
+/// that is no string names the tenant of its JSON text: dropping it would
+/// answer for the tenant `default`.
+pub(crate) fn take_tenant(
+    properties: &mut HashMap<String, serde_json::Value>,
+) -> Option<String> {
+    match properties.remove("tenant")? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(tenant) => Some(tenant),
+        other => Some(other.to_string()),
     }
 }
 

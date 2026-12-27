@@ -274,7 +274,7 @@ mod tests {
         );
 
         let calls = opa.calls();
-        assert_eq!(calls[0].0, "/v1/data/permit/bulk");
+        assert_eq!(calls[0].0, "/v1/data/permit/bulk_check");
         assert_eq!(calls[0].1["checks"][0]["resource"]["key"], "1");
         assert_eq!(calls[0].1["checks"][1]["resource"]["key"], "2");
     }
