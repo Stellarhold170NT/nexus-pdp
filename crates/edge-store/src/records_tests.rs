@@ -330,3 +330,52 @@ async fn a_higher_nanosecond_version_outranks_a_larger_ulid() {
         );
     }
 }
+
+/// Holds the only worker of an engine's runtime for a while, the way an
+/// engine stuck in a system call does.
+const STUCK: Duration = Duration::from_secs(45);
+
+/// A configuration that fails on an engine whose runtime is stuck: the
+/// refusal still comes back within the close bound.
+#[tokio::test]
+async fn a_refused_configuration_does_not_wait_for_a_stuck_engine() {
+    let started = std::time::Instant::now();
+    let refused = open_on_deep_stack(
+        async {
+            let engine = Surreal::new::<Mem>(()).await.unwrap();
+            engine.shutdown().await.unwrap();
+            tokio::spawn(async { std::thread::sleep(STUCK) });
+            Ok(engine)
+        },
+        "test",
+    )
+    .await;
+    assert!(refused.is_err(), "a closed engine was configured");
+    let took = started.elapsed();
+    assert!(took + Duration::from_secs(10) < STUCK, "it took {took:?}");
+}
+
+/// A close thread that cannot start is an error. It must not end the
+/// engine's runtime right here, which panics inside an async context.
+#[tokio::test]
+async fn a_close_thread_that_does_not_start_is_an_error() {
+    let mut cache = cache().await;
+    let impossible = std::thread::Builder::new().stack_size(1 << 60);
+    let refused = cache.shut_down(CLOSE_BUDGET, impossible).unwrap_err();
+    assert!(refused.to_string().contains("did not start"), "{refused}");
+    drop(cache);
+}
+
+/// A lock this process holds itself is not blamed on another one alone.
+#[tokio::test]
+async fn a_locked_directory_names_both_possible_holders() {
+    let dir = crate::test_support::temp_root("locked-here");
+    let cache = RecordCache::open_at(&dir).await.unwrap();
+    let refused = open_on_deep_stack(open_kv_with_lock_retry(dir, Duration::ZERO), "test").await;
+    let Err(refused) = refused else {
+        panic!("one directory opened twice");
+    };
+    let refused = refused.to_string();
+    assert!(refused.contains("this process has not finished closing"), "{refused}");
+    cache.close().await.unwrap();
+}

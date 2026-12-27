@@ -26,10 +26,11 @@ mod test_support;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use edge_sync::coldstart::SnapshotEnvelope;
-use edge_sync::ingest::ChangeApplier;
+use edge_sync::ingest::{ChangeApplier, PassStart, ResumePoint};
 use edge_sync::rebuild::{GenerationBuilder, GenerationSwapper};
 use edge_sync::retention::RetentionView;
 use edge_sync::types::{ApplyOutcome, ChangeTransaction, SyncError};
@@ -70,6 +71,14 @@ pub struct EdgeStore {
     /// the engine that serves from then on.
     heartbeat: HeartbeatClient,
     generation_counter: AtomicU64,
+    /// Held by a build, a swap and a cleanup, one at a time: the cleanup
+    /// of one swap would remove the directory another is working on.
+    generations: tokio::sync::Mutex<()>,
+    /// How long a build or a swap waits for an engine it closes.
+    close_budget: Duration,
+    /// The lock on the volume root, `None` in memory mode. The last field:
+    /// it is released after the engine has closed.
+    _volume: Option<std::fs::File>,
 }
 
 /// The heartbeat client of the serving engine, shared with the writers.
@@ -80,6 +89,33 @@ struct Active {
     cache: RecordCache,
     generation: Option<String>,
     covered_through: Option<u64>,
+    /// How many swaps this store has made: the generation an ingest pass
+    /// names (see [`ChangeApplier::begin_pass`]).
+    swaps: u64,
+}
+
+impl Active {
+    /// The last settled position, floored by the position the generation
+    /// covers: a snapshot-borne generation settles everything at or below
+    /// its position, so ingest resumes after it even before the first
+    /// live transaction settles (CONTRACT §8).
+    fn position(&self) -> Result<Option<u64>, SyncError> {
+        let settled = self.cache.applied()?;
+        Ok(match (settled, self.covered_through) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        })
+    }
+
+    /// One settled transaction: the serving rows of the facts graph first
+    /// (the ingestion mapping of CONTRACT §1), then the verbatim record
+    /// rows. The caller holds the active lock over both, so a decision
+    /// never reads half of a multi-part change (CONTRACT §8). A rejected
+    /// operation settles nothing: the mapping runs before any write.
+    async fn settle(&self, transaction: &ChangeTransaction) -> Result<ApplyOutcome, SyncError> {
+        ingest_map::settle(&self.cache, transaction)?;
+        self.cache.apply(transaction).await
+    }
 }
 
 impl EdgeStore {
@@ -98,9 +134,13 @@ impl EdgeStore {
                 cache,
                 generation: None,
                 covered_through: None,
+                swaps: 0,
             }),
             heartbeat: HeartbeatClient::default(),
             generation_counter: AtomicU64::new(0),
+            generations: tokio::sync::Mutex::default(),
+            close_budget: records::CLOSE_BUDGET,
+            _volume: None,
         })
     }
 
@@ -112,8 +152,13 @@ impl EdgeStore {
     /// path the settled state lived at, and the store never serves a
     /// partial data set (CONTRACT §8).
     ///
+    /// The store holds the lock on the root for its whole life, across
+    /// swaps, and reads `ACTIVE` under it: a store that waited for its
+    /// predecessor opens the generation the predecessor served last.
+    ///
     /// # Errors
-    /// Returns [`SyncError::Io`] when the database root or the first
+    /// Returns [`SyncError::Apply`] when another live process holds the
+    /// root, [`SyncError::Io`] when the database root or the first
     /// generation directory does not prepare, when the `ACTIVE` marker
     /// names a generation directory that is gone, or when the served
     /// generation's position file does not read; and the error of the
@@ -121,6 +166,7 @@ impl EdgeStore {
     pub async fn open(db_path: PathBuf, identity: Identity) -> Result<Self, SyncError> {
         std::fs::create_dir_all(&db_path)
             .map_err(|e| SyncError::Io(format!("database root {}: {e}", db_path.display())))?;
+        let volume = markers::lock_volume(&db_path, records::LOCK_WAIT).await?;
         let marker = read_active(&db_path)?;
         let (generation, covered_through) = if let Some(marker) = marker {
             let dir = generation_path(&db_path, &marker.generation);
@@ -167,9 +213,13 @@ impl EdgeStore {
                 cache,
                 generation,
                 covered_through,
+                swaps: 0,
             }),
             heartbeat: HeartbeatClient::default(),
             generation_counter: AtomicU64::new(0),
+            generations: tokio::sync::Mutex::default(),
+            close_budget: records::CLOSE_BUDGET,
+            _volume: Some(volume),
         })
     }
 
@@ -350,6 +400,7 @@ impl EdgeStore {
     /// Returns [`SyncError::Io`] when no active generation names the
     /// directory to keep or the cleanup walk fails.
     pub async fn cleanup(&self) -> Result<u64, SyncError> {
+        let _generations = self.generations.lock().await;
         let active = self.active.lock().await;
         let Some(db_path) = &self.db_path else {
             return Ok(0);
@@ -405,28 +456,36 @@ impl HeartbeatWrite for EngineHeartbeat {
 
 #[async_trait]
 impl ChangeApplier for EdgeStore {
-    /// One settled transaction: the serving rows of the facts graph
-    /// first (the ingestion mapping of CONTRACT §1), then the verbatim
-    /// record rows — both under the one active lock, so a decision never
-    /// reads half of a multi-part change (CONTRACT §8). A rejected
-    /// operation settles nothing: the mapping runs before any write.
     async fn apply(&self, transaction: &ChangeTransaction) -> Result<ApplyOutcome, SyncError> {
-        let active = self.active.lock().await;
-        ingest_map::settle(&active.cache, transaction)?;
-        active.cache.apply(transaction).await
+        self.active.lock().await.settle(transaction).await
     }
 
-    /// The last settled position, floored by the position the served
-    /// generation covers: a snapshot-borne generation settles everything
-    /// at or below its position, so ingest resumes after it even before
-    /// the first live transaction settles (CONTRACT §8).
     async fn applied_position(&self) -> Result<Option<u64>, SyncError> {
+        self.active.lock().await.position()
+    }
+
+    async fn begin_pass(&self) -> Result<PassStart, SyncError> {
         let active = self.active.lock().await;
-        let settled = active.cache.applied()?;
-        Ok(match (settled, active.covered_through) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
+        Ok(PassStart {
+            resume: ResumePoint::After(active.position()?.unwrap_or(0)),
+            generation: active.swaps,
         })
+    }
+
+    async fn apply_in(
+        &self,
+        generation: u64,
+        transaction: &ChangeTransaction,
+    ) -> Result<ApplyOutcome, SyncError> {
+        let active = self.active.lock().await;
+        if active.swaps != generation {
+            return Err(SyncError::Apply(
+                "a rebuilt generation was swapped in during the pass; the next pass resumes \
+                 from its position"
+                    .into(),
+            ));
+        }
+        active.settle(transaction).await
     }
 }
 
@@ -454,6 +513,7 @@ impl GenerationBuilder for EdgeStore {
             ));
         };
         let records = generations::parse_database_payload(&envelope.database)?;
+        let _generations = self.generations.lock().await;
         let generation = generations::next_generation_name(&self.generation_counter);
         let dir = generation_path(db_path, &generation);
         std::fs::create_dir_all(&dir).map_err(|e| {
@@ -463,8 +523,9 @@ impl GenerationBuilder for EdgeStore {
         let imported = fresh.import(&records);
         // Closed off this worker thread, a failed import included, and
         // before the sidecar files name the generation complete: the swap
-        // opens the same directory right after.
-        fresh.close().await?;
+        // opens the same directory right after. A close that did not
+        // finish leaves the generation without them, so it never swaps in.
+        fresh.close_within(self.close_budget).await?;
         imported?;
         generations::write_sidecar_files(&dir, envelope)?;
         Ok(generation)
@@ -487,7 +548,13 @@ impl GenerationSwapper for EdgeStore {
     /// to the new generation in one rename, the served engine reopens on
     /// the new files, and the stale directories are cleaned up (CONTRACT
     /// §8). The superseded engine closes after the new one serves, and
-    /// before its directory goes.
+    /// before its directory goes. Once the new generation serves, the swap
+    /// has succeeded: a superseded engine that does not close is logged,
+    /// and its directory stays for a later cleanup.
+    ///
+    /// The new generation holds only what its snapshot covers. Changes the
+    /// old one had applied beyond that position reach it again through the
+    /// change source, which must still hold them.
     async fn swap(&self, generation: &str) -> Result<(), SyncError> {
         let Some(db_path) = &self.db_path else {
             return Err(SyncError::Snapshot(
@@ -498,10 +565,17 @@ impl GenerationSwapper for EdgeStore {
             .identity
             .as_ref()
             .ok_or_else(|| SyncError::Snapshot("the store has no identity".into()))?;
+        let _generations = self.generations.lock().await;
         generations::generation_ready(db_path, generation)?;
         let position = generations::read_position(&generation_path(db_path, generation))?;
         let cache = RecordCache::open_at(&generation_path(db_path, generation)).await?;
-        let prepared = cache.heartbeat_client().and_then(|heartbeat| {
+        let prepared = cache.heartbeat_client();
+        // The marker flips and the engine is replaced under one lock and
+        // with no await between: no change settles on the old generation
+        // once the marker names the new one, and a caller that stops
+        // waiting never leaves the two apart.
+        let mut active = self.active.lock().await;
+        let prepared = prepared.and_then(|heartbeat| {
             write_active(
                 db_path,
                 &generations::marker_of(identity, generation, position),
@@ -512,11 +586,13 @@ impl GenerationSwapper for EdgeStore {
             Ok(heartbeat) => heartbeat,
             Err(refused) => {
                 // Serving goes on while the unused engine closes.
-                cache.close().await?;
+                drop(active);
+                if let Err(error) = cache.close_within(self.close_budget).await {
+                    tracing::error!(%error, "the unused database did not close");
+                }
                 return Err(refused);
             }
         };
-        let mut active = self.active.lock().await;
         let superseded = std::mem::replace(&mut active.cache, cache);
         if self
             .heartbeat
@@ -528,11 +604,17 @@ impl GenerationSwapper for EdgeStore {
         }
         active.generation = Some(generation.to_string());
         active.covered_through = Some(position);
+        active.swaps += 1;
         drop(active);
-        superseded.close().await?;
+        if let Err(error) = superseded.close_within(self.close_budget).await {
+            tracing::error!(%error, "the superseded database did not close; its directory stays");
+            return Ok(());
+        }
         // A leftover directory from an older generation only wastes
         // volume; its removal never misleads serving.
-        let _ = markers::cleanup_generations(db_path, generation);
+        if let Err(error) = markers::cleanup_generations(db_path, generation) {
+            tracing::warn!(%error, "the superseded generations stay on the volume");
+        }
         Ok(())
     }
 }
@@ -584,3 +666,7 @@ mod reopen_tests;
 #[cfg(test)]
 #[path = "close_tests.rs"]
 mod close_tests;
+
+#[cfg(test)]
+#[path = "swap_tests.rs"]
+mod swap_tests;

@@ -30,13 +30,13 @@ use crate::record_key::RecordKey;
 /// headroom on top of the frame the poll itself occupies.
 const ENGINE_OPEN_STACK_BYTES: usize = 16 * 1024 * 1024;
 
-/// How long dropping a cache waits for its engine to close. The close
-/// syncs about fifteen files and directories, which takes from a fraction
-/// of a second to a few seconds, and more on a badly overloaded disk. The
-/// bound keeps an engine that never finishes from holding its caller for
-/// good. A process that exits after it loses nothing: every commit was
-/// synced before it returned, and the lock ends with the process.
-const CLOSE_BUDGET: Duration = Duration::from_secs(20);
+/// How long closing a cache waits for its engine. The close syncs about
+/// fifteen files and directories, which takes from a fraction of a second
+/// to a few seconds, and more on a badly overloaded disk. The bound keeps
+/// an engine that never finishes from holding its caller for good. A
+/// process that exits after it loses nothing: every commit was synced
+/// before it returned, and the lock ends with the process.
+pub(crate) const CLOSE_BUDGET: Duration = Duration::from_secs(20);
 
 /// How often the engine rewrites the row that marks its node alive. The
 /// default is 3 seconds and 10 is the longest the engine accepts for any
@@ -51,7 +51,7 @@ const NODE_REFRESH: Duration = Duration::from_secs(10);
 /// process that is closing keeps the lock for as long as its final syncs
 /// take, so a successor started a moment too early waits that out; a
 /// process that goes on living keeps it, and the open is refused.
-const LOCK_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(5);
 /// The pause between two attempts on a locked directory.
 const LOCK_RETRY_PAUSE: Duration = Duration::from_millis(25);
 
@@ -178,52 +178,84 @@ pub struct RecordCache {
 
 impl Drop for RecordCache {
     fn drop(&mut self) {
-        let Some(runtime) = self.runtime.take() else {
-            return;
-        };
-        // Dropping the last handle also closes the engine, but on a task
-        // nobody can wait for: the lock on the directory would outlive the
-        // store by the time the final syncs take. The close runs on a
-        // thread of its own because a runtime must neither be blocked on
-        // nor dropped inside another runtime's async context.
-        let engine = self.engine.clone();
-        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
-        let closer = std::thread::Builder::new()
-            .name("surrealdb-engine-close".to_string())
-            .stack_size(ENGINE_OPEN_STACK_BYTES)
-            .spawn(move || {
-                let closed = runtime.block_on(engine.shutdown());
-                drop(engine);
-                let _ = closed_tx.send(closed);
-            });
-        if let Err(error) = closer {
-            tracing::error!(%error, "the embedded database close did not start");
-            return;
-        }
-        match closed_rx.recv_timeout(CLOSE_BUDGET) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                tracing::error!(%error, "the embedded database did not close cleanly");
-            }
-            Err(error) => tracing::error!(
-                %error,
-                budget_secs = CLOSE_BUDGET.as_secs(),
-                "the embedded database is still closing and may keep its directory locked"
-            ),
+        if let Err(error) = self.shut_down(CLOSE_BUDGET, closer_thread()) {
+            tracing::error!(%error, "the embedded database did not close cleanly");
         }
     }
 }
 
+/// The thread one engine closes on.
+fn closer_thread() -> std::thread::Builder {
+    std::thread::Builder::new()
+        .name("surrealdb-engine-close".to_string())
+        .stack_size(ENGINE_OPEN_STACK_BYTES)
+}
+
 impl RecordCache {
+    /// Closes the engine once and waits up to `budget` for it; a cache
+    /// that already closed answers `Ok`. The engine keeps closing past the
+    /// budget, on the closer thread.
+    ///
+    /// Dropping the last handle also closes the engine, but on a task
+    /// nobody can wait for: the lock on the directory would outlive the
+    /// store by the time the final syncs take. The close runs on a thread
+    /// of its own because a runtime must neither be blocked on nor dropped
+    /// inside another runtime's async context.
+    fn shut_down(
+        &mut self,
+        budget: Duration,
+        thread: std::thread::Builder,
+    ) -> Result<(), SyncError> {
+        let Some(runtime) = self.runtime.take() else {
+            return Ok(());
+        };
+        // The runtime is handed over after the thread has started: a
+        // thread that does not start would drop it right here.
+        let (runtime_tx, runtime_rx) = std::sync::mpsc::channel::<tokio::runtime::Runtime>();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let engine = self.engine.clone();
+        let started = thread.spawn(move || {
+            let Ok(runtime) = runtime_rx.recv() else {
+                return;
+            };
+            let closed = runtime.block_on(engine.shutdown());
+            drop(engine);
+            let _ = closed_tx.send(closed);
+        });
+        if let Err(error) = started {
+            runtime.shutdown_background();
+            return Err(SyncError::Apply(format!(
+                "the database close did not start: {error}"
+            )));
+        }
+        if let Err(unsent) = runtime_tx.send(runtime) {
+            unsent.0.shutdown_background();
+        }
+        match closed_rx.recv_timeout(budget) {
+            Ok(closed) => closed.map_err(engine_error("the database did not close cleanly")),
+            Err(_) => Err(SyncError::Apply(format!(
+                "the database close did not finish within {budget:?}; this process may still \
+                 hold its directory"
+            ))),
+        }
+    }
+
     /// Closes the cache off the caller's worker thread and returns once
     /// the engine is closed, the way a drop does.
     ///
     /// # Errors
-    /// Returns [`SyncError::Apply`] when the close task does not finish.
+    /// Returns [`SyncError::Apply`] when the close does not start, fails,
+    /// or does not finish within its bound: the directory may then still
+    /// be locked, and what it holds is not known to be complete.
     pub async fn close(self) -> Result<(), SyncError> {
-        tokio::task::spawn_blocking(move || drop(self))
+        self.close_within(CLOSE_BUDGET).await
+    }
+
+    /// [`close`](Self::close) with a bound of its own.
+    pub(crate) async fn close_within(mut self, budget: Duration) -> Result<(), SyncError> {
+        tokio::task::spawn_blocking(move || self.shut_down(budget, closer_thread()))
             .await
-            .map_err(|err| SyncError::Apply(format!("the database close did not finish: {err}")))
+            .map_err(|err| SyncError::Apply(format!("the database close did not finish: {err}")))?
     }
 
     /// Opens an in-memory cache: the unit-test and development shape.
@@ -246,8 +278,8 @@ impl RecordCache {
     /// Opens a persistent cache over a generation directory. One process
     /// at a time holds a directory: the operating system frees the lock of
     /// a process that ended in any way, so a `LOCK` file left on the volume
-    /// means nothing, and a directory another live process holds is refused
-    /// after a bounded wait.
+    /// means nothing, and a directory that stays locked is refused after a
+    /// bounded wait.
     ///
     /// # Errors
     /// Returns the error of the engine open, the refusal of a directory
@@ -621,9 +653,8 @@ impl RecordCache {
 }
 
 /// Opens the `SurrealKv` engine, waiting up to `wait` for a directory that
-/// another process has locked. A store of this process has released its
-/// lock by the time its drop returns, so the wait is for a process that is
-/// on its way out.
+/// is still locked. The lock does not say whose it is: a process on its
+/// way out, or an engine of this process whose close ran out of time.
 ///
 /// # Errors
 /// Returns the mapped open error of a failed attempt, or the refusal of a
@@ -654,8 +685,8 @@ async fn open_kv_with_lock_retry(path: PathBuf, wait: Duration) -> Result<Surrea
         }
         if started.elapsed() >= wait {
             return Err(SyncError::Apply(format!(
-                "the database at {} did not open: another live process holds it and did not \
-                 release it within {wait:?}; one process at a time may use a data directory: {err}",
+                "the database at {} did not open: its lock was not released within {wait:?}; \
+                 another process holds it, or a database this process has not finished closing",
                 path.display()
             )));
         }
@@ -664,7 +695,7 @@ async fn open_kv_with_lock_retry(path: PathBuf, wait: Duration) -> Result<Surrea
             tracing::warn!(
                 path = %path.display(),
                 wait_secs = wait.as_secs(),
-                "the database directory is locked by another process; waiting for its release"
+                "the database directory is still locked; waiting for its release"
             );
         }
         tokio::time::sleep(LOCK_RETRY_PAUSE).await;
@@ -697,20 +728,16 @@ async fn open_on_deep_stack(
 ) -> Result<RecordCache, SyncError> {
     let open_cache = move || -> Result<RecordCache, SyncError> {
         let runtime = build_engine_runtime()?;
-        let engine = runtime.block_on(async {
-            let engine = open.await?;
-            if let Err(err) = RecordCache::configure(&engine).await {
-                // The directory must not stay locked behind the refusal.
-                let _ = engine.shutdown().await;
-                return Err(err);
-            }
-            Ok(engine)
-        })?;
-        Ok(RecordCache {
+        let engine = runtime.block_on(open)?;
+        let configured = runtime.block_on(RecordCache::configure(&engine));
+        let cache = RecordCache {
             engine,
             apply_lock: tokio::sync::Mutex::new(()),
             runtime: Some(runtime),
-        })
+        };
+        // A refused configuration drops the cache, so the directory does
+        // not stay locked behind it and the close has its bound.
+        configured.map(|()| cache)
     };
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
