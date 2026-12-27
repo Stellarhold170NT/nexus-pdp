@@ -299,6 +299,18 @@ pub struct FeedGrant {
     pub consumers: Vec<String>,
 }
 
+impl FeedGrant {
+    /// The grant of a hub that issued no credentials (the legacy status
+    /// reply): the bootstrap pair, naming no consumer.
+    pub(crate) fn bootstrap(bundle: &BootstrapCredsBundle) -> FeedGrant {
+        FeedGrant {
+            user_jwt: bundle.bootstrap_user_jwt().to_string(),
+            user_seed: bundle.bootstrap_user_seed().to_string(),
+            consumers: Vec::new(),
+        }
+    }
+}
+
 /// How the signup round trip ended (CONTRACT §7.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignupOutcome {
@@ -765,6 +777,22 @@ pub(crate) fn jwt_sub_claim(jwt: &str) -> Result<String, SyncError> {
         .ok_or_else(|| SyncError::Hub("the bootstrap JWT payload has no string 'sub' claim".into()))
 }
 
+/// The expiry of a JWT in seconds since the Unix epoch. `None` when it
+/// carries no usable `exp` claim; NATS reads a zero as "never expires".
+pub(crate) fn jwt_expiry(jwt: &str) -> Option<u64> {
+    use base64::Engine as _;
+    let segment = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(segment)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(segment))
+        .ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    payload
+        .get("exp")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|exp| *exp > 0)
+}
+
 /// The subjects the hub's NATS user permissions allow, when the
 /// bootstrap JWT carries them: the publish allow-list names the exact
 /// signup subject and the subscribe allow-list names the reply-inbox
@@ -998,6 +1026,32 @@ impl Wire {
             SignupTransport::Unsupported { .. } => Err(SyncError::Hub(
                 "the hub NATS URL names a transport this build does not speak".into(),
             )),
+        }
+    }
+
+    /// Waits until the wire holds unread bytes or its end; the next read
+    /// call returns either. Unlike the reads it consumes nothing, so a
+    /// caller may drop the wait (a timer, a stop signal) without losing
+    /// part of a frame.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Hub`] when the wire read fails.
+    pub(crate) async fn readable(&mut self) -> Result<(), SyncError> {
+        match self {
+            Wire::Plain(reader) => reader
+                .fill_buf()
+                .await
+                .map(|_| ())
+                .map_err(|e| SyncError::Hub(format!("the hub wire failed: {e}"))),
+            Wire::Ws(ws) => {
+                let WsWire {
+                    stream,
+                    buf,
+                    closed,
+                } = &mut **ws;
+                while buf.is_empty() && next_frame_bytes(stream, buf, closed).await? {}
+                Ok(())
+            }
         }
     }
 

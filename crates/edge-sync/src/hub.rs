@@ -7,16 +7,19 @@
 //! monitoring endpoint (CONTRACT §1: the monitoring port is loopback): a
 //! connected outbound remote shows as one spoke entry (`leafnodes >= 1`
 //! with `is_spoke: true`, verified against nats-server v2.15.3); a lost
-//! link empties the list. The four local change-source components (the
-//! `LOCAL_WAL` stream, the KV and policy buckets) report with the leaf
-//! link until the `JetStream` client wiring lands: they are local `JetStream`
-//! assets whose up/down follows the link health.
+//! link empties the list. The four change-source components (the WAL, the
+//! KV and the policy buckets) are filled by the hub data feed, a
+//! connection of its own, so they report the feed's state
+//! ([`run_pipeline_with_feed`]); without one ([`run_pipeline`]) they
+//! follow the leaf link.
 
 use std::time::Duration;
 
 use edge_health::{Component, ComponentStatus};
 use serde::Deserialize;
+use tokio::sync::watch;
 
+use crate::hub_source::FeedState;
 use crate::offline::{OfflineVerdict, ReconnectBackoff, SignupRecord};
 use crate::signup::{probe_hub, HubAddress, HubReachability, SignupClient, SignupOutcome};
 use crate::types::SyncError;
@@ -26,6 +29,14 @@ use crate::types::SyncError;
 /// mode.
 pub const HUB_COMPONENTS: [Component; 5] = [
     Component::HubLink,
+    Component::WalMirror,
+    Component::KvSource,
+    Component::PolicyFilesSource,
+    Component::PolicyDataSource,
+];
+
+/// The four source components the hub data feed fills.
+const SOURCE_COMPONENTS: [Component; 4] = [
     Component::WalMirror,
     Component::KvSource,
     Component::PolicyFilesSource,
@@ -306,8 +317,14 @@ pub async fn run_signup_phase(config: &HubPipelineConfig) -> Result<SignupPhase,
     match client.signup_in(Some(&config.data_dir)).await? {
         SignupOutcome::SignedUp { feed } => {
             tracing::info!("the hub accepted the signup");
-            if let (Some(feed), Some(slot)) = (feed, config.feed_grant_slot.as_ref()) {
-                let _ = slot.send(Some(feed));
+            if let Some(slot) = config.feed_grant_slot.as_ref() {
+                // A hub that issued no credentials serves the feed under
+                // the bootstrap pair: publish that, so the feed that
+                // waits for this slot always starts.
+                let grant = feed.unwrap_or_else(|| {
+                    std::sync::Arc::new(crate::signup::FeedGrant::bootstrap(&config.bundle))
+                });
+                let _ = slot.send(Some(grant));
             }
             let record = SignupRecord {
                 environment: config.bundle.env_hex()?,
@@ -444,12 +461,59 @@ pub trait HubReporter: Send + Sync {
 /// deadline stops the boot (CONTRACT §7.3). Runs until the reporter's
 /// lifetime ends; the wiring holds it as a background task.
 ///
+/// The source components follow the leaf link here, which does not see a
+/// dead data feed: [`run_pipeline_with_feed`] does.
+///
 /// # Errors
 /// Returns the volume-read error of a failed offline evaluation; the
 /// poll loop itself runs until cancelled.
 pub async fn run_pipeline(
     config: &HubPipelineConfig,
     reporter: &dyn HubReporter,
+) -> Result<(), SyncError> {
+    drive_pipeline(config, reporter, None).await
+}
+
+/// [`run_pipeline`] with the four source components reported from the
+/// state of the hub data feed: down while the feed is dead, up once it is
+/// connected again, whatever the leaf link says. `hub_link` keeps
+/// following the leaf link.
+///
+/// The feed must run beside this pipeline from the start
+/// ([`crate::HubChangeSource::supervise`] over the receiver of the
+/// config's `feed_grant_slot`): the online gate waits for the source
+/// components, so a feed that waited for the gate would never let it
+/// open.
+///
+/// An offline start (CONTRACT §7.3) keeps its sources up, served from the
+/// volume, until the feed has made its first attempt after the
+/// reconnect, and it returns to the online gate, which ends the stale
+/// episode and lifts the serve cap, only once the feed is up.
+///
+/// # Errors
+/// Returns the volume-read error of a failed offline evaluation; the
+/// poll loop itself runs until cancelled.
+pub async fn run_pipeline_with_feed(
+    config: &HubPipelineConfig,
+    reporter: &dyn HubReporter,
+    feed: watch::Receiver<FeedState>,
+) -> Result<(), SyncError> {
+    drive_pipeline(config, reporter, Some(feed)).await
+}
+
+/// The feed state the pipeline reports; a feed whose source is gone reads
+/// as down.
+fn feed_state(feed: &watch::Receiver<FeedState>) -> FeedState {
+    if feed.has_changed().is_err() {
+        return FeedState::Down;
+    }
+    *feed.borrow()
+}
+
+async fn drive_pipeline(
+    config: &HubPipelineConfig,
+    reporter: &dyn HubReporter,
+    feed: Option<watch::Receiver<FeedState>>,
 ) -> Result<(), SyncError> {
     let mut backoff = ReconnectBackoff::default();
     let mut phase = run_signup_phase(config).await?;
@@ -466,6 +530,11 @@ pub async fn run_pipeline(
         _ => None,
     };
     let address = HubAddress::of(&config.bundle)?;
+    // The sources serve the volume after an offline start; they keep that
+    // status until the feed itself has something to report.
+    let mut serving_volume = matches!(phase, SignupPhase::Offline { .. });
+    // Whether the last tick saw every hub-dependent component up.
+    let mut current = false;
     loop {
         let wait = match &phase {
             SignupPhase::Refused { .. } => backoff
@@ -498,12 +567,29 @@ pub async fn run_pipeline(
         if matches!(phase, SignupPhase::Unsupported { .. }) {
             hold_hub_components_down(reporter);
         } else {
-            match probe_leaf_link(config.monitor_port).await {
-                Ok(link) => {
-                    report_link(&link, reporter);
-                }
-                Err(_) => report_link(&LeafLink::MonitorDown, reporter),
+            let link = probe_leaf_link(config.monitor_port)
+                .await
+                .unwrap_or(LeafLink::MonitorDown);
+            // Without a feed the sources follow the link.
+            let sources = feed.as_ref().map_or_else(|| link_as_feed(&link), feed_state);
+            if matches!(phase, SignupPhase::Online) && sources != FeedState::Starting {
+                serving_volume = false;
             }
+            report_hub_link(&link, reporter);
+            if !serving_volume {
+                report_sources(sources, reporter);
+            }
+            let now_current = matches!(phase, SignupPhase::Online)
+                && link == LeafLink::Up
+                && sources == FeedState::Up;
+            if now_current && !current {
+                // Back online: the reporter ends the stale episode the
+                // loss began, and only this lifts the serve cap
+                // (CONTRACT §7.1, §7.4).
+                serve_cap = None;
+                reporter.gate(GateSet::Online);
+            }
+            current = now_current;
         }
         if matches!(phase, SignupPhase::Refused { .. }) {
             match probe_hub(&address).await {
@@ -512,9 +598,9 @@ pub async fn run_pipeline(
                     if let Ok(next) = run_signup_phase(config).await {
                         if matches!(next, SignupPhase::Online) {
                             backoff.reset();
-                            serve_cap = None;
                         }
                         phase = next;
+                        serving_volume = matches!(phase, SignupPhase::Offline { .. });
                         apply_signup_phase(&phase, reporter);
                     }
                 }
@@ -522,13 +608,12 @@ pub async fn run_pipeline(
         } else if matches!(phase, SignupPhase::Offline { .. }) {
             // The offline serve heals when the hub answers again
             // (CONTRACT §7.4): the signup re-runs and, on success, the
-            // pipeline returns to online gating and lifts the serve cap.
+            // pipeline returns to online gating and lifts the serve cap
+            // once the sources are up.
             if let HubReachability::Reachable = probe_hub(&address).await {
                 if let Ok(next) = run_signup_phase(config).await {
                     if matches!(next, SignupPhase::Online) {
-                        serve_cap = None;
                         phase = next;
-                        apply_signup_phase(&phase, reporter);
                     }
                 }
             }
@@ -555,12 +640,7 @@ fn apply_signup_phase(phase: &SignupPhase, reporter: &dyn HubReporter) {
             // The four source components serve the local volume's assets
             // while offline: they report up with the local store, stale
             // with the episode the wiring began.
-            for component in [
-                Component::WalMirror,
-                Component::KvSource,
-                Component::PolicyFilesSource,
-                Component::PolicyDataSource,
-            ] {
+            for component in SOURCE_COMPONENTS {
                 reporter.report(component, ComponentStatus::Up);
             }
         }
@@ -592,21 +672,31 @@ fn hold_hub_components_down(reporter: &dyn HubReporter) {
     }
 }
 
-/// Maps one leaf-link probe onto the hub component statuses (CONTRACT
-/// §7.1): the link decides `hub_link`; the four source components follow
-/// it while their `JetStream` wiring is pending.
-fn report_link(link: &LeafLink, reporter: &dyn HubReporter) {
+/// The source status a pipeline without a feed derives from the link.
+fn link_as_feed(link: &LeafLink) -> FeedState {
+    match link {
+        LeafLink::Up => FeedState::Up,
+        LeafLink::Down | LeafLink::MonitorDown => FeedState::Down,
+    }
+}
+
+/// Reports the leaf link as `hub_link` (CONTRACT §7.1).
+fn report_hub_link(link: &LeafLink, reporter: &dyn HubReporter) {
     let status = match link {
         LeafLink::Up => ComponentStatus::Up,
         LeafLink::Down | LeafLink::MonitorDown => ComponentStatus::Down,
     };
     reporter.report(Component::HubLink, status);
-    for component in [
-        Component::WalMirror,
-        Component::KvSource,
-        Component::PolicyFilesSource,
-        Component::PolicyDataSource,
-    ] {
+}
+
+/// Reports what the feed delivers as the four source components: only a
+/// connected feed is up.
+fn report_sources(feed: FeedState, reporter: &dyn HubReporter) {
+    let status = match feed {
+        FeedState::Up => ComponentStatus::Up,
+        FeedState::Starting | FeedState::Down => ComponentStatus::Down,
+    };
+    for component in SOURCE_COMPONENTS {
         reporter.report(component, status);
     }
 }
@@ -1013,6 +1103,13 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Maps one link probe onto the five components, the way a pipeline
+    /// without a feed reports it.
+    fn report_link(link: &LeafLink, reporter: &dyn HubReporter) {
+        report_hub_link(link, reporter);
+        report_sources(link_as_feed(link), reporter);
+    }
+
     #[test]
     fn the_reporter_sees_the_component_statuses_of_a_link_change() {
         let reporter = RecordingReporter::default();
@@ -1025,5 +1122,214 @@ mod tests {
         report_link(&LeafLink::Down, &reporter);
         let reports = reporter.reports.lock().unwrap();
         assert_eq!(reports[5], (Component::HubLink, ComponentStatus::Down));
+    }
+
+    /// A local monitor whose link answer the test can switch.
+    async fn serve_monitor(up: watch::Receiver<bool>) -> u16 {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let monitor = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = monitor.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = monitor.accept().await {
+                let mut buf = vec![0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = if *up.borrow() {
+                    r#"{"leafnodes":1,"leafs":[{"is_spoke":true}]}"#
+                } else {
+                    r#"{"leafnodes":0,"leafs":[]}"#
+                };
+                let _ = stream
+                    .write_all(format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}").as_bytes())
+                    .await;
+            }
+        });
+        port
+    }
+
+    /// Answers every signup on `listener` with the legacy accepted status.
+    fn serve_signups(listener: tokio::net::TcpListener) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut reader = tokio::io::BufReader::new(stream);
+                let _ = reader.get_mut().write_all(b"INFO {\"server_id\":\"NTEST\"}\r\n").await;
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if line.ends_with("PING\r\n") {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(b"PONG\r\nMSG _INBOX.x 1 14\r\n{\"status\":200}\r\n")
+                            .await;
+                    }
+                    line.clear();
+                }
+            }
+        });
+    }
+
+    impl RecordingReporter {
+        /// The last status of every hub-dependent component, `hub_link`
+        /// first.
+        fn hub_statuses(&self) -> Vec<Option<ComponentStatus>> {
+            let reports = self.reports.lock().unwrap();
+            HUB_COMPONENTS
+                .iter()
+                .map(|component| {
+                    reports.iter().rev().find(|(c, _)| c == component).map(|(_, status)| *status)
+                })
+                .collect()
+        }
+
+        /// Waits until `hub_link` reads `link` and every source reads
+        /// `sources`.
+        async fn expect(&self, link: ComponentStatus, sources: ComponentStatus) {
+            let mut wanted = vec![Some(sources); HUB_COMPONENTS.len()];
+            wanted[0] = Some(link);
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while self.hub_statuses() != wanted {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "expected {wanted:?}, got {:?}",
+                    self.hub_statuses()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    /// The config of a feed-aware pipeline run against a local hub.
+    fn feed_config(name: &str, hub_port: u16, monitor_port: u16) -> HubPipelineConfig {
+        let mut bundle = crate::signup::test_support::valid_bundle();
+        bundle.nats_url = format!("nats://127.0.0.1:{hub_port}");
+        HubPipelineConfig {
+            bundle,
+            backend_url: "http://127.0.0.1:1".into(),
+            monitor_port,
+            leafz_poll: Duration::from_millis(10),
+            data_dir: std::env::temp_dir().join(format!("hub-feed-{name}-{}", std::process::id())),
+            signup_max_age: Duration::from_secs(60),
+            max_stale: None,
+            served: None,
+            fresh_at_millis: None,
+            feed_grant_slot: None,
+        }
+    }
+
+    /// The leaf link stays up all along: a dead feed alone takes the four
+    /// sources down, its recovery brings them back and reports the edge
+    /// online again, which ends the stale episode.
+    #[tokio::test]
+    async fn the_sources_follow_the_feed_and_not_the_leaf_link() {
+        use ComponentStatus::{Down, Up};
+        let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_port = hub.local_addr().unwrap().port();
+        serve_signups(hub);
+        let (link, link_rx) = watch::channel(true);
+        let mut config = feed_config("sources", hub_port, serve_monitor(link_rx).await);
+        let (slot, grants) = watch::channel(None);
+        config.feed_grant_slot = Some(slot);
+        let dir = config.data_dir.clone();
+        let (feed, feed_rx) = watch::channel(FeedState::Starting);
+        let reporter = Arc::new(RecordingReporter::default());
+        let task_reporter = Arc::clone(&reporter);
+        let task = tokio::spawn(async move {
+            run_pipeline_with_feed(&config, task_reporter.as_ref(), feed_rx).await
+        });
+        reporter.expect(Up, Down).await;
+        assert!(
+            grants.borrow().is_some(),
+            "a signup without issued credentials still hands the feed a grant"
+        );
+        feed.send(FeedState::Up).unwrap();
+        reporter.expect(Up, Up).await;
+        for lost in [FeedState::Down, FeedState::Starting] {
+            feed.send(lost).unwrap();
+            reporter.expect(Up, Down).await;
+            let online_reports = reporter.gates.lock().unwrap().len();
+            feed.send(FeedState::Up).unwrap();
+            reporter.expect(Up, Up).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let gates = reporter.gates.lock().unwrap().clone();
+            assert_eq!(gates.len(), online_reports + 1, "one report per recovery");
+            assert_eq!(gates.last(), Some(&GateSet::Online));
+        }
+        link.send(false).unwrap();
+        reporter.expect(Down, Up).await;
+        // The feed is gone for good: its last word does not stand.
+        drop(feed);
+        reporter.expect(Down, Down).await;
+        task.abort();
+        let _ = task.await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An offline start serves the volume with its sources up, whatever
+    /// the link reads. After the reconnect they stay up until the feed has
+    /// tried, and the online gate waits for the feed.
+    #[tokio::test]
+    async fn an_offline_serve_keeps_its_sources_until_the_feed_is_back() {
+        use ComponentStatus::{Down, Up};
+        let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_port = hub.local_addr().unwrap().port();
+        drop(hub);
+        let (_link, link_rx) = watch::channel(true);
+        let (_held, held_rx) = watch::channel(false);
+        let mut config = feed_config("offline", hub_port, serve_monitor(held_rx).await);
+        SignupRecord {
+            environment: config.bundle.env_hex().unwrap(),
+            account: config.bundle.account_pub.clone(),
+            at_millis: now_millis(),
+        }
+        .write(&config.data_dir)
+        .unwrap();
+        config.served = Some(ServedState {
+            generation: "gen-1".into(),
+            marker_position: 10,
+            covered_through: 10,
+        });
+        config.fresh_at_millis = Some(now_millis());
+        let (slot, mut grants) = watch::channel(None);
+        config.feed_grant_slot = Some(slot);
+        let dir = config.data_dir.clone();
+        let (feed, feed_rx) = watch::channel(FeedState::Starting);
+        let reporter = Arc::new(RecordingReporter::default());
+        let task_reporter = Arc::clone(&reporter);
+        let mut linked = config.clone();
+        linked.monitor_port = serve_monitor(link_rx).await;
+        let offline_reporter = Arc::clone(&reporter);
+        let offline_feed = feed_rx.clone();
+        // First run: the hub stays away for many ticks.
+        let offline = tokio::spawn(async move {
+            run_pipeline_with_feed(&config, offline_reporter.as_ref(), offline_feed).await
+        });
+        reporter.expect(Down, Up).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(reporter.hub_statuses()[1..], [Some(Up); 4]);
+        offline.abort();
+        let _ = offline.await;
+
+        // Second run: the hub returns during the offline serve.
+        let online = tokio::spawn(async move {
+            run_pipeline_with_feed(&linked, task_reporter.as_ref(), feed_rx).await
+        });
+        reporter.expect(Up, Up).await;
+        serve_signups(tokio::net::TcpListener::bind(("127.0.0.1", hub_port)).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(8), grants.wait_for(Option::is_some))
+            .await
+            .expect("the offline serve signs up again")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(reporter.hub_statuses()[1..], [Some(Up); 4]);
+        assert!(!reporter.gates.lock().unwrap().contains(&GateSet::Online));
+        feed.send(FeedState::Down).unwrap();
+        reporter.expect(Up, Down).await;
+        feed.send(FeedState::Up).unwrap();
+        reporter.expect(Up, Up).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(reporter.gates.lock().unwrap().last(), Some(&GateSet::Online));
+        assert!(reporter.stops.lock().unwrap().is_empty());
+        online.abort();
+        let _ = online.await;
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
