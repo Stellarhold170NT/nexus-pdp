@@ -61,6 +61,34 @@ async fn a_dropped_store_has_released_its_volume() {
     }
 }
 
+/// The way a process ends: a detached task still holds the store when the
+/// main path has let go of it, and the runtime ends. The end of the
+/// runtime drops the task, and with it closes the store.
+#[test]
+fn a_runtime_that_ends_closes_the_store_a_detached_task_holds() {
+    let root = crate::test_support::temp_root("close-at-runtime-end");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let store = Arc::new(EdgeStore::open(root.clone(), identity()).await.unwrap());
+        store.apply(&tx(1)).await.unwrap();
+        let held = Arc::clone(&store);
+        tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            drop(held);
+        });
+        tokio::task::yield_now().await;
+        drop(store);
+    });
+    let lock = lock_file(&root);
+    assert!(lock.try_lock().is_err(), "the detached task keeps the store open");
+    drop(runtime);
+    assert!(lock.try_lock().is_ok(), "the lock outlived the runtime");
+}
+
 /// A client that outlives the store does not keep the volume: it ends with
 /// the engine.
 #[tokio::test]
@@ -74,6 +102,25 @@ async fn an_outstanding_client_does_not_keep_the_volume() {
         writer.write().await > WRITE_BUDGET,
         "a write on a closed store must not count as a good one"
     );
+}
+
+/// The close a serving store runs while it swaps generations hands the
+/// waiting to another thread: on this one-thread runtime the first poll
+/// already gives the thread back to the requests being served.
+#[tokio::test]
+async fn a_close_does_not_hold_the_serving_thread() {
+    let root = crate::test_support::temp_root("close-off-thread");
+    std::fs::create_dir_all(&root).unwrap();
+    let cache = RecordCache::open_at(&root).await.unwrap();
+    let mut close = std::pin::pin!(cache.close());
+    tokio::select! {
+        biased;
+        _ = &mut close => panic!("the close ran on the serving thread"),
+        () = std::future::ready(()) => {}
+    }
+    close.await.unwrap();
+    let lock = std::fs::File::open(root.join("LOCK")).unwrap();
+    assert!(lock.try_lock().is_ok());
 }
 
 /// The swap closes the superseded engine; the heartbeat goes on, on the

@@ -460,10 +460,12 @@ impl GenerationBuilder for EdgeStore {
             SyncError::Io(format!("generation directory {}: {e}", dir.display()))
         })?;
         let fresh = RecordCache::open_at(&dir).await?;
-        fresh.import(&records)?;
-        // Closed before the sidecar files name the generation complete; the
-        // swap opens the same directory right after.
+        let imported = fresh.import(&records);
+        // Closed off this worker thread, a failed import included, and
+        // before the sidecar files name the generation complete: the swap
+        // opens the same directory right after.
         fresh.close().await?;
+        imported?;
         generations::write_sidecar_files(&dir, envelope)?;
         Ok(generation)
     }
@@ -499,11 +501,21 @@ impl GenerationSwapper for EdgeStore {
         generations::generation_ready(db_path, generation)?;
         let position = generations::read_position(&generation_path(db_path, generation))?;
         let cache = RecordCache::open_at(&generation_path(db_path, generation)).await?;
-        let heartbeat = cache.heartbeat_client()?;
-        write_active(
-            db_path,
-            &generations::marker_of(identity, generation, position),
-        )?;
+        let prepared = cache.heartbeat_client().and_then(|heartbeat| {
+            write_active(
+                db_path,
+                &generations::marker_of(identity, generation, position),
+            )?;
+            Ok(heartbeat)
+        });
+        let heartbeat = match prepared {
+            Ok(heartbeat) => heartbeat,
+            Err(refused) => {
+                // Serving goes on while the unused engine closes.
+                cache.close().await?;
+                return Err(refused);
+            }
+        };
         let mut active = self.active.lock().await;
         let superseded = std::mem::replace(&mut active.cache, cache);
         if self
