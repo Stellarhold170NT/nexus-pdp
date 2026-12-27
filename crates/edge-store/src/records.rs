@@ -29,18 +29,21 @@ use crate::record_key::RecordKey;
 /// headroom on top of the frame the poll itself occupies.
 const ENGINE_OPEN_STACK_BYTES: usize = 16 * 1024 * 1024;
 
-/// The runtime the embedded engine's own tasks live on: the session
-/// tracker, the notification pump, and the datastore maintenance tasks
-/// the open starts. The engines hand those tasks to `tokio::spawn`, so
-/// they land on whatever runtime the open runs under — and every later
-/// request resolves its session through that tracker, which makes the
-/// caller's runtime a hidden dependency of every store call. A runtime
-/// whose only thread a deep-stack poll blocks would then never drive the
-/// tracker again, and the next request would wait forever on a session
-/// registration nobody applies. A dedicated runtime on its own worker
-/// thread breaks that coupling: the engine's tasks stay driven no matter
-/// what the caller's scheduler is doing, so a store call only ever waits
-/// on engine work a live thread is driving. The runtime is shared behind
+/// How long dropping a cache waits for its engine to close. The close
+/// syncs the log, the value log and the directories, which takes from a
+/// fraction of a second to a few seconds on a slow disk; the bound only
+/// keeps a disk that never answers from holding the caller for good.
+const CLOSE_BUDGET: Duration = Duration::from_secs(30);
+
+/// How long an open waits for a directory another process has locked. A
+/// process that is closing keeps the lock for as long as its final syncs
+/// take, so a successor started a moment too early waits that out; a
+/// process that goes on living keeps it, and the open is refused.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+/// The pause between two attempts on a locked directory.
+const LOCK_RETRY_PAUSE: Duration = Duration::from_millis(25);
+
+/// The runtime the futures of [`on_engine_stack`] run under, shared behind
 /// a mutex as a counted handle and never dropped: dropping a runtime
 /// blocks its shutdown, which a caller inside another runtime's async
 /// context is not allowed to do, so a loser of a build race must never
@@ -48,12 +51,35 @@ const ENGINE_OPEN_STACK_BYTES: usize = 16 * 1024 * 1024;
 static ENGINE_TASK_RUNTIME: std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>> =
     std::sync::Mutex::new(None);
 
-/// The engine task runtime, started on first use and kept for the
-/// process lifetime: one worker thread with the engine's deep stack, so
-/// the tasks the open and the datastore start never wait on the caller's
-/// scheduler, and never overflow the default worker stack either.
-/// Concurrent first callers share one build under the mutex, so no
-/// caller is ever left holding a runtime to drop.
+/// One runtime for engine tasks: a single worker thread with the engine's
+/// deep stack, so the tasks never wait on the caller's scheduler, and
+/// never overflow the default worker stack either.
+///
+/// Every persistent or in-memory engine gets one of its own. The engine
+/// hands its tasks — the session tracker, the notification pump, the
+/// datastore maintenance — to `tokio::spawn`, so they land on whatever
+/// runtime the open runs under, and every request resolves its session
+/// through that tracker. On the caller's runtime, a deep-stack poll that
+/// blocks the only thread would leave the tracker undriven and the request
+/// waiting forever. On a runtime shared between engines, the close of one
+/// engine, which syncs its files on the worker thread, would hold up the
+/// open and the close of every other.
+///
+/// # Errors
+/// Returns [`SyncError::Apply`] when the runtime cannot start.
+fn build_engine_runtime() -> Result<tokio::runtime::Runtime, SyncError> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("surrealdb-engine-tasks")
+        .thread_stack_size(ENGINE_OPEN_STACK_BYTES)
+        .enable_all()
+        .build()
+        .map_err(|err| SyncError::Apply(format!("the engine task runtime did not start: {err}")))
+}
+
+/// The shared runtime of [`on_engine_stack`], started on first use and
+/// kept for the process lifetime. Concurrent first callers share one build
+/// under the mutex, so no caller is ever left holding a runtime to drop.
 ///
 /// # Errors
 /// Returns [`SyncError::Apply`] when the runtime cannot start.
@@ -64,17 +90,7 @@ fn engine_task_runtime() -> Result<std::sync::Arc<tokio::runtime::Runtime>, Sync
     if let Some(runtime) = guard.as_ref() {
         return Ok(std::sync::Arc::clone(runtime));
     }
-    let built = std::sync::Arc::new(
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("surrealdb-engine-tasks")
-            .thread_stack_size(ENGINE_OPEN_STACK_BYTES)
-            .enable_all()
-            .build()
-            .map_err(|err| {
-                SyncError::Apply(format!("the engine task runtime did not start: {err}"))
-            })?,
-    );
+    let built = std::sync::Arc::new(build_engine_runtime()?);
     *guard = Some(std::sync::Arc::clone(&built));
     Ok(built)
 }
@@ -127,6 +143,15 @@ const FACTS_GRAPH_DDL: &str = "DEFINE TABLE IF NOT EXISTS actor SCHEMAFULL; \
 
 /// The embedded database the sync path writes and the query loopback
 /// reads.
+///
+/// Dropping the cache closes the engine and returns once it is closed: a
+/// persistent cache has then synced its files and released the lock on its
+/// directory, and the same directory opens again at once, in this process
+/// or the next. The clients handed out by
+/// [`heartbeat_client`](Self::heartbeat_client) and
+/// [`facts_client`](Self::facts_client) end with the cache; their requests
+/// fail afterwards. In async code that must not block a worker thread,
+/// close through [`close`](Self::close).
 pub struct RecordCache {
     /// The embedded engine the cache serves through; the relation
     /// storage of the facts graph reads and writes through it too.
@@ -134,9 +159,61 @@ pub struct RecordCache {
     /// Serializes the apply path: the settled check, the version
     /// classification, and the atomic write must observe one state.
     apply_lock: tokio::sync::Mutex<()>,
+    /// The runtime the engine's own tasks live on; taken by the close,
+    /// which ends it after the engine.
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+impl Drop for RecordCache {
+    fn drop(&mut self) {
+        let Some(runtime) = self.runtime.take() else {
+            return;
+        };
+        // Dropping the last handle also closes the engine, but on a task
+        // nobody can wait for: the lock on the directory would outlive the
+        // store by the time the final syncs take. The close runs on a
+        // thread of its own because a runtime must neither be blocked on
+        // nor dropped inside another runtime's async context.
+        let engine = self.engine.clone();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let closer = std::thread::Builder::new()
+            .name("surrealdb-engine-close".to_string())
+            .stack_size(ENGINE_OPEN_STACK_BYTES)
+            .spawn(move || {
+                let closed = runtime.block_on(engine.shutdown());
+                drop(engine);
+                let _ = closed_tx.send(closed);
+            });
+        if let Err(error) = closer {
+            tracing::error!(%error, "the embedded database close did not start");
+            return;
+        }
+        match closed_rx.recv_timeout(CLOSE_BUDGET) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::error!(%error, "the embedded database did not close cleanly");
+            }
+            Err(error) => tracing::error!(
+                %error,
+                budget_secs = CLOSE_BUDGET.as_secs(),
+                "the embedded database is still closing and may keep its directory locked"
+            ),
+        }
+    }
 }
 
 impl RecordCache {
+    /// Closes the cache off the caller's worker thread and returns once
+    /// the engine is closed, the way a drop does.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Apply`] when the close task does not finish.
+    pub async fn close(self) -> Result<(), SyncError> {
+        tokio::task::spawn_blocking(move || drop(self))
+            .await
+            .map_err(|err| SyncError::Apply(format!("the database close did not finish: {err}")))
+    }
+
     /// Opens an in-memory cache: the unit-test and development shape.
     ///
     /// # Errors
@@ -145,34 +222,34 @@ impl RecordCache {
     pub async fn open_in_memory() -> Result<Self, SyncError> {
         open_on_deep_stack(
             async {
-                let engine = Surreal::new::<Mem>(())
+                Surreal::new::<Mem>(())
                     .await
-                    .map_err(engine_error("the in-memory database did not open"))?;
-                Self::configure(engine).await
+                    .map_err(engine_error("the in-memory database did not open"))
             },
             "the in-memory database did not open",
         )
         .await
     }
 
-    /// Opens a persistent cache over a generation directory.
+    /// Opens a persistent cache over a generation directory. One process
+    /// at a time holds a directory: the operating system frees the lock of
+    /// a process that ended in any way, so a `LOCK` file left on the volume
+    /// means nothing, and a directory another live process holds is refused
+    /// after a bounded wait.
     ///
     /// # Errors
-    /// Returns the error of the engine open after the bounded lock-retry
-    /// window, or of the namespace configuration.
+    /// Returns the error of the engine open, the refusal of a directory
+    /// that stayed locked, or the error of the namespace configuration.
     pub async fn open_at(path: &Path) -> Result<Self, SyncError> {
         let path = path.to_path_buf();
         open_on_deep_stack(
-            async move {
-                let engine = open_kv_with_lock_retry(path).await?;
-                Self::configure(engine).await
-            },
+            open_kv_with_lock_retry(path, LOCK_WAIT),
             "the persistent database did not open",
         )
         .await
     }
 
-    async fn configure(engine: Surreal<Db>) -> Result<Self, SyncError> {
+    async fn configure(engine: &Surreal<Db>) -> Result<(), SyncError> {
         engine
             .use_ns(DATA_NAMESPACE)
             .use_db(DATA_DATABASE)
@@ -194,11 +271,7 @@ impl RecordCache {
             .await
             .map_err(engine_error("the facts tables did not initialize"))?;
         // The relation tables boot the same additive way beside them.
-        super::relations::boot(&engine).await?;
-        Ok(RecordCache {
-            engine,
-            apply_lock: tokio::sync::Mutex::new(()),
-        })
+        super::relations::boot(engine).await
     }
 
     /// A handle bound to the heartbeat namespace (CONTRACT §6: the
@@ -535,80 +608,115 @@ impl RecordCache {
     }
 }
 
-/// Opens the `SurrealKv` engine with the bounded lock-retry window: a
-/// concurrent opener of the same directory (a rebuild swap, a probe)
-/// holds the lock briefly, and the retry outlives that window.
+/// Opens the `SurrealKv` engine, waiting up to `wait` for a directory that
+/// another process has locked. A store of this process has released its
+/// lock by the time its drop returns, so the wait is for a process that is
+/// on its way out.
 ///
 /// # Errors
-/// Returns the mapped open error of a failed attempt, or the lock-timeout
-/// error after the window closes.
-async fn open_kv_with_lock_retry(path: PathBuf) -> Result<Surreal<Db>, SyncError> {
-    let mut last_err = None;
-    for attempt in 0..20 {
-        match Surreal::new::<SurrealKv>(path.clone()).await {
-            Ok(engine) => return Ok(engine),
-            Err(err) => {
-                let msg = err.to_string();
-                let is_lock_race = msg.contains("locked")
-                    || msg.contains("LOCK")
-                    || msg.contains("os error 33")
-                    || msg.contains("Resource temporarily unavailable");
-                if is_lock_race && attempt < 19 {
-                    last_err = Some(err);
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                    continue;
+/// Returns the mapped open error of a failed attempt, or the refusal of a
+/// directory that stayed locked.
+async fn open_kv_with_lock_retry(
+    path: PathBuf,
+    wait: Duration,
+) -> Result<Surreal<Db>, SyncError> {
+    let started = std::time::Instant::now();
+    let mut waiting = false;
+    loop {
+        let err = match Surreal::new::<SurrealKv>(path.clone()).await {
+            Ok(engine) => {
+                if waiting {
+                    tracing::info!(
+                        path = %path.display(),
+                        waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        "the database directory came free"
+                    );
                 }
-                return Err(engine_error(&format!(
-                    "the database at {} did not open",
-                    path.display()
-                ))(err));
+                return Ok(engine);
             }
+            Err(err) => err,
+        };
+        if !is_locked(&err.to_string()) {
+            return Err(engine_error(&format!(
+                "the database at {} did not open",
+                path.display()
+            ))(err));
         }
+        if started.elapsed() >= wait {
+            return Err(SyncError::Apply(format!(
+                "the database at {} did not open: another live process holds it and did not \
+                 release it within {wait:?}; one process at a time may use a data directory: {err}",
+                path.display()
+            )));
+        }
+        if !waiting {
+            waiting = true;
+            tracing::warn!(
+                path = %path.display(),
+                wait_secs = wait.as_secs(),
+                "the database directory is locked by another process; waiting for its release"
+            );
+        }
+        tokio::time::sleep(LOCK_RETRY_PAUSE).await;
     }
-    Err(SyncError::Apply(format!(
-        "the database at {} did not open: {}",
-        path.display(),
-        last_err.map_or_else(|| "lock timeout".into(), |e| e.to_string())
-    )))
 }
 
-/// Polls one engine-open future to completion on a dedicated thread with
-/// a stack deep enough for the nested open of the embedded engine. The
-/// open runs under the engine task runtime, so every task the open
-/// spawns — the session tracker, the notification pump, and the
-/// maintenance tasks of the engine — lands on that runtime and stays
-/// driven by its worker for the process lifetime, whatever the caller's
-/// own scheduler is doing; the async caller only awaits the result.
+/// Whether an engine open failed on the lock of its directory. The engine
+/// reports it as text only.
+fn is_locked(message: &str) -> bool {
+    message.contains("already locked by another process")
+        || message.contains("Resource temporarily unavailable")
+        || message.contains("os error 33")
+}
+
+/// Opens one engine on a dedicated thread with a stack deep enough for the
+/// nested open of the embedded engine, and configures it. The open runs
+/// under a runtime built for this engine, so every task the open spawns
+/// stays driven by that runtime's worker until the cache closes, whatever
+/// the caller's own scheduler is doing; the async caller only awaits the
+/// result. A caller that stops waiting leaves nothing open: the finished
+/// cache drops, and so closes, on the open thread.
 ///
 /// # Errors
 /// Returns [`SyncError::Apply`] when the open thread cannot start, the
 /// engine task runtime cannot start, or the open finishes without a
 /// result, and the open's own error otherwise.
-async fn open_on_deep_stack<T>(
-    open: impl std::future::Future<Output = Result<T, SyncError>> + Send + 'static,
+async fn open_on_deep_stack(
+    open: impl std::future::Future<Output = Result<Surreal<Db>, SyncError>> + Send + 'static,
     what: &str,
-) -> Result<T, SyncError>
-where
-    T: Send + 'static,
-{
-    let runtime = engine_task_runtime()?;
+) -> Result<RecordCache, SyncError> {
+    let open_cache = move || -> Result<RecordCache, SyncError> {
+        let runtime = build_engine_runtime()?;
+        let engine = runtime.block_on(async {
+            let engine = open.await?;
+            if let Err(err) = RecordCache::configure(&engine).await {
+                // The directory must not stay locked behind the refusal.
+                let _ = engine.shutdown().await;
+                return Err(err);
+            }
+            Ok(engine)
+        })?;
+        Ok(RecordCache {
+            engine,
+            apply_lock: tokio::sync::Mutex::new(()),
+            runtime: Some(runtime),
+        })
+    };
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("surrealdb-engine-open".to_string())
         .stack_size(ENGINE_OPEN_STACK_BYTES)
         .spawn(move || {
-            let _ = result_tx.send(runtime.block_on(open));
+            let _ = result_tx.send(open_cache());
         })
         .map_err(|err| {
             SyncError::Apply(format!("{what}: the engine open did not start: {err}"))
         })?;
-    match result_rx.await {
-        Ok(Ok(engine)) => Ok(engine),
-        Ok(Err(err)) => Err(err),
-        Err(_) => Err(SyncError::Apply(format!(
+    result_rx.await.unwrap_or_else(|_| {
+        Err(SyncError::Apply(format!(
             "{what}: the engine open did not finish"
-        ))),
-    }
+        )))
+    })
 }
 
 /// Runs one future to completion on a dedicated thread with the engine's
@@ -623,9 +731,9 @@ where
 /// deep-polled methods — an integration test, a tool — runs its futures
 /// here.
 ///
-/// The future runs under the engine task runtime's context, so tasks it
-/// spawns land beside the engine's own tasks; a panic inside the future
-/// propagates to the caller.
+/// The future runs under a runtime that lives as long as the process, so
+/// tasks it spawns outlive the call; a panic inside the future propagates
+/// to the caller.
 ///
 /// # Errors
 /// Returns [`SyncError::Apply`] when the deep thread cannot start.
@@ -652,8 +760,8 @@ where
 /// One store operation deeper than one request: the closure builds the
 /// operation's future on the deep thread and the join hands the result
 /// back. The engine's own tasks — the session tracker above all, which
-/// every request resolves its session through — live on the engine task
-/// runtime, so an operation never waits on the caller's scheduler: the
+/// every request resolves its session through — live on the runtime of the
+/// engine, so an operation never waits on the caller's scheduler: the
 /// waker that ends its wait is always a live thread's to fire.
 ///
 /// # Errors

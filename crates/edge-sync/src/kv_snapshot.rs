@@ -544,6 +544,18 @@ impl KvSnapshotStore {
             .await
             .map_err(|join| SyncError::Io(format!("the KV snapshot write task failed: {join}")))?
     }
+
+    /// Settles every plane `wanted` marks. Each is tried, whatever became
+    /// of the one before it; the first failure is returned.
+    async fn settle_planes(&self, wanted: [bool; 2]) -> Result<(), SyncError> {
+        let mut settled = Ok(());
+        for plane in KvPlane::ALL {
+            if wanted[plane.index()] {
+                settled = settled.and(self.settle(plane).await);
+            }
+        }
+        settled
+    }
 }
 
 impl Shared {
@@ -555,6 +567,18 @@ impl Shared {
 
     /// Writes the plane's document unless the one on disk is current.
     fn persist(&self, plane: KvPlane) -> Result<(), SyncError> {
+        self.persist_with(plane, publish)
+    }
+
+    /// [`persist`](Self::persist) with the step that puts the bytes on
+    /// disk as a parameter. That step runs without the `planes` lock, so
+    /// entries keep merging meanwhile; the plane is marked durable only
+    /// up to the state the document was made of.
+    fn persist_with(
+        &self,
+        plane: KvPlane,
+        publish: impl FnOnce(&Path, &[u8]) -> std::io::Result<()>,
+    ) -> Result<(), SyncError> {
         let _writer = lock(&self.writers[plane.index()]);
         let (slots, through_seq, generation) = {
             let planes = lock(&self.planes);
@@ -717,11 +741,7 @@ impl ChangeApplier for KvSnapshotStore {
         }
         // A replay waits too: the write that carried the entry may have
         // failed.
-        for plane in KvPlane::ALL {
-            if touched[plane.index()] {
-                self.settle(plane).await?;
-            }
-        }
+        self.settle_planes(touched).await?;
         Ok(Some(outcomes))
     }
 
@@ -737,11 +757,13 @@ impl ChangeApplier for KvSnapshotStore {
 
     /// Always everything: the hub sequences of a plane are sparse and
     /// entries may arrive in any order, so no position proves that
-    /// nothing below it is missing. Completes a document write an
-    /// earlier pass could not finish.
+    /// nothing below it is missing. Retries a document write an earlier
+    /// pass could not finish; one that fails again does not end the pass,
+    /// which may carry entries of the other plane. The plane stays owed,
+    /// claims no position, and is retried by the next pass.
     async fn resume_point(&self) -> Result<ResumePoint, SyncError> {
-        for plane in KvPlane::ALL {
-            self.settle(plane).await?;
+        if let Err(error) = self.settle_planes([true; 2]).await {
+            tracing::warn!(%error, "a KV snapshot document is still not on disk; retrying");
         }
         Ok(ResumePoint::Everything)
     }
@@ -1460,6 +1482,95 @@ mod convergence_tests {
             store.applied_position().await.unwrap(),
             Some(KV_POSITION_BASE + 10)
         );
+    }
+
+    /// An entry that merges while a document is being written is not in
+    /// that document: the write marks durable only what it contained,
+    /// and the newer entry still gets a write of its own.
+    #[tokio::test]
+    async fn a_write_marks_durable_only_what_it_contained() {
+        let dir = TempDir::new();
+        let store = KvSnapshotStore::open(&dir.0).unwrap();
+        let path = dir.document("policy-data.json");
+        let merge = |entry: KvEntry| {
+            lock(&store.shared.planes)[KvPlane::PolicyData.index()].merge(entry);
+        };
+        merge(data("a", 10, b"[10]"));
+        store
+            .shared
+            .persist_with(KvPlane::PolicyData, |path, raw| {
+                merge(data("a", 11, b"[11]"));
+                merge(data("b", 12, b"[12]"));
+                publish(path, raw)
+            })
+            .unwrap();
+        assert_eq!(on_disk(&path, "a").as_deref(), Some(&b"[10]"[..]));
+        assert_eq!(on_disk(&path, "b"), None);
+        assert_eq!(
+            store.applied_position().await.unwrap(),
+            Some(KV_POSITION_BASE + 10),
+            "the position covers an entry the document does not hold"
+        );
+        // The redelivery settles only once the newer entry is on disk.
+        assert_eq!(
+            apply(&store, &data("b", 12, b"[12]")).await,
+            ApplyOutcome::Replayed
+        );
+        assert_eq!(on_disk(&path, "a").as_deref(), Some(&b"[11]"[..]));
+        assert_eq!(on_disk(&path, "b").as_deref(), Some(&b"[12]"[..]));
+        assert_eq!(
+            store.applied_position().await.unwrap(),
+            Some(KV_POSITION_BASE + 12)
+        );
+    }
+
+    /// The planes are written apart: while the document of one cannot be
+    /// written, the other keeps ingesting and reaching the disk, in the
+    /// window that carries both and in every later pass. The failed
+    /// plane claims nothing and completes once its document can be
+    /// written again.
+    #[tokio::test]
+    async fn a_plane_that_cannot_be_written_does_not_stall_the_other() {
+        for (blocked, other) in [
+            (KvPlane::PolicyData, KvPlane::PolicyFiles),
+            (KvPlane::PolicyFiles, KvPlane::PolicyData),
+        ] {
+            let dir = TempDir::new();
+            let store = Arc::new(KvSnapshotStore::open(&dir.0).unwrap());
+            let source = Arc::new(DrainingSource::default());
+            let ingestor =
+                Ingestor::new(store.clone(), source.clone(), 4, Duration::from_millis(1));
+            let document = |plane: KvPlane| dir.document(&format!("{}.json", plane.name()));
+            // A directory in the document's place refuses the rename.
+            std::fs::create_dir(document(blocked)).unwrap();
+
+            source.push(&entry(blocked, "k", 10, Some(b"[10]")));
+            source.push(&entry(other, "k", 11, Some(b"[11]")));
+            assert!(ingestor.catch_up_once().await.is_err());
+            assert_eq!(
+                on_disk(&document(other), "k").as_deref(),
+                Some(&b"[11]"[..]),
+                "the shared window left {other:?} off the disk"
+            );
+
+            source.push(&entry(other, "k", 12, Some(b"[12]")));
+            ingestor.catch_up_once().await.unwrap();
+            assert_eq!(
+                on_disk(&document(other), "k").as_deref(),
+                Some(&b"[12]"[..]),
+                "a later pass did not reach {other:?}"
+            );
+            // The blocked plane is still owed, not forgotten.
+            let again = entry_to_transaction(&entry(blocked, "k", 10, Some(b"[10]")));
+            assert!(store.apply(&again).await.is_err());
+
+            std::fs::remove_dir(document(blocked)).unwrap();
+            ingestor.catch_up_once().await.unwrap();
+            assert_eq!(
+                on_disk(&document(blocked), "k").as_deref(),
+                Some(&b"[10]"[..])
+            );
+        }
     }
 
     /// Pushes one more entry, below everything handed out so far, right
