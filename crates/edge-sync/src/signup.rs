@@ -92,10 +92,41 @@ const REPLY_INBOX_PREFIX: &str = "_INBOX.";
 /// reference edge's issued credentials and stream config, 2026-12-26).
 pub const WAL_SUBJECT_PREFIX: &str = "opal.wal.";
 
-/// The status a protocol-level refusal maps onto: the hub rejected the
-/// exchange before any status document existed, which is a credential
-/// rejection (`-ERR 'Authorization Violation'` and friends).
+/// The status a protocol-level refusal of the credentials maps onto: the
+/// hub rejected the exchange before any status document existed
+/// (`-ERR 'Authorization Violation'` and friends).
 const PROTOCOL_REFUSAL_STATUS: u16 = 401;
+
+/// The status every other protocol-level refusal maps onto (a connection
+/// limit, a restart): the hub turned the exchange away, not the
+/// credentials.
+const PROTOCOL_UNAVAILABLE_STATUS: u16 = 503;
+
+/// Whether the detail of an `-ERR` line rejects the credentials or what
+/// they permit, as opposed to only ending the connection.
+pub(crate) fn rejects_credentials(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    [
+        "authenti",
+        "authoriz",
+        "permissions violation",
+        "expired",
+        "revoked",
+    ]
+    .iter()
+    .any(|word| detail.contains(word))
+}
+
+/// The refusal an `-ERR` with this detail ends the signup in.
+fn protocol_refusal(detail: &str) -> SignupOutcome {
+    SignupOutcome::Refused {
+        status: if rejects_credentials(detail) {
+            PROTOCOL_REFUSAL_STATUS
+        } else {
+            PROTOCOL_UNAVAILABLE_STATUS
+        },
+    }
+}
 
 /// The control-plane address the signup dials.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,6 +328,18 @@ pub struct FeedGrant {
     pub user_jwt: String,
     pub user_seed: String,
     pub consumers: Vec<String>,
+}
+
+impl FeedGrant {
+    /// The grant of a hub that issued no credentials (the legacy status
+    /// reply): the bootstrap pair, naming no consumer.
+    pub(crate) fn bootstrap(bundle: &BootstrapCredsBundle) -> FeedGrant {
+        FeedGrant {
+            user_jwt: bundle.bootstrap_user_jwt().to_string(),
+            user_seed: bundle.bootstrap_user_seed().to_string(),
+            consumers: Vec::new(),
+        }
+    }
 }
 
 /// How the signup round trip ended (CONTRACT §7.3).
@@ -765,6 +808,22 @@ pub(crate) fn jwt_sub_claim(jwt: &str) -> Result<String, SyncError> {
         .ok_or_else(|| SyncError::Hub("the bootstrap JWT payload has no string 'sub' claim".into()))
 }
 
+/// The expiry of a JWT in seconds since the Unix epoch. `None` when it
+/// carries no usable `exp` claim; NATS reads a zero as "never expires".
+pub(crate) fn jwt_expiry(jwt: &str) -> Option<u64> {
+    use base64::Engine as _;
+    let segment = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(segment)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(segment))
+        .ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    payload
+        .get("exp")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|exp| *exp > 0)
+}
+
 /// The subjects the hub's NATS user permissions allow, when the
 /// bootstrap JWT carries them: the publish allow-list names the exact
 /// signup subject and the subscribe allow-list names the reply-inbox
@@ -1001,6 +1060,32 @@ impl Wire {
         }
     }
 
+    /// Waits until the wire holds unread bytes or its end; the next read
+    /// call returns either. Unlike the reads it consumes nothing, so a
+    /// caller may drop the wait (a timer, a stop signal) without losing
+    /// part of a frame.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Hub`] when the wire read fails.
+    pub(crate) async fn readable(&mut self) -> Result<(), SyncError> {
+        match self {
+            Wire::Plain(reader) => reader
+                .fill_buf()
+                .await
+                .map(|_| ())
+                .map_err(|e| SyncError::Hub(format!("the hub wire failed: {e}"))),
+            Wire::Ws(ws) => {
+                let WsWire {
+                    stream,
+                    buf,
+                    closed,
+                } = &mut **ws;
+                while buf.is_empty() && next_frame_bytes(stream, buf, closed).await? {}
+                Ok(())
+            }
+        }
+    }
+
     /// Reads one CRLF-terminated protocol line; `None` means the peer
     /// closed the wire. Over WebSocket the bytes of successive data
     /// frames concatenate into one stream the line parser reads — a
@@ -1175,9 +1260,7 @@ async fn exchange(
             error = %preview(error),
             "the hub refused the signup at the protocol level"
         );
-        return Ok(SignupOutcome::Refused {
-            status: PROTOCOL_REFUSAL_STATUS,
-        });
+        return Ok(protocol_refusal(error));
     }
     let greeting = parse_greeting(&greeting_line)?;
     ExchangeStage::PublishingRequest.store(stage);
@@ -1234,9 +1317,7 @@ async fn exchange(
                 error = %preview(error),
                 "the hub refused the signup at the protocol level"
             );
-            return Ok(SignupOutcome::Refused {
-                status: PROTOCOL_REFUSAL_STATUS,
-            });
+            return Ok(protocol_refusal(error));
         }
         if line.starts_with("PONG") {
             continue;
@@ -2053,6 +2134,26 @@ mod tests {
             "a -ERR is a credential refusal at the protocol level"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn only_a_credential_refusal_maps_onto_401() {
+        for (detail, expected) in [
+            ("'Authorization Violation'", 401),
+            ("'User Authentication Expired'", 401),
+            (
+                "'Permissions Violation for Publish to \"opal.signup.x\"'",
+                401,
+            ),
+            ("'maximum connections exceeded'", 503),
+            ("'Stale Connection'", 503),
+        ] {
+            assert_eq!(
+                protocol_refusal(detail),
+                SignupOutcome::Refused { status: expected },
+                "{detail}"
+            );
+        }
     }
 
     #[tokio::test]

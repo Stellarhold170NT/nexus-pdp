@@ -12,30 +12,66 @@
 //! reference edge and its leaf, 2026-12-26: the consumer is created
 //! through the hub's `HUB.API` `JetStream` API prefix, the deliveries
 //! carry `JetStream` headers whose reply subject is the ack subject, and
-//! the edge acknowledges every delivery). The ingest pipeline then pulls
+//! the edge acknowledges every delivery it takes). The ingest pipeline then pulls
 //! from the buffer with the same resume-from-applied-position contract
 //! as the durable local WAL.
 //!
 //! The feed speaks the same wire shapes as the signup exchange (edge-sync
 //! `signup.rs`): the server greets first, the client sends the `CONNECT`
-//! the greeting demands, then binds the consumer and subscribes the
-//! delivery subject before the `PING`. Every `MSG`/`HMSG` payload on the
+//! the greeting demands, subscribes the delivery subjects and only then
+//! binds the consumers. Every `MSG`/`HMSG` payload on the
 //! delivery subscription is one JSON change transaction; a payload that
 //! does not decode is dropped with a warning, never invented into a
 //! transaction. A duplicate position (a mirror replay after a reconnect)
 //! replaces the buffered copy only when its content differs; the
 //! convergent merge settles either way, so the ingest result never
 //! depends on the replay.
+//!
+//! The feed outlives its connections. A lost one is dialed again after a
+//! jittered backoff and binds the same durables; the bind resets each
+//! consumer to its ack floor (measured on nats-server 2.15.3: the
+//! entries delivered without an ack come again, the acknowledged ones do
+//! not, whatever deliver policy the request names), so the hub continues
+//! where the acks stopped and the buffer keeps what it already holds. The
+//! KV binds name sequence 1 instead and get the whole current state of
+//! their bucket, removal markers included. A consumer the hub has dropped
+//! leaves the bind unanswered.
+//!
+//! The hub pushes to whoever subscribes the delivery subject, and it
+//! counts a connection that died without a close as a subscriber until its
+//! own pings time out. So the subscription comes before the reset: the
+//! other way round the reset delivers everything again to the dead
+//! connection. The reset also restarts the consumer's delivery sequence at
+//! 1, and from there every delivery counts up by one. A number that is
+//! missing is an entry that went elsewhere: the feed ends the connection
+//! and binds again instead of reading on past it.
+//!
+//! The consumers of the live hub (2.14.4, read from its bind answers on
+//! 2026-12-27) have the ack policy `flow_control` and no ack wait. Such a
+//! consumer ignores a reply to the ack subject. What acknowledges is the
+//! answer to its flow-control request, when its headers name the last
+//! delivery that arrived; without them the consumer stops for good after
+//! `max_ack_pending` (1000) entries and goes on sending heartbeats. No
+//! timer delivers an entry again there, only a reset does.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
-use crate::kv_snapshot::{decode_kv_entry, entry_to_transaction, KvEntry};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::bundle::BootstrapCredsBundle;
+use crate::kv_snapshot::{
+    decode_kv_entry, entry_to_transaction, KvEntry, KvOperation, KV_PLANE_STRIDE, KV_POSITION_BASE,
+};
+use crate::offline::{ReconnectBackoff, SignupRecord, RECONNECT_BACKOFF_CEILING};
 use crate::signup::{
-    greeting_connect, inbox_suffix, jwt_sub_claim, parse_greeting, permitted_wal_subject,
-    protocol_error, signup_transport, unsupported_reason, FeedGrant, HubAddress, SignupTransport,
-    Wire, WAL_SUBJECT_PREFIX,
+    greeting_connect, inbox_suffix, jwt_expiry, jwt_sub_claim, parse_greeting,
+    permitted_wal_subject, protocol_error, rejects_credentials, signup_transport, unsupported_reason, FeedGrant,
+    HubAddress, SignupClient, SignupOutcome, SignupTransport, Wire, WAL_SUBJECT_PREFIX,
 };
 use crate::types::{ChangeTransaction, SyncError};
 
@@ -43,7 +79,13 @@ use super::source::ChangeSource;
 
 /// The connect/read budget of the feed handshake: the signup's hub
 /// probe window applies here too, so a silent hub never hangs the boot.
-const FEED_TIMEOUT: std::time::Duration = crate::signup::HUB_PROBE_TIMEOUT;
+const FEED_TIMEOUT: Duration = crate::signup::HUB_PROBE_TIMEOUT;
+
+/// The budget of one whole supervised handshake. It lies above the sum
+/// of the per-answer budgets, so a consumer bind the hub leaves
+/// unanswered is reported as such, and a hub that only trickles control
+/// lines still ends the attempt.
+const HANDSHAKE_BUDGET: Duration = Duration::from_secs(30);
 
 /// The quiet budget of a connected feed: the hub's fact-pack (the
 /// snapshot the ingest applies) should begin arriving once the data
@@ -52,133 +94,290 @@ const FEED_TIMEOUT: std::time::Duration = crate::signup::HUB_PROBE_TIMEOUT;
 /// a connection failure. The budget pins the live-hub observation the
 /// boot smoke made: the signup accepted, the leaf linked, and the data
 /// subject still carried nothing after 50 seconds.
-pub const FEED_QUIET_BUDGET: std::time::Duration = std::time::Duration::from_secs(50);
+pub const FEED_QUIET_BUDGET: Duration = Duration::from_secs(50);
+
+/// The largest frame the feed reads: the hard cap a nats-server puts on
+/// `max_payload`. A larger size is a corrupt line, not a delivery.
+const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// The ack wait every bind names. The hub keeps its own consumer
+/// configuration and only reads this.
+const ACK_WAIT: Duration = Duration::from_secs(600);
+
+/// The pauses between the offers of one late entry ([`LateEntry`]); after
+/// the last one it is dropped.
+const LATE_PAUSES: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(60),
+    Duration::from_secs(600),
+    Duration::from_secs(3600),
+];
+
+/// How many late entries one window carries. The store takes a good part
+/// of a second for each, and a new change waits for the window before it.
+const LATE_WINDOW: usize = 4;
+
+/// How long due late entries let new ones go first before they get a
+/// window in between.
+const LATE_PATIENCE: Duration = Duration::from_secs(5);
+
+/// The clocks of a supervised feed (the tests shrink them).
+#[derive(Debug, Clone, Copy)]
+struct FeedTiming {
+    /// How long a connection may stay silent before the feed sends its
+    /// own `PING`. A half-open connection carries no close, so silence
+    /// is the only sign of it.
+    idle_ping: Duration,
+    /// How long that `PING` may stay unanswered before the connection
+    /// counts as dead.
+    pong_budget: Duration,
+    /// The budget of one started frame with its answer.
+    frame_budget: Duration,
+    /// How long a connection must have lasted for the next loss to start
+    /// the reconnect backoff over; a hub that accepts and drops at once
+    /// keeps climbing it.
+    settled_after: Duration,
+    /// Divides the reconnect delays; 1 outside the tests.
+    backoff_divisor: u32,
+}
+
+impl Default for FeedTiming {
+    fn default() -> Self {
+        FeedTiming {
+            idle_ping: Duration::from_secs(20),
+            pong_budget: Duration::from_secs(10),
+            frame_budget: Duration::from_secs(60),
+            settled_after: Duration::from_secs(30),
+            backoff_divisor: 1,
+        }
+    }
+}
+
+/// Whether the hub data feed is delivering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FeedState {
+    /// No connection attempt has ended yet: the feed waits for its first
+    /// grant or runs its first handshake.
+    #[default]
+    Starting,
+    /// The hub confirmed the subscriptions of the current connection and
+    /// started every consumer over on it, so nothing is still owed to an
+    /// earlier connection. It does not say that the backlog has been
+    /// applied.
+    Up,
+    /// The connection ended, could not be made, or the feed was stopped.
+    /// What was buffered before still reaches the pipeline.
+    Down,
+    /// Down, and the hub also rejected the credentials this edge asked
+    /// for a new grant with. An expired grant alone reads
+    /// [`FeedState::Down`]: its renewal is still open. The feed keeps
+    /// retrying, and this stands until the hub accepts the edge again.
+    Rejected,
+}
+
+/// What a supervised feed runs on ([`HubChangeSource::supervise`]).
+pub struct HubFeedConfig {
+    /// The bundle inside `PDP_API_KEY`: the hub address, and the
+    /// credentials a renewal signs up with.
+    pub bundle: BootstrapCredsBundle,
+    /// The data directory with the signup identity and the signup record.
+    pub data_dir: PathBuf,
+    /// The slot the signup publishes its grant into
+    /// ([`crate::HubPipelineConfig::feed_grant_slot`]). The feed dials
+    /// once it holds a grant, and a later grant replaces the current one
+    /// at the next connection.
+    pub grants: watch::Receiver<Option<Arc<FeedGrant>>>,
+    /// Stops the feed when it turns true. A dropped sender is not a stop.
+    pub shutdown: watch::Receiver<bool>,
+}
+
+/// A running supervised feed.
+pub struct HubFeed {
+    /// The change source the ingest pipelines read; the KV side is
+    /// [`KvSourceView::new`] over it. Dropping every handle of the source
+    /// ends the feed.
+    pub source: Arc<HubChangeSource>,
+    /// The feed state, for [`crate::hub::run_pipeline_with_feed`].
+    pub state: watch::Receiver<FeedState>,
+    /// The one task of the feed. It ends on the shutdown signal, or once
+    /// the source is dropped.
+    pub task: JoinHandle<()>,
+}
 
 /// The hub data feed as one change source. The buffer holds the
 /// transactions the WAL subscription delivered, ordered by position, and
 /// the KV entries the granted KV consumers delivered (the cold-start
 /// data); the ingest pipelines fetch out of both from the applied
-/// position on.
+/// position on. The buffer outlives the connections: the hub forgets an
+/// entry once it is acknowledged, so from then on this copy is the one
+/// that must reach the store.
 pub struct HubChangeSource {
     inner: Mutex<FeedBuffer>,
-    /// The deliver subjects of the KV bindings this connection
-    /// subscribed: a frame on one of them is a KV entry, not a WAL
-    /// transaction.
-    kv_deliver_subjects: Vec<String>,
+    state: watch::Sender<FeedState>,
 }
 
 #[derive(Default)]
 struct FeedBuffer {
     transactions: Vec<ChangeTransaction>,
+    /// The transactions the last fetch handed out. They stay here until
+    /// the pipeline asks for a later position, which proves them settled;
+    /// a pass that failed to apply them asks for them again.
+    handed_out: Vec<ChangeTransaction>,
+    /// The positions held above that the hub saw, or is about to see, an
+    /// ack for: this copy is the last one, so it leaves the buffer only
+    /// through the pipeline.
+    owed: BTreeSet<u64>,
+    /// The acknowledged entries that lie below the position the pipeline
+    /// asks from.
+    late: Vec<LateEntry>,
+    /// The last window carried late entries.
+    late_served: bool,
     kv_entries: Vec<KvEntry>,
+    /// The deliver subjects of the KV bindings the current connection
+    /// subscribed: a frame on one of them is a KV entry, not a WAL
+    /// transaction.
+    kv_deliver_subjects: Vec<String>,
     newest_seen: Option<u64>,
     newest_kv_seen: Option<u64>,
     last_live: Option<Instant>,
 }
 
+/// An acknowledged transaction below the position the pipeline asks from.
+/// The position order of the stream is not the settlement order: the entry
+/// may never have reached the store, so it is handed out and the
+/// convergent merge decides. That is what CONTRACT §8 makes safe: a write
+/// lands only when its (version, transaction id) sorts after the stored
+/// one, whatever the arrival order, and a replayed change has no effect.
+///
+/// The position the pipeline asks from says nothing about an entry below
+/// it, so a pass that failed looks like one that succeeded. The entry is
+/// therefore offered several times over more than an hour
+/// ([`LATE_PAUSES`]); a repeated offer settles as a replay.
+struct LateEntry {
+    transaction: ChangeTransaction,
+    due: Instant,
+    offers: usize,
+}
+
 impl HubChangeSource {
-    /// Dials the bundle's NATS URL under the signup's feed grant,
-    /// subscribes the WAL subject the credentials name, and leaves the
-    /// reader task buffering what the hub publishes. The connection
-    /// failure is an error of this call; everything after the handshake
-    /// (a close, a refusal, an undecodable payload) only ends the
-    /// reader, and the feed keeps answering the pipeline with what it
-    /// buffered — the edge serves the volume data until the feed
-    /// returns.
+    /// An empty source, with the KV deliver subjects of its connection.
+    fn buffering(kv_deliver_subjects: Vec<String>) -> Self {
+        Self {
+            inner: Mutex::new(FeedBuffer {
+                kv_deliver_subjects,
+                ..FeedBuffer::default()
+            }),
+            state: watch::Sender::new(FeedState::Starting),
+        }
+    }
+
+    /// Dials the bundle's NATS URL under the signup's feed grant and
+    /// binds the consumers it names. The first connection failure is an
+    /// error of this call. Afterwards the feed reconnects by itself with
+    /// the reconnect backoff until the source is dropped, and it keeps
+    /// answering the pipeline with what it buffered. It has no signup
+    /// identity, so it cannot renew an expired grant and no stop signal
+    /// reaches it: [`HubChangeSource::supervise`] does both.
     ///
     /// # Errors
     /// Returns [`SyncError::Hub`] when the subject derivation fails or
     /// the handshake produces no subscription (connect, greeting,
     /// subscription, or write failure within [`FEED_TIMEOUT`]).
     pub async fn connect(
-        bundle: &crate::bundle::BootstrapCredsBundle,
+        bundle: &BootstrapCredsBundle,
         grant: Option<&FeedGrant>,
-    ) -> Result<std::sync::Arc<Self>, SyncError> {
-        let address = HubAddress::of(bundle)?;
-        // The feed dials under the issued credentials the grant carries
-        // (the hub provisions the data plane under the signup's NATS
-        // user); without a grant the bootstrap credentials ride, the
-        // shape the stub exchanges and the legacy replies hold.
-        let (jwt, seed) = match grant {
-            Some(grant) => (grant.user_jwt.as_str(), grant.user_seed.as_str()),
-            None => (
-                bundle.bootstrap_user_jwt(),
-                bundle.bootstrap_user_seed(),
-            ),
+    ) -> Result<Arc<Self>, SyncError> {
+        let grant = grant.map_or_else(|| FeedGrant::bootstrap(bundle), FeedGrant::clone);
+        let supervisor = FeedSupervisor {
+            address: HubAddress::of(bundle)?,
+            bundle: bundle.clone(),
+            data_dir: None,
+            grants: None,
+            grant: Some(Arc::new(grant)),
+            renew: false,
+            refusal_logged: false,
+            rejected: false,
+            acks: AckAccess::Assumed,
+            timing: FeedTiming::default(),
         };
-        let subject = feed_wal_subject(jwt);
-        // Every consumer the signup reply names binds: the WAL source and
-        // the KV sources the cold-start data rides (the live capture of
-        // the reference edge, 2026-12-26: `wal-source-…` on `OPAL_WAL`,
-        // `data-source-…` on `KV_POLICY_DATA`, `kv-source-…` on
-        // `KV_POLICY_FILES`).
-        let bindings = grant.map_or_else(Vec::new, feed_bindings);
-        let kv_deliver_subjects: Vec<String> = bindings
-            .iter()
-            .filter(|binding| binding.stream != WAL_STREAM)
-            .map(|binding| binding.deliver_subject.clone())
-            .collect();
-        let transport = signup_transport(&bundle.nats_url);
-        if let SignupTransport::Unsupported { scheme } = transport {
-            return Err(SyncError::Hub(format!(
-                "the hub data feed cannot dial the hub: {}",
-                unsupported_reason(&scheme)
-            )));
-        }
-        let nats_url = bundle.nats_url.clone();
-        let jwt = jwt.to_string();
-        let seed = seed.to_string();
-        let connect = tokio::time::timeout(FEED_TIMEOUT, async {
-            let mut wire = Wire::connect(&nats_url, &address, transport)
-                .await
-                .map_err(|e| SyncError::Hub(format!("the hub data feed failed to connect: {e}")))?;
-            subscribe(&mut wire, &subject, &bindings, &jwt, &seed).await?;
-            Ok::<_, SyncError>(wire)
-        })
-        .await
-        .map_err(|_| SyncError::Hub("the hub data feed did not answer within the budget".into()))??;
-
-        tracing::info!(
-            subject = %subject,
-            kv_subjects = kv_deliver_subjects.len(),
-            "the hub data feed connected"
-        );
-
-        let source = std::sync::Arc::new(Self {
-            inner: Mutex::new(FeedBuffer::default()),
-            kv_deliver_subjects,
-        });
-        let reader_source = std::sync::Arc::clone(&source);
+        let link = supervisor.dial(FEED_TIMEOUT).await.map_err(|f| f.error)?;
+        let source = Arc::new(Self::buffering(Vec::new()));
+        let (weak, dropped) = (Arc::downgrade(&source), source.feed_state());
         tokio::spawn(async move {
-            read_feed(connect, reader_source).await;
-        });
-        // The quiet monitor: one distinct error when the connected
-        // subscription delivers nothing within the quiet budget. It exits
-        // at the first data frame; a late delivery after the error still
-        // ingests through the reader, so the line never fakes a failure
-        // the feed recovered from.
-        let quiet_monitor_source = std::sync::Arc::clone(&source);
-        tokio::spawn(async move {
-            let connected_at = Instant::now();
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                let last_live = quiet_monitor_source.last_live();
-                if last_live.is_some() {
-                    return;
-                }
-                if let Some(quiet_for) = feed_silence(None, connected_at, FEED_QUIET_BUDGET) {
-                    tracing::error!(
-                        quiet_for_secs = quiet_for.as_secs(),
-                        budget_secs = FEED_QUIET_BUDGET.as_secs(),
-                        "the hub published nothing on the data feed within the quiet budget: \
-                         the signed-up data subscription delivered no transaction, so no \
-                         snapshot can ingest"
-                    );
-                    return;
-                }
+            tokio::select! {
+                () = source_dropped(dropped) => {}
+                () = supervisor.run(weak, Some(link)) => {}
             }
         });
         Ok(source)
+    }
+
+    /// Starts the feed as one background task and returns at once: it
+    /// waits for the signup's grant, dials, and from then on keeps the
+    /// feed alive. A lost connection is dialed again after a jittered
+    /// backoff (CONTRACT §7.4), and a grant that expired or that the hub
+    /// refuses is renewed through a new signup. Must be called inside a
+    /// Tokio runtime.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Hub`] when the bundle names no usable hub
+    /// address or a transport this build does not speak; no retry can
+    /// change either.
+    pub fn supervise(config: HubFeedConfig) -> Result<HubFeed, SyncError> {
+        Self::supervise_with(config, FeedTiming::default())
+    }
+
+    fn supervise_with(config: HubFeedConfig, timing: FeedTiming) -> Result<HubFeed, SyncError> {
+        let supervisor = FeedSupervisor {
+            address: HubAddress::of(&config.bundle)?,
+            bundle: config.bundle,
+            data_dir: Some(config.data_dir),
+            grants: Some(config.grants),
+            grant: None,
+            renew: false,
+            refusal_logged: false,
+            rejected: false,
+            acks: AckAccess::Assumed,
+            timing,
+        };
+        supervisor.transport()?;
+        let source = Arc::new(Self::buffering(Vec::new()));
+        let state = source.feed_state();
+        let (weak, dropped) = (Arc::downgrade(&source), source.feed_state());
+        let shutdown = config.shutdown;
+        let task = tokio::spawn(async move {
+            // Dropping the losing branch closes the socket: every
+            // buffered entry is complete, and one whose ack was not sent
+            // is delivered again on the next bind.
+            tokio::select! {
+                biased;
+                () = stop_requested(shutdown) => tracing::info!("the hub data feed stopped"),
+                () = source_dropped(dropped) => {}
+                () = supervisor.run(weak.clone(), None) => {}
+            }
+            if let Some(source) = weak.upgrade() {
+                source.set_state(FeedState::Down);
+            }
+        });
+        Ok(HubFeed {
+            source,
+            state,
+            task,
+        })
+    }
+
+    /// The feed state. The channel closes when the source is dropped.
+    #[must_use]
+    pub fn feed_state(&self) -> watch::Receiver<FeedState> {
+        self.state.subscribe()
+    }
+
+    fn set_state(&self, state: FeedState) {
+        self.state.send_if_modified(|current| {
+            let changed = *current != state;
+            *current = state;
+            changed
+        });
     }
 
     /// Buffers one wire frame: `line` is the protocol line, `headers`
@@ -199,28 +398,26 @@ impl HubChangeSource {
     fn buffer_frame(&self, line: &str, headers: &str, payload: &[u8]) {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         let subject = tokens.get(1).copied().unwrap_or_default();
-        // `MSG <subject> <sid> [reply] <size>` and
-        // `HMSG <subject> <sid> [reply] <hdr> <total>`: with the verb
-        // counted in, a reply subject rides at the fourth token of a
-        // five-token `MSG` line and of a six-token `HMSG` line.
-        let reply = match (tokens.first().copied(), tokens.len()) {
-            (Some("MSG"), 5) | (Some("HMSG"), 6) => Some(tokens[3]),
-            _ => None,
-        };
+        let reply = reply_subject(&tokens);
 
         if subject.is_empty() {
             return;
         }
-        if payload.is_empty() {
+        // A removed KV key arrives as an acknowledged delivery on the
+        // bucket subject with no payload: data, unlike the control frames.
+        let bucket_frame = subject.starts_with(crate::kv_snapshot::KV_SUBJECT_PREFIX);
+        let kv_removal =
+            payload.is_empty() && bucket_frame && reply.is_some_and(|r| r.starts_with(ACK_PREFIX));
+        if payload.is_empty() && !kv_removal {
             // A JetStream idle-heartbeat or flow-control frame: control,
             // not data — the quiet budget keeps counting true silence.
             tracing::trace!(subject = %subject, "the hub data feed carried a control frame");
             return;
         }
-        let kv_frame = subject.starts_with(crate::kv_snapshot::KV_SUBJECT_PREFIX)
-            || self.kv_deliver_subjects.iter().any(|kv| kv == subject);
+        let kv_frame =
+            bucket_frame || self.lock().kv_deliver_subjects.iter().any(|kv| kv == subject);
         if kv_frame {
-            let Some(entry) = decode_kv_entry(subject, reply, headers, payload) else {
+            let Some(mut entry) = decode_kv_entry(subject, reply, headers, payload) else {
                 tracing::warn!(
                     subject = %subject,
                     bytes = payload.len(),
@@ -228,6 +425,10 @@ impl HubChangeSource {
                 );
                 return;
             };
+            if kv_removal {
+                // A purge marker removes the key like a delete marker.
+                entry.operation = KvOperation::Delete;
+            }
             self.buffer_entry(entry);
             return;
         }
@@ -240,12 +441,10 @@ impl HubChangeSource {
             return;
         };
         let mut buffer = self.lock();
-        if let Err(slot) = buffer
-            .transactions
-            .binary_search_by_key(&transaction.position, |tx| tx.position)
-        {
-            buffer.transactions.insert(slot, transaction);
+        if reply.is_some_and(|r| r.starts_with(ACK_PREFIX)) {
+            buffer.owed.insert(transaction.position);
         }
+        buffer.insert(transaction);
         if buffer
             .newest_seen
             .is_none_or(|newest| newest < buffer.transactions.last().map_or(0, |tx| tx.position))
@@ -254,6 +453,7 @@ impl HubChangeSource {
         }
         buffer.last_live = Some(Instant::now());
     }
+
 
     /// Buffers one decoded KV entry: a redelivery of the same key keeps
     /// only the strictly newest hub sequence (the KV bucket holds one
@@ -281,6 +481,707 @@ impl HubChangeSource {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
+
+impl FeedBuffer {
+    /// Inserts one transaction in position order; a position already held
+    /// keeps its copy.
+    fn insert(&mut self, transaction: ChangeTransaction) {
+        if let Err(slot) = self
+            .transactions
+            .binary_search_by_key(&transaction.position, |tx| tx.position)
+        {
+            self.transactions.insert(slot, transaction);
+        }
+    }
+
+    /// Moves the acknowledged entries below `from` that no pass settled
+    /// to the late ones, and drops the rest of what lies below it.
+    /// `settled` names the positions the last window proves settled.
+    fn sort_out_below(&mut self, from: u64, settled: &BTreeSet<u64>) {
+        let keep = self.transactions.partition_point(|tx| tx.position < from);
+        for transaction in self.transactions.drain(..keep) {
+            let held = self
+                .late
+                .iter()
+                .any(|late| late.transaction.transaction_id == transaction.transaction_id);
+            if held
+                || settled.contains(&transaction.position)
+                || !self.owed.contains(&transaction.position)
+            {
+                continue;
+            }
+            tracing::info!(
+                position = transaction.position,
+                asked_from = from,
+                "the hub data feed delivered a change below the applied position: \
+                 it goes through the convergent merge"
+            );
+            self.late.push(LateEntry {
+                transaction,
+                due: Instant::now(),
+                offers: 0,
+            });
+        }
+        self.owed = self.owed.split_off(&from);
+    }
+
+    /// The late entries of the next window. New changes go first: a
+    /// revoke must not wait behind replays. So the late entries come when
+    /// no change is waiting, a few at a time, and when they have waited
+    /// long enough, in every other window. Those never offered before
+    /// lead, for they may be news as well.
+    fn offer_late(&mut self, limit: usize) -> Vec<ChangeTransaction> {
+        let now = Instant::now();
+        let overdue = self.late.iter().any(|late| late.due + LATE_PATIENCE <= now);
+        self.late_served =
+            self.transactions.is_empty() || (overdue && !self.late_served);
+        if !self.late_served {
+            return Vec::new();
+        }
+        self.late
+            .sort_by_key(|late| (late.due > now, late.offers, late.transaction.position));
+        // A full window asks the pipeline to read on from behind it.
+        let count = LATE_WINDOW.min(limit.saturating_sub(1)).max(1);
+        let mut window = Vec::new();
+        for late in self.late.iter_mut().take(count).filter(|late| late.due <= now) {
+            window.push(late.transaction.clone());
+            late.due = now + LATE_PAUSES.get(late.offers).copied().unwrap_or_default();
+            late.offers += 1;
+        }
+        self.late.retain(|late| late.offers <= LATE_PAUSES.len());
+        window.sort_by_key(|tx| tx.position);
+        window
+    }
+}
+
+/// The reply-subject prefix of a `JetStream` delivery: the ack target.
+const ACK_PREFIX: &str = "$JS.ACK.";
+
+/// The reply-subject prefix of a `JetStream` flow-control request.
+const FLOW_CONTROL_PREFIX: &str = "$JS.FC.";
+
+/// The reply subject of a split delivery line, when it names one:
+/// `MSG <subject> <sid> [reply] <size>` and
+/// `HMSG <subject> <sid> [reply] <header size> <total size>`.
+fn reply_subject<'a>(tokens: &[&'a str]) -> Option<&'a str> {
+    match (tokens.first().copied(), tokens.len()) {
+        (Some("MSG"), 5..) | (Some("HMSG"), 6..) => Some(tokens[3]),
+        _ => None,
+    }
+}
+
+/// What an ack subject says about its delivery.
+#[derive(Debug, PartialEq, Eq)]
+struct Delivery<'a> {
+    consumer: &'a str,
+    /// The sequence of the entry in its stream.
+    stream_seq: u64,
+    /// The number the consumer gave this delivery.
+    number: u64,
+}
+
+/// Reads `$JS.ACK.[<domain>.<account>.]<stream>.<consumer>.<delivered>.
+/// <stream seq>.<consumer seq>.<timestamp>.<pending>`, the bracketed part
+/// only across a `JetStream` domain. `None` for a shape this feed does not
+/// know, which then goes unchecked.
+fn delivery_of(ack: &str) -> Option<Delivery<'_>> {
+    let tokens: Vec<&str> = ack.strip_prefix(ACK_PREFIX)?.split('.').collect();
+    let base = match tokens.len() {
+        7 => 0,
+        9.. => 2,
+        _ => return None,
+    };
+    Some(Delivery {
+        consumer: tokens[base + 1],
+        stream_seq: tokens[base + 3].parse().ok()?,
+        number: tokens[base + 4].parse().ok()?,
+    })
+}
+
+/// Resolves once the stop signal is raised, and never when its sender is
+/// gone without raising it: nobody can ask for the stop any more, and a
+/// feed that ended there would silently stop carrying revokes.
+async fn stop_requested(mut shutdown: watch::Receiver<bool>) {
+    if shutdown.wait_for(|stop| *stop).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Resolves once the source, the owner of the state channel, is dropped.
+async fn source_dropped(mut state: watch::Receiver<FeedState>) {
+    while state.changed().await.is_ok() {}
+}
+
+/// Why one feed connection ended, or could not be made.
+#[derive(Debug)]
+struct FeedFailure {
+    error: SyncError,
+    /// The grant is what failed (expired or refused credentials, a
+    /// consumer the hub no longer holds), so dialing again under the same
+    /// grant cannot help: sign up again first.
+    renew: bool,
+    /// The hub denied the publish of an ack.
+    acks_denied: bool,
+}
+
+impl From<SyncError> for FeedFailure {
+    fn from(error: SyncError) -> Self {
+        FeedFailure {
+            error,
+            renew: false,
+            acks_denied: false,
+        }
+    }
+}
+
+impl FeedFailure {
+    /// The connection failed; the grant may still be good.
+    fn link(reason: impl Into<String>) -> Self {
+        SyncError::Hub(reason.into()).into()
+    }
+
+    /// The hub does not serve this grant.
+    fn grant(reason: impl Into<String>) -> Self {
+        FeedFailure {
+            renew: true,
+            ..Self::link(reason)
+        }
+    }
+
+    /// An `-ERR` the hub answered: an authentication or permission
+    /// refusal rejects the grant, anything else (a stale connection, a
+    /// connection limit, a restart) only ends the connection.
+    fn refusal(line: &str) -> Self {
+        let detail = protocol_error(line).unwrap_or(line);
+        let reason = format!("the hub refused the data feed: {detail}");
+        if rejects_credentials(detail) {
+            Self::grant(reason)
+        } else {
+            Self::link(reason)
+        }
+    }
+
+    fn read(error: &SyncError) -> Self {
+        Self::link(format!("the hub data feed read failed: {error}"))
+    }
+}
+
+/// One connection past its handshake.
+struct FeedLink {
+    wire: Wire,
+    /// The `PING`s of the handshake the hub has not answered yet. The
+    /// answer to the last one confirms the subscriptions: a refusal of
+    /// them arrives before it.
+    pongs_owed: u32,
+    kv_deliver_subjects: Vec<String>,
+    /// The deliveries that arrived before the binds were answered. None
+    /// of them is acknowledged yet.
+    early: Vec<WireFrame>,
+    /// How far each bound consumer has counted.
+    progress: Vec<ConsumerProgress>,
+    /// The hub denied the acks of an earlier connection: the feed stays
+    /// down until one went through on this one.
+    acks_unproven: bool,
+    /// An ack is out with a `PING` behind it, which a denial would precede.
+    ack_probed: bool,
+}
+
+impl FeedLink {
+    fn may_read_up(&self) -> bool {
+        !self.acks_unproven && self.awaited().is_none()
+    }
+
+    /// A consumer whose bind answer counts deliveries that have not
+    /// arrived yet.
+    fn awaited(&self) -> Option<&ConsumerProgress> {
+        self.progress
+            .iter()
+            .find(|progress| progress.next.is_some_and(|next| next <= progress.announced))
+    }
+
+    /// Checks one frame against the count of its consumer. Every delivery
+    /// carries the next number, and a heartbeat names the last one; a
+    /// consumer that was reset starts over at 1.
+    fn count_delivery(&mut self, frame: &WireFrame) -> Result<(), FeedFailure> {
+        let missed = |durable: &str, next: u64, got: u64| {
+            FeedFailure::link(format!(
+                "the hub data feed missed a delivery of {durable}: expected number {next}, the hub is at {got}"
+            ))
+        };
+        if let Some(delivery) = frame.reply().and_then(delivery_of) {
+            let number = delivery.number;
+            if let Some(progress) = self.progress.iter_mut().find(|p| p.durable == delivery.consumer) {
+                match progress.next {
+                    Some(next) if number != next && number != 1 => {
+                        return Err(missed(delivery.consumer, next, number));
+                    }
+                    _ => progress.next = Some(number.saturating_add(1)),
+                }
+                progress.arrived = Some((number, delivery.stream_seq));
+            }
+        } else if let Some(last) = frame.last_consumer_sequence() {
+            let subject = frame.subject();
+            if let Some(progress) = self.progress.iter().find(|p| p.deliver_subject == subject) {
+                if let Some(next) = progress.next.filter(|next| last >= *next) {
+                    return Err(missed(&progress.durable, next, last));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl FeedLink {
+    /// What this frame asks the feed to publish, if anything: the ack of a
+    /// delivery, or the answer to a flow-control request, which arrives on
+    /// its own or, once the consumer stalled, named in a heartbeat.
+    fn answer_to(&self, frame: &WireFrame) -> Option<String> {
+        let target = frame.reply().or_else(|| frame.control_header("Nats-Consumer-Stalled"))?;
+        if let Some(rest) = target.strip_prefix(FLOW_CONTROL_PREFIX) {
+            // `$JS.FC.<stream>.<consumer>.<token>`
+            let consumer = rest.split('.').nth(1).unwrap_or_default();
+            let arrived = self
+                .progress
+                .iter()
+                .find(|progress| progress.durable == consumer)
+                .and_then(|progress| progress.arrived);
+            return Some(match arrived {
+                Some((number, stream_seq)) => {
+                    let headers = format!(
+                        "NATS/1.0\r\nNats-Last-Consumer: {number}\r\nNats-Last-Stream: {stream_seq}\r\n\r\n"
+                    );
+                    format!("HPUB {target} {0} {0}\r\n{headers}\r\n", headers.len())
+                }
+                None => format!("PUB {target} 0\r\n\r\n"),
+            });
+        }
+        // The reply subject of a plain publish is the producer's own
+        // request channel, not ours to answer.
+        let consumer = delivery_of(target).map(|delivery| delivery.consumer);
+        let by_flow_control = self
+            .progress
+            .iter()
+            .any(|p| p.acks_by_flow_control && Some(p.durable.as_str()) == consumer);
+        (target.starts_with(ACK_PREFIX) && !by_flow_control)
+            .then(|| format!("PUB {target} 0\r\n\r\n"))
+    }
+}
+
+/// The delivery count of one bound consumer.
+struct ConsumerProgress {
+    durable: String,
+    deliver_subject: String,
+    /// The number the next delivery carries; `None` until one tells.
+    next: Option<u64>,
+    /// The number and the stream sequence of the last delivery that
+    /// arrived.
+    arrived: Option<(u64, u64)>,
+    /// The deliveries the hub had counted when it answered the bind.
+    announced: u64,
+    /// The consumer takes the flow-control answers as its acks and
+    /// ignores any other.
+    acks_by_flow_control: bool,
+}
+
+/// One `MSG` or `HMSG` with its body.
+struct WireFrame {
+    line: String,
+    headers: String,
+    payload: Vec<u8>,
+}
+
+impl WireFrame {
+    /// Reads the body `line` announces. `None` for a line that announces
+    /// none (`+OK`, a re-sent `INFO`).
+    async fn read(wire: &mut Wire, line: String) -> Result<Option<WireFrame>, FeedFailure> {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let with_headers = match tokens.first().copied() {
+            Some("MSG") => false,
+            Some("HMSG") => true,
+            _ => return Ok(None),
+        };
+        let malformed = || FeedFailure::link("the hub data feed carried a malformed delivery line");
+        let size = |back: usize| {
+            tokens
+                .len()
+                .checked_sub(back)
+                .filter(|index| *index >= 3)
+                .and_then(|index| tokens[index].parse::<usize>().ok())
+                .filter(|size| *size <= MAX_FRAME_BYTES)
+                .ok_or_else(malformed)
+        };
+        let total = size(1)?;
+        let header = if with_headers { size(2)? } else { 0 };
+        if header > total {
+            return Err(malformed());
+        }
+        let mut blob = wire
+            .read_exact(total)
+            .await
+            .map_err(|e| FeedFailure::read(&e))?;
+        wire.read_exact(2).await.map_err(|e| FeedFailure::read(&e))?;
+        let payload = blob.split_off(header);
+        Ok(Some(WireFrame {
+            headers: String::from_utf8_lossy(&blob).into_owned(),
+            payload,
+            line,
+        }))
+    }
+
+    fn subject(&self) -> &str {
+        self.line.split_whitespace().nth(1).unwrap_or_default()
+    }
+
+    fn reply(&self) -> Option<&str> {
+        reply_subject(&self.line.split_whitespace().collect::<Vec<_>>())
+    }
+
+    /// The delivery number an idle heartbeat names as the last one sent.
+    fn last_consumer_sequence(&self) -> Option<u64> {
+        self.control_header("Nats-Last-Consumer")?.parse().ok()
+    }
+
+    /// A header of a control frame without a reply subject.
+    fn control_header(&self, wanted: &str) -> Option<&str> {
+        if !self.payload.is_empty() || self.reply().is_some() {
+            return None;
+        }
+        self.headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case(wanted).then(|| value.trim())
+        })
+    }
+}
+
+/// Keeps one feed alive. One task owns the socket and does all of its
+/// reads and writes in turn, so a `PONG` never lands inside an ack.
+struct FeedSupervisor {
+    bundle: BootstrapCredsBundle,
+    address: HubAddress,
+    /// Where the signup identity lives; without it no renewal can run.
+    data_dir: Option<PathBuf>,
+    grants: Option<watch::Receiver<Option<Arc<FeedGrant>>>>,
+    grant: Option<Arc<FeedGrant>>,
+    /// The hub refused the current grant: sign up before the next dial.
+    renew: bool,
+    /// The refused renewal has been logged; the retries stay at debug.
+    refusal_logged: bool,
+    /// The hub rejected the credentials of the last answered renewal.
+    rejected: bool,
+    acks: AckAccess,
+    timing: FeedTiming,
+}
+
+/// Whether the hub takes the acks of this edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AckAccess {
+    /// Nothing says otherwise.
+    Assumed,
+    /// The hub denied an ack, and none has gone through since.
+    Denied,
+}
+
+impl FeedSupervisor {
+    /// Connects, reads until the connection ends, and starts over after
+    /// the backoff. Every path back to the dial goes through that delay,
+    /// so no failure can spin. Returns only when the source is dropped or
+    /// no grant can ever arrive.
+    async fn run(mut self, source: Weak<HubChangeSource>, mut link: Option<FeedLink>) {
+        if !self.first_grant().await {
+            tracing::warn!("the signup ended without a data-feed grant: the feed stays down");
+            return;
+        }
+        let mut backoff = ReconnectBackoff::default();
+        loop {
+            let connected = match link.take() {
+                Some(link) => Ok(link),
+                None => self.establish().await,
+            };
+            let failure = match connected {
+                Ok(link) => {
+                    let connected_at = Instant::now();
+                    let Some(failure) = self.read_link(link, &source).await else {
+                        return;
+                    };
+                    if connected_at.elapsed() >= self.timing.settled_after {
+                        backoff.reset();
+                    }
+                    failure
+                }
+                Err(failure) => failure,
+            };
+            self.renew |= failure.renew;
+            if failure.acks_denied {
+                self.acks = AckAccess::Denied;
+            }
+            {
+                let Some(source) = source.upgrade() else {
+                    return;
+                };
+                // A connection that came up is an acceptance.
+                self.rejected &= *source.state.borrow() != FeedState::Up;
+                source.set_state(if self.rejected {
+                    FeedState::Rejected
+                } else {
+                    FeedState::Down
+                });
+            }
+            let delay = jittered(backoff.next().unwrap_or(RECONNECT_BACKOFF_CEILING))
+                / self.timing.backoff_divisor;
+            tracing::warn!(
+                error = %failure.error,
+                retry_in_ms = delay.as_millis(),
+                "the hub data feed is down; the edge serves what it already applied"
+            );
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Waits for the signup's first grant; `false` when its sender is
+    /// gone without one.
+    async fn first_grant(&mut self) -> bool {
+        if self.grant.is_none() {
+            if let Some(grants) = &mut self.grants {
+                if let Ok(grant) = grants.wait_for(Option::is_some).await {
+                    self.grant.clone_from(&grant);
+                }
+            }
+        }
+        self.grant.is_some()
+    }
+
+    /// One connection attempt under the newest grant, renewing it first
+    /// when the hub refused it or it has expired.
+    async fn establish(&mut self) -> Result<FeedLink, FeedFailure> {
+        if let Some(grants) = &mut self.grants {
+            if grants.has_changed().unwrap_or(false) {
+                if let Some(grant) = grants.borrow_and_update().clone() {
+                    self.grant = Some(grant);
+                    self.renew = false;
+                    self.rejected = false;
+                }
+            }
+        }
+        let expired = self
+            .grant
+            .as_ref()
+            .and_then(|grant| jwt_expiry(&grant.user_jwt))
+            .is_some_and(|expiry| {
+                u64::try_from(crate::hub::now_millis() / 1000).is_ok_and(|now| now >= expiry)
+            });
+        if let Some(data_dir) = self.data_dir.clone().filter(|_| self.renew || expired) {
+            // Whatever the signup answers, the next attempt dials again
+            // unless the grant is known to be expired: the hub can stay
+            // silent on a signup of an identity it still serves.
+            self.renew = false;
+            self.grant = Some(self.sign_up_again(&data_dir).await?);
+        }
+        self.dial(HANDSHAKE_BUDGET).await
+    }
+
+    /// Signs up again with the stored identity. A refusal removes nothing
+    /// and is retried with the backoff (CONTRACT §7.4).
+    async fn sign_up_again(
+        &mut self,
+        data_dir: &std::path::Path,
+    ) -> Result<Arc<FeedGrant>, FeedFailure> {
+        let outcome = SignupClient::new(&self.bundle)
+            .signup_in(Some(data_dir))
+            .await
+            .map_err(|e| FeedFailure::link(format!("the grant renewal failed: {e}")))?;
+        match outcome {
+            SignupOutcome::SignedUp { feed } => {
+                self.refusal_logged = false;
+                self.rejected = false;
+                tracing::info!("the hub renewed the data-feed grant");
+                // The hub accepted this edge just now; the record says so.
+                let recorded = self.bundle.env_hex().and_then(|environment| {
+                    SignupRecord {
+                        environment,
+                        account: self.bundle.account_pub.clone(),
+                        at_millis: crate::hub::now_millis(),
+                    }
+                    .write(data_dir)
+                });
+                if let Err(error) = recorded {
+                    tracing::warn!(error = %error, "the signup record was not refreshed");
+                }
+                Ok(feed.unwrap_or_else(|| Arc::new(FeedGrant::bootstrap(&self.bundle))))
+            }
+            SignupOutcome::Refused { status } => {
+                // 401 and 403 reject who asks. Any other status refuses
+                // this signup only, and the edge heals on (CONTRACT §7.4).
+                self.rejected = matches!(status, 401 | 403);
+                if !std::mem::replace(&mut self.refusal_logged, true) {
+                    tracing::warn!(status, "the hub refuses this edge's signup while it heals");
+                }
+                Err(FeedFailure::link(format!(
+                    "the hub refused the grant renewal with status {status}"
+                )))
+            }
+            SignupOutcome::Unsupported { reason } => Err(FeedFailure::link(reason)),
+        }
+    }
+
+    /// The transport of the bundle's NATS URL.
+    fn transport(&self) -> Result<SignupTransport, SyncError> {
+        match signup_transport(&self.bundle.nats_url) {
+            SignupTransport::Unsupported { scheme } => Err(SyncError::Hub(format!(
+                "the hub data feed cannot dial the hub: {}",
+                unsupported_reason(&scheme)
+            ))),
+            transport => Ok(transport),
+        }
+    }
+
+    /// Dials the hub under the current grant and binds every consumer it
+    /// names: the WAL source and the KV sources the cold-start data rides
+    /// (the live capture of the reference edge, 2026-12-26:
+    /// `wal-source-…` on `OPAL_WAL`, `data-source-…` on `KV_POLICY_DATA`,
+    /// `kv-source-…` on `KV_POLICY_FILES`).
+    async fn dial(&self, budget: Duration) -> Result<FeedLink, FeedFailure> {
+        let Some(grant) = &self.grant else {
+            return Err(FeedFailure::link("the hub data feed holds no grant"));
+        };
+        let transport = self
+            .transport()
+            .map_err(FeedFailure::from)?;
+        let subject = feed_wal_subject(&grant.user_jwt);
+        let bindings = feed_bindings(grant);
+        let kv_deliver_subjects: Vec<String> = bindings
+            .iter()
+            .filter(|binding| binding.stream != WAL_STREAM)
+            .map(|binding| binding.deliver_subject.clone())
+            .collect();
+        let link = tokio::time::timeout(budget, async {
+            let wire = tokio::time::timeout(
+                FEED_TIMEOUT,
+                Wire::connect(&self.bundle.nats_url, &self.address, transport),
+            )
+            .await
+            .map_err(|_| FeedFailure::link("the hub data feed connection timed out"))?
+            .map_err(|e| {
+                FeedFailure::link(format!("the hub data feed failed to connect: {e}"))
+            })?;
+            let mut link = FeedLink {
+                wire,
+                pongs_owed: 0,
+                kv_deliver_subjects,
+                early: Vec::new(),
+                progress: Vec::new(),
+                acks_unproven: self.acks == AckAccess::Denied,
+                ack_probed: false,
+            };
+            subscribe(&mut link, &subject, &bindings, grant).await?;
+            Ok::<_, FeedFailure>(link)
+        })
+        .await
+        .map_err(|_| FeedFailure::link("the hub data feed did not answer within the budget"))??;
+        tracing::info!(
+            subject = %subject,
+            kv_subjects = link.kv_deliver_subjects.len(),
+            "the hub data feed connected"
+        );
+        Ok(link)
+    }
+
+    /// Reads one connection until it ends. `None` means the source is
+    /// gone and nobody reads the feed any more.
+    async fn read_link(
+        &mut self,
+        mut link: FeedLink,
+        source: &Weak<HubChangeSource>,
+    ) -> Option<FeedFailure> {
+        source.upgrade()?.lock().kv_deliver_subjects =
+            std::mem::take(&mut link.kv_deliver_subjects);
+        let connected_at = Instant::now();
+        let mut quiet_reported = false;
+        // The unanswered liveness probe; the `PING` that closed the
+        // handshake is the first one.
+        let mut probed_at = Some(Instant::now());
+        for frame in std::mem::take(&mut link.early) {
+            match tokio::time::timeout(
+                self.timing.frame_budget,
+                accept_frame(&mut link, source, &frame),
+            )
+            .await
+            {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => return None,
+                Ok(Err(failure)) => return Some(failure),
+                Err(_) => return Some(FeedFailure::link("the hub data feed cannot be written")),
+            }
+        }
+        loop {
+            if !link.acks_unproven {
+                self.acks = AckAccess::Assumed;
+            }
+            if connected_at.elapsed() >= self.timing.pong_budget {
+                if let Some(progress) = link.awaited() {
+                    return Some(FeedFailure::link(format!(
+                        "the hub counted {} deliveries of {} that did not arrive here",
+                        progress.announced, progress.durable
+                    )));
+                }
+            }
+            let wait = probed_at.map_or(self.timing.idle_ping, |at| {
+                self.timing.pong_budget.saturating_sub(at.elapsed())
+            });
+            match tokio::time::timeout(wait, link.wire.readable()).await {
+                Ok(Ok(())) => {
+                    probed_at = None;
+                    let frame = read_frame_into(&mut link, source);
+                    match tokio::time::timeout(self.timing.frame_budget, frame).await {
+                        Ok(Ok(true)) => {}
+                        Ok(Ok(false)) => return None,
+                        Ok(Err(failure)) => return Some(failure),
+                        Err(_) => {
+                            return Some(FeedFailure::link("the hub data feed stalled in a frame"))
+                        }
+                    }
+                }
+                Ok(Err(error)) => return Some(FeedFailure::read(&error)),
+                Err(_) if probed_at.is_some() => {
+                    return Some(FeedFailure::link(
+                        "the hub data feed went silent: the hub left a liveness PING unanswered",
+                    ))
+                }
+                Err(_) => {
+                    let ping = link.wire.send(b"PING\r\n");
+                    match tokio::time::timeout(self.timing.pong_budget, ping).await {
+                        Ok(Ok(())) => {}
+                        _ => return Some(FeedFailure::link("the hub data feed cannot be written")),
+                    }
+                    link.pongs_owed = link.pongs_owed.saturating_add(1);
+                    probed_at = Some(Instant::now());
+                }
+            }
+            // One distinct error when the connected subscription delivers
+            // nothing within the quiet budget. A late delivery still
+            // ingests, so the line never fakes a failure.
+            if !quiet_reported {
+                let last_live = source.upgrade()?.last_live();
+                if let Some(quiet_for) = feed_silence(last_live, connected_at, FEED_QUIET_BUDGET) {
+                    quiet_reported = true;
+                    tracing::error!(
+                        quiet_for_secs = quiet_for.as_secs(),
+                        budget_secs = FEED_QUIET_BUDGET.as_secs(),
+                        "the hub published nothing on the data feed within the quiet budget: \
+                         the signed-up data subscription delivered no transaction, so no \
+                         snapshot can ingest"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A random delay in the upper half of `ceiling`: edges that lost the
+/// same hub do not return in step, and none returns at once.
+fn jittered(ceiling: Duration) -> Duration {
+    ceiling.mul_f64(0.5 + rand::random::<f64>() / 2.0)
+}
+
 
 /// The consumer-config document the consumer bind publishes: an explicit
 /// ack policy (every delivery is acknowledged on its reply subject), all
@@ -310,70 +1211,74 @@ fn consumer_config(binding: &FeedBinding) -> String {
             "deliver_subject": binding.deliver_subject,
             "deliver_policy": "all",
             "ack_policy": "explicit",
-            "ack_wait": 600_000_000_000u64,
+            "ack_wait": u64::try_from(ACK_WAIT.as_nanos()).unwrap_or(u64::MAX),
             "max_ack_pending": 1024,
             "replay_policy": "instant"
         }
     });
     if let Some(filter) = filter {
         config["config"]["filter_subject"] = serde_json::Value::String(filter);
+        // A bucket holds the current value of each key, and the KV store
+        // resumes from no position: every bind asks for the whole state
+        // again. Without a sequence the reset resumes behind the last ack,
+        // and an entry that was acknowledged but never reached the disk
+        // would stay missing.
+        config["seq"] = serde_json::Value::from(1);
     }
     config.to_string()
 }
 
 /// The handshake of one feed connection: greeting, the `CONNECT` the
 /// greeting demands (the issued feed credentials, or the bootstrap
-/// pair), one `CONSUMER.RESET` and one delivery subscription per binding
-/// the grant names (the WAL source, then the KV sources the cold-start
-/// data rides), and the liveness `PING` — on the wire the bundle's URL
-/// names. The issued feed JWT's subscribe allow-list grants the
-/// environment's subjects (the live capture of the reference's issued
+/// pair), the delivery subscription of every binding the grant names (the
+/// WAL source, then the KV sources the cold-start data rides), one
+/// `CONSUMER.RESET` per binding, and the liveness `PING` — on the wire the
+/// bundle's URL names. The issued feed JWT's subscribe allow-list grants
+/// the environment's subjects (the live capture of the reference's issued
 /// credentials, 2026-12-26: `opal.wal.<env>` and the `deliver.<env>.>`
 /// namespace). Without any binding (a legacy reply, or the tests' bare
-/// grants), the plain WAL subscription rides. Returns with the wire open
-/// for the reader.
+/// grants), the plain WAL subscription rides. Leaves the wire open for the
+/// reader, with the deliveries that were faster than the bind answers.
 async fn subscribe(
-    wire: &mut Wire,
+    link: &mut FeedLink,
     subject: &str,
     bindings: &[FeedBinding],
-    jwt: &str,
-    seed: &str,
-) -> Result<(), SyncError> {
+    grant: &FeedGrant,
+) -> Result<(), FeedFailure> {
     // The server speaks first; a protocol refusal before the handshake
     // completes is a credential rejection the feed reports.
-    let greeting = match tokio::time::timeout(FEED_TIMEOUT, wire.read_line()).await {
+    let greeting = match tokio::time::timeout(FEED_TIMEOUT, link.wire.read_line()).await {
         Ok(Ok(Some(greeting))) => greeting,
         Ok(Ok(None)) => {
-            return Err(SyncError::Hub(
-                "the hub closed the feed connection before the greeting".into(),
+            return Err(FeedFailure::link(
+                "the hub closed the feed connection before the greeting",
             ))
         }
-        Ok(Err(e)) => return Err(SyncError::Hub(format!("the hub data feed read failed: {e}"))),
+        Ok(Err(e)) => return Err(FeedFailure::read(&e)),
         Err(_) => {
-            return Err(SyncError::Hub(
-                "the hub data feed greeting did not arrive within the budget".into(),
+            return Err(FeedFailure::link(
+                "the hub data feed greeting did not arrive within the budget",
             ))
         }
     };
     if greeting.starts_with("-ERR") {
-        let detail = protocol_error(&greeting)
-            .unwrap_or(greeting.as_str())
-            .to_string();
-        return Err(SyncError::Hub(format!("the hub refused the data feed: {detail}")));
+        return Err(FeedFailure::refusal(&greeting));
     }
-    let parsed = parse_greeting(&greeting)?;
-    let connect = greeting_connect(jwt, seed, &parsed)?;
-    if bindings.is_empty() {
+    let parsed = parse_greeting(&greeting).map_err(FeedFailure::from)?;
+    let connect = greeting_connect(&grant.user_jwt, &grant.user_seed, &parsed)
+        .map_err(|error| FeedFailure {
+            renew: true,
+            ..error.into()
+        })?;
+    let Some(first) = bindings.first() else {
         let request = format!("CONNECT {connect}\r\nSUB {subject} 1\r\nPING\r\n");
-        wire.send(request.as_bytes())
-            .await
-            .map_err(|e| SyncError::Hub(format!("the hub data feed subscription failed: {e}")))?;
         // Fire-and-forget: the subscription is live once written, and a
         // first push delivery may race the PONG — the reader consumes
         // every frame from here (a refusal arrives as -ERR and ends it,
         // the quiet budget reports the silence).
-        return Ok(());
-    }
+        link.pongs_owed = 1;
+        return reply(&mut link.wire, request.as_bytes()).await;
+    };
     // The consumer binds: one request on the hub's consumer-reset API per
     // binding, all answered on a reply inbox inside the environment's
     // granted namespace (`_INBOX_<env>.<suffix>`; the issued JWT scopes
@@ -381,34 +1286,84 @@ async fn subscribe(
     // unknown consumer name, a delivery subject outside the account's
     // export) is the feed's credential gap — an error, never a silent
     // empty subscription.
-    let env = bindings[0].env.clone();
-    let inbox = format!("_INBOX_{}.{}", env, inbox_suffix());
-    let mut request = format!("CONNECT {connect}\r\nSUB {inbox} 1\r\n");
-    for binding in bindings {
-        let config = consumer_config(binding);
-        let reset_subject =
-            format!("HUB.API.CONSUMER.RESET.{}.{}", binding.stream, binding.durable);
-        let len = config.len();
-        let _ = write!(request, "PUB {reset_subject} {inbox} {len}\r\n{config}\r\n");
-    }
-    request.push_str("PING\r\n");
-    wire.send(request.as_bytes())
-        .await
-        .map_err(|e| SyncError::Hub(format!("the hub data feed consumer bind failed: {e}")))?;
-    for _ in bindings {
-        let response = read_frame(wire).await?;
-        consumer_bind_verdict(&response)?;
-    }
-    // The delivery subscriptions ride after the binds, then the PING.
-    let mut deliveries = String::new();
+    let inbox = format!("_INBOX_{}.{}", first.env, inbox_suffix());
+    let mut opening = format!("CONNECT {connect}\r\nSUB {inbox} 1\r\n");
+    // The delivery subscriptions go first. The reset delivers the
+    // unacknowledged entries again at once, to whoever subscribes then.
     for (offset, binding) in bindings.iter().enumerate() {
-        let _ = writeln!(deliveries, "SUB {} {}", binding.deliver_subject, offset + 2);
+        let _ = write!(opening, "SUB {} {}\r\n", binding.deliver_subject, offset + 2);
     }
-    deliveries.push_str("PING\r\n");
-    wire.send(deliveries.as_bytes())
-        .await
-        .map_err(|e| SyncError::Hub(format!("the hub data feed subscription failed: {e}")))?;
-    Ok(())
+    reply(&mut link.wire, opening.as_bytes()).await?;
+    for binding in bindings {
+        let answer = bind_consumer(link, binding, &inbox).await?;
+        settle_bind(link, binding, &answer);
+    }
+    link.pongs_owed = link.pongs_owed.saturating_add(1);
+    reply(&mut link.wire, b"PING\r\n").await
+}
+
+/// Resets one consumer and returns the hub's answer. A KV bind asks from
+/// the first entry on, and a hub that refuses that is not bound at all: a
+/// reset behind the last ack leaves out what was acknowledged and not yet
+/// on disk when the edge died, and the feed would read up over an old
+/// plane.
+async fn bind_consumer(
+    link: &mut FeedLink,
+    binding: &FeedBinding,
+    inbox: &str,
+) -> Result<BindAnswer, FeedFailure> {
+    let config = consumer_config(binding);
+    let request = format!(
+        "PUB HUB.API.CONSUMER.RESET.{}.{} {inbox} {}\r\n{config}\r\nPING\r\n",
+        binding.stream,
+        binding.durable,
+        config.len()
+    );
+    link.pongs_owed = link.pongs_owed.saturating_add(1);
+    reply(&mut link.wire, request.as_bytes()).await?;
+    let response = read_bind_answer(link, inbox).await?;
+    consumer_bind_verdict(&response).map_err(|error| {
+        let from = if binding.stream == WAL_STREAM {
+            "behind its last ack"
+        } else {
+            "from its first entry"
+        };
+        FeedFailure::grant(format!("no reset of {} {from}: {error}", binding.stream))
+    })
+}
+
+/// Sorts what arrived of a consumer before its bind was answered. What the
+/// hub sent before the reset comes again behind the older entries, so that
+/// copy is left without an ack; what it sent after the reset counts from 1
+/// and stays. Both precede the answer on the wire.
+fn settle_bind(link: &mut FeedLink, binding: &FeedBinding, answer: &BindAnswer) {
+    let number = |frame: &WireFrame| {
+        frame
+            .reply()
+            .and_then(delivery_of)
+            .filter(|delivery| delivery.consumer == binding.durable)
+            .map(|delivery| delivery.number)
+    };
+    if answer.restarted {
+        let start = link.early.iter().rposition(|frame| number(frame) == Some(1));
+        let mut index = 0;
+        link.early.retain(|frame| {
+            let keep = number(frame).is_none() || start.is_some_and(|start| index >= start);
+            index += 1;
+            // A heartbeat from before the reset names the old count.
+            let heartbeat = frame.subject() == binding.deliver_subject
+                && frame.last_consumer_sequence().is_some();
+            keep && !heartbeat
+        });
+    }
+    link.progress.push(ConsumerProgress {
+        durable: binding.durable.clone(),
+        deliver_subject: binding.deliver_subject.clone(),
+        next: answer.restarted.then_some(1),
+        arrived: None,
+        announced: answer.delivered,
+        acks_by_flow_control: answer.acks_by_flow_control,
+    });
 }
 
 /// The WAL subject the feed subscribes: the exact subject the
@@ -510,87 +1465,82 @@ pub fn feed_targets(grant: &FeedGrant) -> Option<FeedBinding> {
         .find(|binding| binding.stream == WAL_STREAM)
 }
 
-/// Reads the next frame answered on `inbox`: the protocol line, then the
-/// payload (with its header block when the line is an `HMSG`).
-async fn read_frame(wire: &mut Wire) -> Result<String, SyncError> {
+/// Reads the answer to the pending bind off `inbox`. Whatever else arrives
+/// is kept for the reader: the deliveries of a consumer may precede the
+/// answer to its reset. Silence here means the hub no longer holds the
+/// consumer: the server answers a reset of an unknown consumer with
+/// nothing at all.
+async fn read_bind_answer(feed: &mut FeedLink, inbox: &str) -> Result<Vec<u8>, FeedFailure> {
+    let mut deadline = tokio::time::Instant::now() + FEED_TIMEOUT;
+    let unanswered =
+        || FeedFailure::grant("the hub data feed consumer bind did not answer within the budget");
     loop {
-        let line = match tokio::time::timeout(FEED_TIMEOUT, wire.read_line()).await {
+        let line = match tokio::time::timeout_at(deadline, feed.wire.read_line()).await {
             Ok(Ok(Some(line))) => line,
             Ok(Ok(None)) => {
-                return Err(SyncError::Hub(
-                    "the hub closed the feed connection during the consumer bind".into(),
+                return Err(FeedFailure::link(
+                    "the hub closed the feed connection during the consumer bind",
                 ))
             }
-            Ok(Err(e)) => return Err(SyncError::Hub(format!("the hub data feed read failed: {e}"))),
-            Err(_) => {
-                return Err(SyncError::Hub(
-                    "the hub data feed consumer bind did not answer within the budget".into(),
-                ))
-            }
+            Ok(Err(e)) => return Err(FeedFailure::read(&e)),
+            Err(_) => return Err(unanswered()),
         };
         if line.starts_with("-ERR") {
-            let detail = protocol_error(&line).unwrap_or(line.as_str()).to_string();
-            return Err(SyncError::Hub(format!("the hub refused the data feed: {detail}")));
+            return Err(FeedFailure::refusal(&line));
         }
-        if line.starts_with("PONG") || line.starts_with("+OK") || line.starts_with("INFO ") {
+        if line == "PING" {
+            reply(&mut feed.wire, b"PONG\r\n").await?;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("HMSG ") {
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if tokens.len() < 4 {
-                return Err(SyncError::Hub("the hub data feed consumer bind answered a malformed header frame".into()));
-            }
-            let header: usize = tokens[tokens.len() - 2]
-                .parse()
-                .map_err(|_| SyncError::Hub("the hub data feed consumer bind answered a malformed header size".into()))?;
-            let total: usize = tokens[tokens.len() - 1]
-                .parse()
-                .map_err(|_| SyncError::Hub("the hub data feed consumer bind answered a malformed frame size".into()))?;
-            let blob = wire
-                .read_exact(total)
-                .await
-                .map_err(|e| SyncError::Hub(format!("the hub data feed read failed: {e}")))?;
-            if wire.read_exact(2).await.is_err() {
-                return Err(SyncError::Hub("the hub closed the feed connection during the consumer bind".into()));
-            }
-            return Ok(String::from_utf8_lossy(&blob[header.min(blob.len())..]).into_owned());
+        if line == "PONG" {
+            feed.pongs_owed = feed.pongs_owed.saturating_sub(1);
+            continue;
         }
-        if let Some(rest) = line.strip_prefix("MSG ") {
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if tokens.len() < 3 {
-                return Err(SyncError::Hub("the hub data feed consumer bind answered a malformed frame".into()));
-            }
-            let size: usize = tokens[tokens.len() - 1]
-                .parse()
-                .map_err(|_| SyncError::Hub("the hub data feed consumer bind answered a malformed frame size".into()))?;
-            let payload = wire
-                .read_exact(size)
-                .await
-                .map_err(|e| SyncError::Hub(format!("the hub data feed read failed: {e}")))?;
-            if wire.read_exact(2).await.is_err() {
-                return Err(SyncError::Hub(
-                    "the hub closed the feed connection during the consumer bind".into(),
-                ));
-            }
-            return Ok(String::from_utf8_lossy(&payload).into_owned());
+        let Some(frame) = WireFrame::read(&mut feed.wire, line).await? else {
+            continue;
+        };
+        if frame.subject() == inbox {
+            return Ok(frame.payload);
         }
-        // Anything else (a re-sent INFO, +OK): not the bind answer.
+        // A backlog on its way is not silence. The hub stops at the
+        // consumer's limit of unacknowledged entries, and at a
+        // flow-control request, which waits for its turn like the rest:
+        // the answer acknowledges what came before it.
+        if frame.reply().is_some_and(|r| r.starts_with(ACK_PREFIX)) {
+            deadline = tokio::time::Instant::now() + FEED_TIMEOUT;
+        }
+        feed.early.push(frame);
     }
+}
+
+/// What the answer to a bind says about the consumer.
+#[derive(Debug, PartialEq, Eq)]
+struct BindAnswer {
+    /// The answer names the sequence the reset resumed at, so the hub
+    /// speaks the reset that restarts the delivery count at 1 (measured
+    /// on 2.15.3, and answered so by the live 2.14.4).
+    restarted: bool,
+    /// The deliveries the hub had counted since the reset.
+    delivered: u64,
+    /// The ack policy is `flow_control`.
+    acks_by_flow_control: bool,
 }
 
 /// The bind verdict: a `JetStream` response with an `error` member is the
 /// hub's refusal (the grant names a consumer this account may not bind,
-/// or the delivery subject is outside the export) — an error carrying
-/// the hub's own code, never a silent empty feed. An error that proves
-/// the consumer already exists ("consumer already exists", an outdated
-/// reply racing the hub's own provisioning at signup) is not a refusal:
-/// the durable the grant names is bound, and the delivery subscription
-/// rides anyway.
-fn consumer_bind_verdict(response: &str) -> Result<(), SyncError> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(response) else {
-        return Err(SyncError::Hub(format!(
-            "the hub data feed consumer bind answered no JetStream document: {response}"
-        )));
+/// the delivery subject is outside the export, or the hub does not reset
+/// the consumer to the entry the bind names) — an error carrying the hub's
+/// own code, never a silent empty feed. "Already exists" is one as well:
+/// the consumer was not reset, so entries may still wait for a dead
+/// connection, and the live hub would never send them again.
+fn consumer_bind_verdict(response: &[u8]) -> Result<BindAnswer, String> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(response) else {
+        // The content stays out of the error: it is logged, and nobody
+        // knows what it holds.
+        return Err(format!(
+            "the hub data feed consumer bind answered no JetStream document ({} bytes)",
+            response.len()
+        ));
     };
     if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
         let code = error
@@ -601,20 +1551,19 @@ fn consumer_bind_verdict(response: &str) -> Result<(), SyncError> {
             .get("description")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        let lower = description.to_ascii_lowercase();
-        if lower.contains("already") || lower.contains("outdated") {
-            tracing::warn!(
-                code,
-                description,
-                "the hub data feed consumer already exists — subscribing its deliveries"
-            );
-            return Ok(());
-        }
-        return Err(SyncError::Hub(format!(
+        return Err(format!(
             "the hub refused the data feed consumer bind ({code}): {description}"
-        )));
+        ));
     }
-    Ok(())
+    let restarted = value["reset_seq"].as_u64().is_some_and(|seq| seq > 0);
+    Ok(BindAnswer {
+        restarted,
+        delivered: value["delivered"]["consumer_seq"]
+            .as_u64()
+            .filter(|_| restarted)
+            .unwrap_or(0),
+        acks_by_flow_control: value["config"]["ack_policy"] == "flow_control",
+    })
 }
 
 /// The quiet-budget decision of one quiet-monitor tick: `Some(quiet_for)`
@@ -626,8 +1575,8 @@ fn consumer_bind_verdict(response: &str) -> Result<(), SyncError> {
 fn feed_silence(
     last_live: Option<Instant>,
     connected_at: Instant,
-    budget: std::time::Duration,
-) -> Option<std::time::Duration> {
+    budget: Duration,
+) -> Option<Duration> {
     if last_live.is_some() {
         return None;
     }
@@ -635,111 +1584,125 @@ fn feed_silence(
     (quiet_for >= budget).then_some(quiet_for)
 }
 
-/// The reader of one feed connection: frames until the peer closes. A
-/// `JetStream` delivery carries its ack subject as the reply subject (its
-/// header block names the stream and sequence); the reader acknowledges
-/// it, then buffers the payload. The connection carries no state the
-/// store depends on — its end only stops the buffer from growing.
-async fn read_feed(mut wire: Wire, source: std::sync::Arc<HubChangeSource>) {
-    loop {
-        let line = match wire.read_line().await {
-            Ok(Some(line)) => line,
-            Ok(None) => return, // the hub closed the feed
-            Err(e) => {
-                tracing::warn!(error = %e, "the hub data feed read failed");
-                return;
+/// Reads one protocol line of the feed, with the payload of a delivery,
+/// and answers what it asks for: a `PING` with the `PONG`, a delivery
+/// with its ack once the payload is buffered, a flow-control request with
+/// its reply. `Ok(false)` means the source is gone.
+async fn read_frame_into(
+    feed: &mut FeedLink,
+    source: &Weak<HubChangeSource>,
+) -> Result<bool, FeedFailure> {
+    let line = feed
+        .wire
+        .read_line()
+        .await
+        .map_err(|e| FeedFailure::read(&e))?
+        .ok_or_else(|| FeedFailure::link("the hub closed the data feed"))?;
+    if line == "PING" {
+        reply(&mut feed.wire, b"PONG\r\n").await?;
+        return Ok(true);
+    }
+    if line == "PONG" {
+        feed.pongs_owed = feed.pongs_owed.saturating_sub(1);
+        if feed.pongs_owed == 0 {
+            if std::mem::take(&mut feed.ack_probed) {
+                feed.acks_unproven = false;
             }
-        };
-        if line.starts_with("-ERR") {
-            let detail = protocol_error(&line).unwrap_or(line.as_str());
-            tracing::warn!(
-                detail = %detail,
-                "the hub data feed subscription was refused; the feed ends and the quiet budget reports"
-            );
-            return;
+            if feed.may_read_up() {
+                let Some(source) = source.upgrade() else {
+                    return Ok(false);
+                };
+                source.set_state(FeedState::Up);
+            }
         }
-        if let Some(rest) = line.strip_prefix("HMSG ") {
-            // HMSG <subject> <sid> [reply] <header-bytes> <total-bytes>;
-            // the payload follows the header block, each with its CRLF.
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            if tokens.len() < 4 {
-                tracing::warn!("the hub data feed carried a malformed header frame");
-                return;
-            }
-            let reply = tokens.get(2).copied();
-            let Ok(header) = tokens[tokens.len() - 2].parse::<usize>() else { return };
-            let Ok(total) = tokens[tokens.len() - 1].parse::<usize>() else { return };
-            let Ok(blob) = wire.read_exact(total).await else { return };
-            if wire.read_exact(2).await.is_err() {
-                return;
-            }
-            let header_block = String::from_utf8_lossy(&blob[..header.min(blob.len())]).into_owned();
-            let payload = &blob[header.min(blob.len())..];
-            tracing::debug!(
-                line = %line,
-                header_bytes = header,
-                "the hub data feed carried a header frame"
-            );
-            source.buffer_frame(&line, &header_block, payload);
-            // Only a JetStream delivery's reply subject is an ack target
-            // (`$JS.ACK.…`); a plain publish's reply subject is the
-            // producer's own request channel, never ours to answer.
-            if let Some(ack) = reply.filter(|reply| reply.starts_with("$JS.ACK.")) {
-                let ack_line = format!("PUB {ack} 0\r\n\r\n");
-                if wire.send(ack_line.as_bytes()).await.is_err() {
-                    tracing::warn!("the hub data feed ack failed");
-                }
-            }
-        } else if let Some(rest) = line.strip_prefix("MSG ") {
-            // The frame header names the byte count; the payload follows
-            // with its own CRLF.
-            let tokens: Vec<&str> = rest.split_whitespace().collect();
-            let size = tokens
-                .last()
-                .and_then(|field| field.parse::<usize>().ok())
-                .unwrap_or(0);
-            let Ok(payload) = wire.read_exact(size).await else { return };
-            if wire.read_exact(2).await.is_err() {
-                return;
-            }
-            tracing::debug!(line = %line, "the hub data feed carried a frame");
-            source.buffer_frame(&line, "", &payload);
-            // The KV deliveries ride plain frames with the JetStream ack
-            // reply (the 2026-12-26 capture); acknowledging them keeps
-            // the consumer's redelivery floor advancing.
-            if let Some(ack) = tokens.get(2).copied().filter(|r| r.starts_with("$JS.ACK.")) {
-                let ack_line = format!("PUB {ack} 0\r\n\r\n");
-                if wire.send(ack_line.as_bytes()).await.is_err() {
-                    tracing::warn!("the hub data feed ack failed");
-                }
-            }
-            // A plain WAL publish carries no ack protocol: the position
-            // rides the transaction payload itself.
+        return Ok(true);
+    }
+    if line.starts_with("-ERR") {
+        if line.to_ascii_lowercase().contains("permissions violation for publish") {
+            // The hub keeps the connection, but all this feed publishes
+            // is acks and flow-control replies. Without them the consumer
+            // stops at its limit of unacknowledged entries.
+            return Err(FeedFailure {
+                acks_denied: true,
+                ..FeedFailure::refusal(&line)
+            });
         }
-        // PING, +OK, a re-sent INFO: not data, keep reading.
+        return Err(FeedFailure::refusal(&line));
+    }
+    match WireFrame::read(&mut feed.wire, line).await? {
+        Some(frame) => accept_frame(feed, source, &frame).await,
+        // +OK, a re-sent INFO: nothing to answer.
+        None => Ok(true),
     }
 }
+
+/// Buffers one delivery and answers it. An entry that shows a gap before
+/// it is neither buffered nor acknowledged: the next bind brings it again
+/// behind the missing one. `Ok(false)` means the source is gone.
+async fn accept_frame(
+    feed: &mut FeedLink,
+    source: &Weak<HubChangeSource>,
+    frame: &WireFrame,
+) -> Result<bool, FeedFailure> {
+    tracing::debug!(line = %frame.line, "the hub data feed carried a frame");
+    feed.count_delivery(frame)?;
+    {
+        let Some(source) = source.upgrade() else {
+            return Ok(false);
+        };
+        source.buffer_frame(&frame.line, &frame.headers, &frame.payload);
+        // A delivery proves the subscription as well as the PONG does.
+        if feed.may_read_up() {
+            source.set_state(FeedState::Up);
+        }
+    }
+    if let Some(mut answer) = feed.answer_to(frame) {
+        if feed.acks_unproven && !feed.ack_probed {
+            answer.push_str("PING\r\n");
+            feed.pongs_owed = feed.pongs_owed.saturating_add(1);
+            feed.ack_probed = true;
+        }
+        reply(&mut feed.wire, answer.as_bytes()).await?;
+    }
+    Ok(true)
+}
+
+/// Writes one answer; a wire that cannot be written is a dead connection.
+async fn reply(wire: &mut Wire, bytes: &[u8]) -> Result<(), FeedFailure> {
+    wire.send(bytes)
+        .await
+        .map_err(|e| FeedFailure::link(format!("the hub data feed answer failed: {e}")))
+}
+
 
 #[async_trait::async_trait]
 impl ChangeSource for HubChangeSource {
     async fn fetch(&self, from: u64, limit: u32) -> Result<Vec<ChangeTransaction>, SyncError> {
-        let mut buffer = self.lock();
-        let window: Vec<ChangeTransaction> = buffer
-            .transactions
-            .iter()
-            .filter(|tx| tx.position >= from)
-            .take(limit as usize)
-            .cloned()
-            .collect();
-        // The returned window is the consumed prefix: the pipeline holds
-        // it, and a later reconnect replay settles through the convergent
-        // merge, so the buffer never grows past what the pipeline
-        // consumed.
-        let cutoff = window
-            .last()
-            .map_or(from.saturating_sub(1), |tx| tx.position);
-        buffer.transactions.retain(|tx| tx.position > cutoff);
-        Ok(window)
+        let mut guard = self.lock();
+        let buffer = &mut *guard;
+        // Asking from `from` on proves everything before it settled. What
+        // the last window handed out beyond that was not applied: it is
+        // offered again, because the hub, which saw its ack, will not
+        // deliver it a second time.
+        let mut settled = BTreeSet::new();
+        for transaction in std::mem::take(&mut buffer.handed_out) {
+            if transaction.position >= from {
+                buffer.insert(transaction);
+            } else {
+                settled.insert(transaction.position);
+            }
+        }
+        // An entry below `from` that no window of this feed handed out is
+        // not proven settled by the position alone ([`LateEntry`]).
+        buffer.sort_out_below(from, &settled);
+        let limit = limit as usize;
+        let late = buffer.offer_late(limit);
+        if !late.is_empty() {
+            return Ok(late);
+        }
+        let count = buffer.transactions.len().min(limit);
+        buffer.handed_out = buffer.transactions.drain(..count).collect();
+        Ok(buffer.handed_out.clone())
     }
 
     async fn oldest_retained(&self) -> Result<u64, SyncError> {
@@ -763,19 +1726,24 @@ impl ChangeSource for HubChangeSource {
     }
 }
 
+/// Which KV plane's stride a position of the KV domain lies in.
+fn plane_of(position: u64) -> u64 {
+    position.saturating_sub(KV_POSITION_BASE) / KV_PLANE_STRIDE
+}
+
 /// The KV side of one hub data feed as a change source: the decoded KV
 /// entries the granted KV consumers delivered, carried through the one
 /// ingest pipeline as transactions of the KV position domain. The feed's
 /// liveness is shared with the WAL view — one frame on either marks the
 /// feed live.
 pub struct KvSourceView {
-    source: std::sync::Arc<HubChangeSource>,
+    source: Arc<HubChangeSource>,
 }
 
 impl KvSourceView {
     /// The KV view of `source`.
     #[must_use]
-    pub fn new(source: std::sync::Arc<HubChangeSource>) -> Self {
+    pub fn new(source: Arc<HubChangeSource>) -> Self {
         Self { source }
     }
 }
@@ -796,13 +1764,16 @@ impl ChangeSource for KvSourceView {
             .map(entry_to_transaction)
             .collect();
         // The returned window is the consumed prefix; a reconnect replay
-        // settles through the convergent merge.
+        // settles through the convergent merge. The two planes are
+        // ordered apart, so a position of the files plane says nothing
+        // about the data plane: an entry of the other plane that arrived
+        // since stays for the next pass.
         let cutoff = window
             .last()
             .map_or(from.saturating_sub(1), |tx| tx.position);
         buffer
             .kv_entries
-            .retain(|entry| entry.position() > cutoff);
+            .retain(|entry| entry.position() > cutoff || plane_of(entry.position()) != plane_of(cutoff));
         Ok(window)
     }
 
@@ -960,6 +1931,14 @@ mod tests {
                 inbox.starts_with(&format!("_INBOX_{env}.")),
                 "the reply inbox rides the environment's granted namespace: {inbox}"
             );
+            // The delivery SUB comes before the reset, which delivers at
+            // once to whoever subscribes then.
+            let mut deliver_line = String::new();
+            reader.read_line(&mut deliver_line).await.unwrap();
+            assert!(
+                deliver_line.starts_with(&format!("SUB {deliver} 2")),
+                "{deliver_line}"
+            );
             let mut pub_line = String::new();
             reader.read_line(&mut pub_line).await.unwrap();
             assert!(
@@ -979,7 +1958,7 @@ mod tests {
             let mut ping = String::new();
             reader.read_line(&mut ping).await.unwrap();
             assert_eq!(ping.trim(), "PING");
-            // The bind answer, then the delivery SUB.
+            // The bind answer, then the PING that ends the handshake.
             let answer = serde_json::json!({"type":"io.nats.jetstream.api.v1.consumer_create_response"});
             let body = answer.to_string();
             reader
@@ -987,12 +1966,6 @@ mod tests {
                 .write_all(format!("MSG {inbox} 1 {}\r\n{body}\r\n", body.len()).as_bytes())
                 .await
                 .unwrap();
-            let mut deliver_line = String::new();
-            reader.read_line(&mut deliver_line).await.unwrap();
-            assert!(
-                deliver_line.starts_with(&format!("SUB {deliver} 2")),
-                "{deliver_line}"
-            );
             let mut ping = String::new();
             reader.read_line(&mut ping).await.unwrap();
             assert_eq!(ping.trim(), "PING");
@@ -1103,10 +2076,7 @@ mod tests {
 
     #[test]
     fn frames_buffer_in_position_order_and_dedupe() {
-        let source = HubChangeSource {
-            inner: Mutex::new(FeedBuffer::default()),
-            kv_deliver_subjects: Vec::new(),
-        };
+        let source = HubChangeSource::buffering(Vec::new());
         for position in [3u64, 1, 2] {
             let (line, payload) = frame(&tx(position, "actor:1"));
             source.buffer_frame(&line, "", &payload);
@@ -1120,10 +2090,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_reads_the_buffer_in_position_order() {
-        let source = HubChangeSource {
-            inner: Mutex::new(FeedBuffer::default()),
-            kv_deliver_subjects: Vec::new(),
-        };
+        let source = HubChangeSource::buffering(Vec::new());
         for position in [3u64, 1, 2] {
             let (line, payload) = frame(&tx(position, "actor:1"));
             source.buffer_frame(&line, "", &payload);
@@ -1141,10 +2108,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_payload_that_is_not_a_transaction_is_dropped_with_a_warning() {
-        let source = HubChangeSource {
-            inner: Mutex::new(FeedBuffer::default()),
-            kv_deliver_subjects: Vec::new(),
-        };
+        let source = HubChangeSource::buffering(Vec::new());
         source.buffer_frame("MSG opal.data.test 1 7", "", b"not json");
         assert_eq!(source.inner.lock().unwrap().transactions.len(), 0);
         assert!(source.newest().await.unwrap().is_none());
@@ -1155,13 +2119,10 @@ mod tests {
     /// window handing it out as a transaction of the KV position domain.
     #[tokio::test]
     async fn a_kv_deliver_frame_buffers_as_a_kv_entry() {
-        let source = HubChangeSource {
-            inner: Mutex::new(FeedBuffer::default()),
-            kv_deliver_subjects: vec![
+        let source = HubChangeSource::buffering(vec![
                 "deliver.env.data.edge1".into(),
                 "deliver.env.kv.edge1".into(),
-            ],
-        };
+            ]);
         let headers = "NATS/1.0\r\nNats-Stream: KV_POLICY_DATA\r\n\
              Nats-Subject: $KV.POLICY_DATA.env.data.schema.role_permissions\r\n\
              Nats-Sequence: 7\r\n\r\n";
@@ -1182,7 +2143,7 @@ mod tests {
         assert_eq!(source.inner.lock().unwrap().transactions.len(), 0);
         // The KV fetch hands both out, ordered by position (the files
         // plane's stride puts its entries above the data plane's).
-        let window = crate::hub_source::KvSourceView::new(std::sync::Arc::new(source))
+        let window = crate::hub_source::KvSourceView::new(Arc::new(source))
             .fetch(1, 10)
             .await
             .unwrap();
@@ -1199,10 +2160,7 @@ mod tests {
     /// stream) is dropped with a warning — never invented into an entry.
     #[tokio::test]
     async fn a_kv_delivery_that_does_not_decode_is_dropped() {
-        let source = HubChangeSource {
-            inner: Mutex::new(FeedBuffer::default()),
-            kv_deliver_subjects: vec!["deliver.env.data.edge1".into()],
-        };
+        let source = HubChangeSource::buffering(vec!["deliver.env.data.edge1".into()]);
         source.buffer_frame(
             "HMSG deliver.env.data.edge1 1 20 22",
             "NATS/1.0\r\n\r\n",
@@ -1224,13 +2182,10 @@ mod tests {
     /// buffer nor the deliver-subject list.
     #[tokio::test]
     async fn the_live_bucket_msg_line_buffers_as_a_kv_entry() {
-        let source = HubChangeSource {
-            inner: Mutex::new(FeedBuffer::default()),
-            kv_deliver_subjects: vec![
+        let source = HubChangeSource::buffering(vec![
                 "deliver.80e43af3de984ffcb662f61dd531ca52.data.cebf6384211b".into(),
                 "deliver.80e43af3de984ffcb662f61dd531ca52.kv.cebf6384211b".into(),
-            ],
-        };
+            ]);
         let line = "MSG $KV.POLICY_DATA.80e43af3de984ffcb662f61dd531ca52.data.schema.role_permissions 4 $JS.ACK.KV_POLICY_DATA.data-source-80e43af3de984ffcb662f61dd531ca52-cebf6384211b.1.15528779.1.1798121785196537040.1 183";
         let payload = br#"{"__tenant":{"reader":{"grants":{"doc":["read"]},"attributes":{}}}}"#;
         source.buffer_frame(line, "", payload);
@@ -1244,10 +2199,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_trims_the_consumed_prefix_and_keeps_the_newest_seen() {
-        let source = HubChangeSource {
-            inner: Mutex::new(FeedBuffer::default()),
-            kv_deliver_subjects: Vec::new(),
-        };
+        let source = HubChangeSource::buffering(Vec::new());
         for position in 1..=5u64 {
             let (line, payload) = frame(&tx(position, "actor:1"));
             source.buffer_frame(&line, "", &payload);
@@ -1266,5 +2218,1402 @@ mod tests {
         );
         assert_eq!(source.newest().await.unwrap(), Some(5));
         assert_eq!(source.oldest_retained().await.unwrap(), 4);
+    }
+
+    /// The environment the liveness tests run under.
+    const ENV: &str = "80e43af3de984ffcb662f61dd531ca52";
+
+    /// The step budget of the liveness tests: far above what a local
+    /// exchange takes, so only a missing step runs into it.
+    const STEP: std::time::Duration = std::time::Duration::from_secs(8);
+
+    /// One accepted feed connection of the local hub, past its handshake.
+    struct HubConn {
+        reader: tokio::io::BufReader<tokio::net::TcpStream>,
+        /// The JWT the client presented.
+        jwt: String,
+        /// The consumer-reset subjects the client bound.
+        binds: Vec<String>,
+        /// The sequence each bind asked for, when it named one.
+        bind_seqs: Vec<Option<u64>>,
+        /// The deliveries the WAL consumer counted since its reset.
+        delivered: u64,
+    }
+
+    /// One consumer reset as the local hub received it.
+    struct Reset {
+        /// `<stream>.<durable>`.
+        consumer: String,
+        inbox: String,
+        seq: Option<u64>,
+        /// The connection subscribed the delivery subject before it asked.
+        /// A real hub sends the redelivery to the connections that did,
+        /// a dead one among them, and to nobody else.
+        subscribed: bool,
+    }
+
+    impl Reset {
+        /// The answer of nats-server 2.15.3, less the members no client
+        /// reads.
+        fn accepted(&self) -> String {
+            self.answer(
+                r#"{"type":"io.nats.jetstream.api.v1.consumer_reset_response","delivered":{"consumer_seq":0,"stream_seq":0},"num_ack_pending":0,"reset_seq":1}"#,
+            )
+        }
+
+        fn answer(&self, body: &str) -> String {
+            format!("MSG {} 1 {}\r\n{body}\r\n", self.inbox, body.len())
+        }
+    }
+
+    /// The delivery of the WAL transaction at `position` as the
+    /// `number`th of its consumer.
+    fn wal_delivery(position: u64, number: u64) -> String {
+        let body = serde_json::to_string(&tx(position, "actor:1")).unwrap();
+        format!(
+            "MSG opal.wal.{ENV} 2 $JS.ACK.OPAL_WAL.wal-source-{ENV}-edge0001.1.{position}.{number}.1.0 {}\r\n{body}\r\n",
+            body.len()
+        )
+    }
+
+    impl HubConn {
+        /// Accepts one connection and answers the handshake up to the
+        /// `PING` that ends it.
+        async fn accept(listener: &tokio::net::TcpListener) -> HubConn {
+            Self::accept_with(listener, Reset::accepted).await
+        }
+
+        /// [`Self::accept`], with `on_reset` writing what the hub sends
+        /// for each consumer reset.
+        fn over(stream: tokio::net::TcpStream) -> HubConn {
+            HubConn {
+                reader: tokio::io::BufReader::new(stream),
+                jwt: String::new(),
+                binds: Vec::new(),
+                bind_seqs: Vec::new(),
+                delivered: 0,
+            }
+        }
+
+        /// The next consumer reset; `None` once the client closed.
+        async fn next_reset(&mut self) -> Option<Reset> {
+            use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+            loop {
+                let mut line = String::new();
+                if self.reader.read_line(&mut line).await.ok()? == 0 {
+                    return None;
+                }
+                let Some(rest) = line.strip_prefix("PUB ") else {
+                    continue;
+                };
+                let fields: Vec<&str> = rest.split_whitespace().collect();
+                let mut body = vec![0u8; fields[2].parse::<usize>().unwrap() + 2];
+                self.reader.read_exact(&mut body).await.unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body[..body.len() - 2]).unwrap();
+                return Some(Reset {
+                    consumer: fields[0].trim_start_matches("HUB.API.CONSUMER.RESET.").to_string(),
+                    inbox: fields[1].to_string(),
+                    seq: request["seq"].as_u64(),
+                    subscribed: true,
+                });
+            }
+        }
+
+        async fn accept_with(
+            listener: &tokio::net::TcpListener,
+            mut on_reset: impl FnMut(&Reset) -> String,
+        ) -> HubConn {
+            use tokio::io::AsyncReadExt as _;
+            let (stream, _) = tokio::time::timeout(STEP, listener.accept())
+                .await
+                .expect("the feed dials the hub")
+                .unwrap();
+            let mut conn = HubConn::over(stream);
+            conn.write("INFO {\"server_id\":\"NTEST\",\"nonce\":\"QUJDREVGR0hJSg\"}\r\n").await;
+            let mut subscriptions = Vec::new();
+            // Each reset carries a PING; one without a reset ends it.
+            let mut reset_pings = 0;
+            loop {
+                let line = conn.line().await;
+                if let Some(connect) = line.strip_prefix("CONNECT ") {
+                    let document: serde_json::Value = serde_json::from_str(connect).unwrap();
+                    conn.jwt = document["jwt"].as_str().unwrap().to_string();
+                } else if let Some(rest) = line.strip_prefix("PUB ") {
+                    let fields: Vec<&str> = rest.split_whitespace().collect();
+                    let size: usize = fields[2].parse().unwrap();
+                    let mut body = vec![0u8; size + 2];
+                    conn.reader.read_exact(&mut body).await.unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body[..size]).unwrap();
+                    conn.binds.push(fields[0].to_string());
+                    conn.bind_seqs.push(request["seq"].as_u64());
+                    let deliver = request["config"]["deliver_subject"].as_str().unwrap();
+                    let answer = on_reset(&Reset {
+                        consumer: fields[0].trim_start_matches("HUB.API.CONSUMER.RESET.").to_string(),
+                        inbox: fields[1].to_string(),
+                        seq: request["seq"].as_u64(),
+                        subscribed: subscriptions.iter().any(|subject| subject == deliver),
+                    });
+                    conn.write(&answer).await;
+                    reset_pings += 1;
+                } else if let Some(rest) = line.strip_prefix("SUB ") {
+                    subscriptions.push(rest.split_whitespace().next().unwrap().to_string());
+                } else if line == "PING" {
+                    conn.write("PONG\r\n").await;
+                    if reset_pings == 0 {
+                        return conn;
+                    }
+                    reset_pings -= 1;
+                }
+            }
+        }
+
+        async fn write(&mut self, text: &str) {
+            use tokio::io::AsyncWriteExt as _;
+            self.reader.get_mut().write_all(text.as_bytes()).await.unwrap();
+        }
+
+        /// The next protocol line of the client.
+        async fn line(&mut self) -> String {
+            use tokio::io::AsyncBufReadExt as _;
+            let mut line = String::new();
+            let read = tokio::time::timeout(STEP, self.reader.read_line(&mut line))
+                .await
+                .expect("the feed answers within the step budget")
+                .unwrap();
+            assert!(read > 0, "the feed closed the connection");
+            line.trim_end().to_string()
+        }
+
+        /// Pushes one WAL transaction at `position` the way the server
+        /// does: on the subject it was published on, with the ack reply.
+        async fn push(&mut self, position: u64) {
+            self.delivered += 1;
+            self.write(&wal_delivery(position, self.delivered)).await;
+        }
+
+        /// The next line that is not a liveness probe; those are answered.
+        /// The step budget bounds them all, so a client that only sends
+        /// probes fails the test.
+        async fn answer(&mut self) -> String {
+            let deadline = Instant::now() + STEP;
+            loop {
+                let line = self.line().await;
+                assert!(Instant::now() < deadline, "the feed sent nothing but probes");
+                if line != "PING" {
+                    return line;
+                }
+                self.write("PONG\r\n").await;
+            }
+        }
+
+        /// Answers the client's probes; `false` once it closed.
+        async fn answer_or_close(&mut self) -> bool {
+            use tokio::io::AsyncBufReadExt as _;
+            let mut line = String::new();
+            if !matches!(self.reader.read_line(&mut line).await, Ok(read) if read > 0) {
+                return false;
+            }
+            if line.trim_end() == "PING" {
+                self.write("PONG\r\n").await;
+            }
+            true
+        }
+
+        /// Reads the ack of the delivery at `position`.
+        async fn expect_ack(&mut self, position: u64) {
+            let line = self.answer().await;
+            assert!(
+                line.starts_with("PUB $JS.ACK.") && line.contains(&format!(".1.{position}.")),
+                "expected the ack of {position}, got {line}"
+            );
+            assert_eq!(self.line().await, "", "an ack carries no payload");
+        }
+    }
+
+    /// Waits until the feed holds `count` transactions from `from` on.
+    async fn fetch_exactly(source: &HubChangeSource, from: u64, count: usize) -> Vec<u64> {
+        let deadline = Instant::now() + STEP;
+        loop {
+            let held = source.lock().transactions.iter().filter(|tx| tx.position >= from).count();
+            if held >= count {
+                let window = source.fetch(from, 100).await.unwrap();
+                return window.iter().map(|tx| tx.position).collect();
+            }
+            assert!(Instant::now() < deadline, "the feed holds {held} of {count} transactions");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A server drops a client that never answers its `PING`. The answer
+    /// shares the socket with the acks, so both must arrive whole.
+    #[tokio::test]
+    async fn a_server_ping_is_answered_between_the_acks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (jwt, _) = issued_jwt(ENV);
+        let (bundle, grant) = issued_bundle(ENV, port, &jwt);
+        let server = tokio::spawn(async move {
+            let mut conn = HubConn::accept(&listener).await;
+            conn.push(1).await;
+            conn.write("PING\r\n").await;
+            conn.push(2).await;
+            conn.expect_ack(1).await;
+            assert_eq!(conn.answer().await, "PONG");
+            conn.expect_ack(2).await;
+        });
+        let source = HubChangeSource::connect(&bundle, Some(&grant)).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(fetch_exactly(&source, 1, 2).await, vec![1, 2]);
+    }
+
+    /// The hub closes the socket: the feed dials again, binds the same
+    /// consumer and resumes. The entry the hub had delivered without
+    /// seeing its ack arrives twice and is handed out once.
+    #[tokio::test]
+    async fn a_closed_connection_is_dialed_again_and_the_stream_resumes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (jwt, _) = issued_jwt(ENV);
+        let (bundle, grant) = issued_bundle(ENV, port, &jwt);
+        let server = tokio::spawn(async move {
+            let mut conn = HubConn::accept(&listener).await;
+            conn.push(1).await;
+            conn.push(2).await;
+            conn.expect_ack(1).await;
+            let first_binds = conn.binds.clone();
+            drop(conn);
+            let mut conn = HubConn::accept(&listener).await;
+            assert_eq!(conn.binds, first_binds, "the same consumer is bound again");
+            conn.push(2).await;
+            conn.push(3).await;
+            conn.expect_ack(2).await;
+            conn.expect_ack(3).await;
+            conn
+        });
+        let source = HubChangeSource::connect(&bundle, Some(&grant)).await.unwrap();
+        assert_eq!(fetch_exactly(&source, 1, 2).await, vec![1, 2]);
+        let _conn = server.await.unwrap();
+        assert_eq!(fetch_exactly(&source, 3, 1).await, vec![3]);
+        assert_eq!(source.fetch(4, 100).await.unwrap(), Vec::new());
+    }
+
+    /// The clocks of the liveness tests; the reconnect delays run at a
+    /// hundredth of their length.
+    const FAST: FeedTiming = FeedTiming {
+        idle_ping: Duration::from_secs(3),
+        pong_budget: Duration::from_secs(3),
+        frame_budget: Duration::from_secs(5),
+        settled_after: Duration::from_secs(30),
+        backoff_divisor: 100,
+    };
+
+    /// A supervised feed against the local hub, with the ends the wiring
+    /// holds: the grant slot and the stop signal.
+    struct Supervised {
+        feed: HubFeed,
+        grants: watch::Sender<Option<Arc<FeedGrant>>>,
+        stop: watch::Sender<bool>,
+        data_dir: PathBuf,
+    }
+
+    impl Supervised {
+        fn start(name: &str, port: u16, grant_jwt: Option<&str>) -> Supervised {
+            let grant = grant_jwt.map(|jwt| issued_bundle(ENV, port, jwt).1);
+            Self::start_with(name, port, grant, FAST)
+        }
+
+        fn start_with(
+            name: &str,
+            port: u16,
+            grant: Option<FeedGrant>,
+            timing: FeedTiming,
+        ) -> Supervised {
+            let (bundle, _) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+            let grant = grant.map(Arc::new);
+            let (grants, grants_rx) = watch::channel(grant);
+            let (stop, shutdown) = watch::channel(false);
+            let data_dir = std::env::temp_dir().join(format!("hub-feed-{name}-{}", std::process::id()));
+            let feed = HubChangeSource::supervise_with(
+                HubFeedConfig {
+                    bundle,
+                    data_dir: data_dir.clone(),
+                    grants: grants_rx,
+                    shutdown,
+                },
+                timing,
+            )
+            .unwrap();
+            Supervised {
+                feed,
+                grants,
+                stop,
+                data_dir,
+            }
+        }
+
+        async fn expect_state(&mut self, state: FeedState) {
+            tokio::time::timeout(STEP, self.feed.state.wait_for(|now| *now == state))
+                .await
+                .unwrap_or_else(|_| panic!("the feed never read {state:?}"))
+                .unwrap();
+        }
+    }
+
+    impl Drop for Supervised {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.data_dir).ok();
+        }
+    }
+
+    /// A user JWT of the issued shape that expires at `exp`; `marker`
+    /// tells two of them apart.
+    fn expiring_jwt(marker: &str, exp: u64) -> String {
+        use base64::Engine as _;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"name":"bootstrap-{ENV}","jti":"{marker}","sub":"U1","exp":{exp},"nats":{{"sub":{{"allow":["opal.wal.{ENV}"]}}}}}}"#
+        ));
+        format!("e30.{payload}.sig")
+    }
+
+    async fn local_hub() -> (tokio::net::TcpListener, u16) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    /// Serves one signup exchange with `reply`; panics when the client
+    /// binds a consumer instead of signing up.
+    async fn serve_signup(listener: &tokio::net::TcpListener, reply: &str) {
+        use tokio::io::AsyncReadExt as _;
+        let (stream, _) = tokio::time::timeout(STEP, listener.accept())
+            .await
+            .expect("the feed signs up")
+            .unwrap();
+        let mut conn = HubConn::over(stream);
+        conn.write("INFO {\"server_id\":\"NTEST\",\"nonce\":\"QUJDREVGR0hJSg\"}\r\n").await;
+        let mut inbox = String::new();
+        loop {
+            let line = conn.line().await;
+            if let Some(rest) = line.strip_prefix("PUB ") {
+                let fields: Vec<&str> = rest.split_whitespace().collect();
+                assert!(fields[0].starts_with("opal.signup."), "expected a signup, got {line}");
+                inbox = fields[1].to_string();
+                let mut body = vec![0u8; fields[2].parse::<usize>().unwrap() + 2];
+                conn.reader.read_exact(&mut body).await.unwrap();
+            } else if line == "PING" {
+                break;
+            }
+        }
+        conn.write(&format!("PONG\r\nMSG {inbox} 1 {}\r\n{reply}\r\n", reply.len())).await;
+        // The client reads the reply and closes.
+        let mut rest = Vec::new();
+        let _ = conn.reader.read_to_end(&mut rest).await;
+    }
+
+    fn signup_reply(jwt: &str) -> String {
+        serde_json::json!({
+            "success": true,
+            "user_jwt": jwt,
+            "consumers": [format!("wal-source-{ENV}-edge0001")],
+        })
+        .to_string()
+    }
+
+    /// The states a consumer of the feed sees across a loss: down once
+    /// the connection is gone, up after the reconnect.
+    #[tokio::test]
+    async fn the_state_follows_the_connection_down_and_up_again() {
+        let (listener, port) = local_hub().await;
+        let mut hub = Supervised::start("state", port, None);
+        // Nothing is dialed before the signup handed out its grant.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(),
+            "the feed dialed without a grant"
+        );
+        assert_eq!(*hub.feed.state.borrow(), FeedState::Starting);
+        let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        hub.grants.send(Some(Arc::new(grant))).unwrap();
+        let conn = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+        drop(conn);
+        hub.expect_state(FeedState::Down).await;
+        let _conn = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+    }
+
+    /// A hub that accepts and closes at once, and one that is not there
+    /// at all: the feed reads down, and the attempts stay spaced by the
+    /// growing backoff.
+    #[tokio::test]
+    async fn a_failing_hub_reads_down_and_is_not_hammered() {
+        let (listener, port) = local_hub().await;
+        let mut hub = Supervised::start("spin", port, Some(&issued_jwt(ENV).0));
+        let mut attempts = 0u32;
+        let window = tokio::time::sleep(Duration::from_millis(700));
+        tokio::pin!(window);
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    drop(accepted.unwrap());
+                    attempts += 1;
+                }
+                () = &mut window => break,
+            }
+        }
+        // The delays run 10..20, 20..40, 40..80, 80..160, 160..320 ms.
+        assert!((3..=8).contains(&attempts), "{attempts} attempts in 700 ms");
+        hub.expect_state(FeedState::Down).await;
+
+        drop(listener);
+        let mut dead = Supervised::start("dead", port, Some(&issued_jwt(ENV).0));
+        dead.expect_state(FeedState::Down).await;
+        assert!(!dead.feed.task.is_finished(), "an unreachable hub is retried");
+    }
+
+    /// A half-open connection closes nothing: only the unanswered
+    /// liveness probe shows it.
+    #[tokio::test]
+    async fn a_silent_connection_is_given_up_and_dialed_again() {
+        let (listener, port) = local_hub().await;
+        let timing = FeedTiming {
+            idle_ping: Duration::from_millis(100),
+            pong_budget: Duration::from_millis(500),
+            ..FAST
+        };
+        let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        let mut hub = Supervised::start_with("silent", port, Some(grant), timing);
+        let mut first = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+        // The first probe is answered, so the connection holds.
+        assert_eq!(first.line().await, "PING");
+        first.write("PONG\r\n").await;
+        assert_eq!(first.line().await, "PING");
+        // This one is not; the socket itself stays open.
+        hub.expect_state(FeedState::Down).await;
+        let _second = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+        drop(first);
+    }
+
+    /// The hub ends a connection whose credentials expired: the feed
+    /// signs up again and comes back under the new grant.
+    #[tokio::test]
+    async fn refused_credentials_are_renewed_through_a_new_signup() {
+        let (listener, port) = local_hub().await;
+        let mut hub = Supervised::start("renew", port, Some(&issued_jwt(ENV).0));
+        let mut conn = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+        conn.write("-ERR 'User Authentication Expired'\r\n").await;
+        drop(conn);
+        // A refused renewal ends nothing: the old grant is tried again,
+        // refused again, and the next signup is accepted.
+        serve_signup(&listener, r#"{"success":false,"error_code":"BUSY"}"#).await;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut refused = tokio::io::BufReader::new(stream);
+        {
+            use tokio::io::AsyncWriteExt as _;
+            refused.get_mut().write_all(b"-ERR 'Authorization Violation'\r\n").await.unwrap();
+        }
+        drop(refused);
+        let renewed = expiring_jwt("renewed", u64::MAX);
+        serve_signup(&listener, &signup_reply(&renewed)).await;
+        let mut conn = HubConn::accept(&listener).await;
+        assert_eq!(conn.jwt, renewed, "the feed dials under the renewed grant");
+        hub.expect_state(FeedState::Up).await;
+        conn.push(4).await;
+        conn.expect_ack(4).await;
+        assert_eq!(fetch_exactly(&hub.feed.source, 1, 1).await, vec![4]);
+        assert!(
+            SignupRecord::read(&hub.data_dir).unwrap().is_some(),
+            "an accepted signup refreshes the record"
+        );
+    }
+
+    /// Expired credentials read as down while their renewal is open. Once
+    /// the hub rejects the renewal's credentials too the feed reads as
+    /// rejected, also while the old grant is tried again, and recovers when
+    /// the hub accepts the edge.
+    #[tokio::test]
+    async fn a_rejected_renewal_reads_as_rejected_until_the_hub_accepts_again() {
+        let (listener, port) = local_hub().await;
+        let mut hub = Supervised::start("rejected", port, Some(&issued_jwt(ENV).0));
+        let mut states = hub.feed.source.feed_state();
+        let seen = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while seen.last() != Some(&FeedState::Rejected) {
+                states.changed().await.unwrap();
+                seen.push(*states.borrow_and_update());
+            }
+            seen
+        });
+        let mut conn = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+        conn.write("-ERR 'User Authentication Expired'\r\n").await;
+        drop(conn);
+        hub.expect_state(FeedState::Down).await;
+        serve_signup(&listener, r#"{"status":403}"#).await;
+        hub.expect_state(FeedState::Rejected).await;
+        assert_eq!(
+            tokio::time::timeout(STEP, seen).await.unwrap().unwrap(),
+            vec![FeedState::Up, FeedState::Down, FeedState::Rejected]
+        );
+        // The old grant is tried again and refused: still rejected.
+        hub.feed.state.mark_unchanged();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        {
+            use tokio::io::AsyncWriteExt as _;
+            stream.write_all(b"-ERR 'Authorization Violation'\r\n").await.unwrap();
+        }
+        drop(stream);
+        let renewed = expiring_jwt("renewed", u64::MAX);
+        serve_signup(&listener, &signup_reply(&renewed)).await;
+        assert!(!hub.feed.state.has_changed().unwrap(), "the state never flapped");
+        let _conn = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+    }
+
+    /// A grant already past its `exp` is not worth a dial.
+    #[tokio::test]
+    async fn an_expired_grant_signs_up_before_it_dials() {
+        let (listener, port) = local_hub().await;
+        let mut hub = Supervised::start("expired", port, Some(&expiring_jwt("old", 1)));
+        let renewed = expiring_jwt("renewed", u64::MAX);
+        serve_signup(&listener, &signup_reply(&renewed)).await;
+        let conn = HubConn::accept(&listener).await;
+        assert_eq!(conn.jwt, renewed);
+        hub.expect_state(FeedState::Up).await;
+    }
+
+    /// The hub drops an idle consumer after its reap window, and the
+    /// server leaves the reset of an unknown consumer unanswered: the
+    /// silent bind asks for a new grant, a closed connection does not.
+    #[tokio::test]
+    async fn an_unanswered_bind_asks_for_a_new_grant() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (listener, port) = local_hub().await;
+        let (bundle, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        let server = tokio::spawn(async move {
+            for hold in [true, false] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.write_all(b"INFO {\"server_id\":\"NTEST\"}\r\nPONG\r\nPING\r\n").await.unwrap();
+                let mut request = vec![0u8; 64];
+                stream.read_exact(&mut request).await.unwrap();
+                if hold {
+                    let mut rest = Vec::new();
+                    stream.read_to_end(&mut rest).await.unwrap();
+                    assert!(rest.ends_with(b"PONG\r\n"), "a PING during the bind is answered");
+                }
+            }
+        });
+        let supervisor = FeedSupervisor {
+            address: HubAddress::of(&bundle).unwrap(),
+            bundle,
+            data_dir: None,
+            grants: None,
+            grant: Some(Arc::new(grant)),
+            renew: false,
+            refusal_logged: false,
+            rejected: false,
+            acks: AckAccess::Assumed,
+            timing: FAST,
+        };
+        let Err(silent) = supervisor.dial(HANDSHAKE_BUDGET).await else {
+            panic!("a bind without an answer is no feed")
+        };
+        assert!(silent.renew, "{silent:?}");
+        let Err(closed) = supervisor.dial(HANDSHAKE_BUDGET).await else {
+            panic!("a closed bind is no feed")
+        };
+        assert!(!closed.renew, "{closed:?}");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn only_a_rejected_grant_is_renewed() {
+        for (line, renew) in [
+            ("-ERR 'Authorization Violation'", true),
+            ("-ERR 'User Authentication Expired'", true),
+            ("-ERR 'User Authentication Revoked'", true),
+            ("-ERR 'Permissions Violation for Subscription to \"deliver.x\"'", true),
+            ("-ERR 'Stale Connection'", false),
+            ("-ERR 'maximum connections exceeded'", false),
+            ("-ERR 'Slow Consumer'", false),
+        ] {
+            assert_eq!(FeedFailure::refusal(line).renew, renew, "{line}");
+        }
+    }
+
+    /// The stop signal ends the task and the connection, mid-stream or
+    /// while waiting, and what was buffered stays readable.
+    #[tokio::test]
+    async fn the_stop_signal_ends_the_task_and_closes_the_connection() {
+        use tokio::io::AsyncReadExt as _;
+        let (listener, port) = local_hub().await;
+        let mut hub = Supervised::start("stop", port, Some(&issued_jwt(ENV).0));
+        let mut conn = HubConn::accept(&listener).await;
+        conn.push(1).await;
+        conn.expect_ack(1).await;
+        hub.stop.send(true).unwrap();
+        tokio::time::timeout(STEP, &mut hub.feed.task).await.unwrap().unwrap();
+        let mut rest = Vec::new();
+        // The end of the stream, or a reset when bytes were left unread.
+        let _ = tokio::time::timeout(STEP, conn.reader.read_to_end(&mut rest)).await.unwrap();
+        assert_eq!(*hub.feed.state.borrow(), FeedState::Down);
+        assert_eq!(fetch_exactly(&hub.feed.source, 1, 1).await, vec![1]);
+
+        // Before any grant arrived the signal works too.
+        let mut idle = Supervised::start("stop-idle", port, None);
+        idle.stop.send(true).unwrap();
+        tokio::time::timeout(STEP, &mut idle.feed.task).await.unwrap().unwrap();
+    }
+
+    /// Dropping the source ends a feed that has no stop signal.
+    #[tokio::test]
+    async fn dropping_the_source_closes_the_connection() {
+        use tokio::io::AsyncReadExt as _;
+        let (listener, port) = local_hub().await;
+        let (bundle, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        let (source, mut conn) = tokio::join!(
+            HubChangeSource::connect(&bundle, Some(&grant)),
+            HubConn::accept(&listener)
+        );
+        let state = source.as_ref().unwrap().feed_state();
+        drop(source);
+        let mut rest = Vec::new();
+        // The end of the stream, or a reset when bytes were left unread.
+        let _ = tokio::time::timeout(STEP, conn.reader.read_to_end(&mut rest)).await.unwrap();
+        assert!(state.has_changed().is_err(), "the state channel closes with the source");
+    }
+
+    /// A flow-control request stalls the consumer until it is answered.
+    #[tokio::test]
+    async fn a_flow_control_request_is_answered() {
+        let (listener, port) = local_hub().await;
+        let _hub = Supervised::start("flow", port, Some(&issued_jwt(ENV).0));
+        let mut conn = HubConn::accept(&listener).await;
+        let headers = "NATS/1.0 100 FlowControl Request\r\n\r\n";
+        conn.write(&format!(
+            "HMSG deliver.{ENV}.wal.edge0001 2 $JS.FC.OPAL_WAL.x.1 {0} {0}\r\n{headers}\r\n",
+            headers.len()
+        ))
+        .await;
+        assert_eq!(conn.answer().await, "PUB $JS.FC.OPAL_WAL.x.1 0");
+    }
+
+    /// Without its acks the consumer runs into its limit and stops, so a
+    /// hub that denies them has no live feed. A new connection alone
+    /// proves nothing: the feed reads up again after an ack went through.
+    #[tokio::test]
+    async fn denied_acks_keep_the_feed_down_until_one_goes_through() {
+        let (listener, port) = local_hub().await;
+        let mut hub = Supervised::start("denied", port, None);
+        // Without an expired grant or a data directory to sign up from,
+        // the renewal fails over to the same grant; serve it here.
+        let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        hub.grants.send(Some(Arc::new(grant))).unwrap();
+        let mut conn = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+        let denial = format!(
+            "-ERR 'Permissions Violation for Publish to \"$JS.ACK.OPAL_WAL.wal-source-{ENV}-edge0001.1.1.1.1.0\"'\r\n"
+        );
+        conn.push(1).await;
+        conn.expect_ack(1).await;
+        conn.write(&denial).await;
+        hub.expect_state(FeedState::Down).await;
+        hub.feed.state.mark_unchanged();
+        for denied in [true, false] {
+            serve_signup(&listener, &signup_reply(&issued_jwt(ENV).0)).await;
+            let mut conn = HubConn::accept(&listener).await;
+            conn.push(1).await;
+            conn.expect_ack(1).await;
+            assert!(
+                !hub.feed.state.has_changed().unwrap(),
+                "the feed reads down while no ack is known to pass"
+            );
+            if denied {
+                conn.write(&denial).await;
+                continue;
+            }
+            assert_eq!(conn.line().await, "PING");
+            conn.write("PONG\r\n").await;
+            hub.expect_state(FeedState::Up).await;
+        }
+    }
+
+    /// The hub still counts a dead connection as the subscriber, and it
+    /// pushed an entry there. The new connection must subscribe before it
+    /// resets the consumer, or the redelivery goes to the dead one too.
+    /// The redelivery may also overtake the answer to the reset.
+    #[tokio::test]
+    async fn a_half_open_loss_is_redelivered_to_the_new_connection() {
+        let (listener, port) = local_hub().await;
+        let timing = FeedTiming {
+            idle_ping: Duration::from_millis(100),
+            pong_budget: Duration::from_millis(500),
+            ..FAST
+        };
+        let (_, mut grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        let data = format!("data-source-{ENV}-edge0001");
+        grant.consumers.push(data.clone());
+        let mut hub = Supervised::start_with("half-open", port, Some(grant), timing);
+        let mut old = HubConn::accept(&listener).await;
+        old.push(1).await;
+        old.expect_ack(1).await;
+        assert_eq!(fetch_exactly(&hub.feed.source, 1, 1).await, vec![1]);
+        // The old connection stays open and silent; WAL entry 2 and the
+        // new value of the KV key go into it.
+        hub.expect_state(FeedState::Down).await;
+        let kv_update = format!(
+            "MSG $KV.POLICY_DATA.{ENV}.data.k 3 $JS.ACK.KV_POLICY_DATA.{data}.2.5.1.1.0 2\r\n{{}}\r\n"
+        );
+        let mut conn = HubConn::accept_with(&listener, |reset| {
+            let redelivery = if reset.consumer.starts_with("OPAL_WAL.") {
+                wal_delivery(2, 1)
+            } else {
+                kv_update.clone()
+            };
+            if reset.subscribed {
+                redelivery + &reset.accepted()
+            } else {
+                reset.accepted()
+            }
+        })
+        .await;
+        conn.delivered = 1;
+        conn.expect_ack(2).await;
+        assert!(conn.answer().await.starts_with(&format!("PUB $JS.ACK.KV_POLICY_DATA.{data}.")));
+        assert_eq!(conn.line().await, "");
+        hub.expect_state(FeedState::Up).await;
+        conn.push(3).await;
+        conn.expect_ack(3).await;
+        assert_eq!(fetch_exactly(&hub.feed.source, 2, 2).await, vec![2, 3]);
+        let view = KvSourceView::new(Arc::clone(&hub.feed.source));
+        assert_eq!(view.fetch(1, 10).await.unwrap().len(), 1);
+        drop(old);
+    }
+
+    /// A change published between the subscription and the reset arrives
+    /// ahead of the older entries the reset brings. That copy is not
+    /// acknowledged, so the hub sends it again in its place.
+    #[tokio::test]
+    async fn a_delivery_from_before_the_reset_waits_for_its_turn() {
+        let (listener, port) = local_hub().await;
+        let hub = Supervised::start("overtaken", port, Some(&issued_jwt(ENV).0));
+        let headers = "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 7\r\n\r\n";
+        let heartbeat =
+            format!("HMSG deliver.{ENV}.wal.edge0001 2 {0} {0}\r\n{headers}\r\n", headers.len());
+        let mut conn = HubConn::accept_with(&listener, |reset| {
+            wal_delivery(3, 7) + &heartbeat + &wal_delivery(2, 1) + &reset.accepted()
+        })
+        .await;
+        conn.delivered = 1;
+        conn.expect_ack(2).await;
+        assert_eq!(fetch_exactly(&hub.feed.source, 2, 1).await, vec![2]);
+        conn.push(3).await;
+        conn.expect_ack(3).await;
+        assert_eq!(fetch_exactly(&hub.feed.source, 3, 1).await, vec![3]);
+    }
+
+    /// A number the consumer skipped is an entry that went elsewhere. The
+    /// feed does not read past it: it acknowledges nothing behind the gap,
+    /// goes down and binds again. A heartbeat shows the same at the end
+    /// of the stream.
+    #[tokio::test]
+    async fn a_missed_delivery_ends_the_connection() {
+        let (listener, port) = local_hub().await;
+        // No probe is due within the test: silence cannot end it.
+        let timing = FeedTiming {
+            idle_ping: Duration::from_secs(60),
+            pong_budget: Duration::from_secs(60),
+            ..FAST
+        };
+        let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        let mut hub = Supervised::start_with("gap", port, Some(grant), timing);
+        let mut conn = HubConn::accept(&listener).await;
+        conn.push(1).await;
+        conn.expect_ack(1).await;
+        conn.write(&wal_delivery(3, 3)).await;
+        hub.expect_state(FeedState::Down).await;
+        let mut conn = HubConn::accept(&listener).await;
+        conn.push(2).await;
+        conn.expect_ack(2).await;
+        let heartbeat = |last: u64| {
+            let headers =
+                format!("NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: {last}\r\nNats-Last-Stream: 9\r\n\r\n");
+            format!("HMSG deliver.{ENV}.wal.edge0001 2 {0} {0}\r\n{headers}\r\n", headers.len())
+        };
+        hub.expect_state(FeedState::Up).await;
+        conn.write(&heartbeat(1)).await;
+        conn.push(3).await;
+        conn.expect_ack(3).await;
+        conn.write(&heartbeat(3)).await;
+        hub.expect_state(FeedState::Down).await;
+        let _conn = HubConn::accept(&listener).await;
+        assert_eq!(fetch_exactly(&hub.feed.source, 1, 3).await, vec![1, 2, 3]);
+    }
+
+    /// The deliveries the bind answer already counts must arrive before
+    /// the feed reads up. They usually trail the answer by a moment; when
+    /// they do not come, the feed binds again and does not wait for a
+    /// timer, which could outlast the startup deadline of the process.
+    #[tokio::test]
+    async fn announced_deliveries_arrive_before_the_feed_reads_up() {
+        let (listener, port) = local_hub().await;
+        let timing = FeedTiming {
+            pong_budget: Duration::from_millis(500),
+            idle_ping: Duration::from_millis(100),
+            ..FAST
+        };
+        let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        let mut hub = Supervised::start_with("announced", port, Some(grant), timing);
+        let announced =
+            |reset: &Reset| reset.answer(r#"{"delivered":{"consumer_seq":1},"num_ack_pending":1,"reset_seq":1}"#);
+        let mut lost = HubConn::accept_with(&listener, announced).await;
+        let probes = tokio::spawn(async move { while lost.answer_or_close().await {} });
+        hub.expect_state(FeedState::Down).await;
+        probes.await.unwrap();
+        hub.feed.state.mark_unchanged();
+        let mut conn = HubConn::accept_with(&listener, announced).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!hub.feed.state.has_changed().unwrap(), "the feed read up too early");
+        conn.push(1).await;
+        conn.expect_ack(1).await;
+        hub.expect_state(FeedState::Up).await;
+    }
+
+    /// A KV reset that does not start at the first entry would leave a gap
+    /// nobody sees, and a consumer that was not reset may keep entries for
+    /// a dead connection. Neither is bound: no second request without the
+    /// sequence, no feed, and the error names the refusal.
+    #[tokio::test]
+    async fn a_refused_reset_leaves_the_feed_down() {
+        for refusal in ["invalid reset: not allowed", "consumer already exists"] {
+            let (listener, port) = local_hub().await;
+            let (bundle, mut grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+            grant.consumers.push(format!("data-source-{ENV}-edge0001"));
+            let server = tokio::spawn(async move {
+                let mut asked = Vec::new();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut conn = HubConn::over(stream);
+                conn.write("INFO {\"server_id\":\"NTEST\",\"nonce\":\"QUJDREVGR0hJSg\"}\r\n").await;
+                while let Some(reset) = conn.next_reset().await {
+                    asked.push(reset.seq);
+                    let answer = match reset.seq {
+                        Some(_) => reset.answer(&format!(
+                            r#"{{"error":{{"code":400,"err_code":10204,"description":"{refusal}"}},"reset_seq":0}}"#
+                        )),
+                        None => reset.accepted(),
+                    };
+                    conn.write(&answer).await;
+                }
+                asked
+            });
+            let Err(error) = HubChangeSource::connect(&bundle, Some(&grant)).await else {
+                panic!("a KV plane that was not reset is no feed")
+            };
+            let error = error.to_string();
+            assert!(
+                error.contains(refusal) && error.contains("KV_POLICY_DATA") && error.contains("first entry"),
+                "{error}"
+            );
+            assert_eq!(server.await.unwrap(), vec![None, Some(1)]);
+        }
+    }
+
+    /// The consumers of the live hub acknowledge by flow control: the
+    /// answer to the request names the last delivery that arrived, a
+    /// stalled consumer names its request in the heartbeat, and nothing
+    /// goes to the ack subjects.
+    #[tokio::test]
+    async fn a_flow_control_consumer_is_acknowledged_by_its_answers() {
+        let (listener, port) = local_hub().await;
+        let mut hub = Supervised::start("fc-acks", port, Some(&issued_jwt(ENV).0));
+        let durable = format!("wal-source-{ENV}-edge0001");
+        let mut conn = HubConn::accept_with(&listener, |reset| {
+            reset.answer(r#"{"config":{"ack_policy":"flow_control"},"delivered":{"consumer_seq":0},"reset_seq":7}"#)
+        })
+        .await;
+        hub.expect_state(FeedState::Up).await;
+        let control = |reply: &str, headers: &str| {
+            format!("HMSG deliver.{ENV}.wal.edge0001 2 {reply}{0} {0}\r\n{headers}\r\n", headers.len())
+        };
+        let request = format!("$JS.FC.OPAL_WAL.{durable}.a1b2");
+        conn.write(&control(&format!("{request} "), "NATS/1.0 100 FlowControl Request\r\n\r\n")).await;
+        assert_eq!(conn.answer().await, format!("PUB {request} 0"), "nothing arrived yet");
+        assert_eq!(conn.line().await, "");
+        conn.write(&wal_delivery(40, 1)).await;
+        conn.write(&wal_delivery(42, 2)).await;
+        for frame in [
+            control(&format!("{request} "), "NATS/1.0 100 FlowControl Request\r\n\r\n"),
+            control(
+                "",
+                &format!("NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 2\r\nNats-Consumer-Stalled: {request}\r\n\r\n"),
+            ),
+        ] {
+            conn.write(&frame).await;
+            let line = conn.answer().await;
+            assert!(line.starts_with(&format!("HPUB {request} ")), "{line}");
+            assert_eq!(conn.line().await, "NATS/1.0");
+            assert_eq!(conn.line().await, "Nats-Last-Consumer: 2");
+            assert_eq!(conn.line().await, "Nats-Last-Stream: 42");
+            assert_eq!(conn.line().await, "");
+            assert_eq!(conn.line().await, "");
+        }
+        assert_eq!(fetch_exactly(&hub.feed.source, 1, 2).await, vec![40, 42]);
+    }
+
+    /// A bind answer that is no `JetStream` document stays out of the
+    /// error, and a frame size past the cap is refused before anything is
+    /// allocated for it.
+    #[tokio::test]
+    async fn a_bad_bind_answer_is_neither_quoted_nor_allocated() {
+        let refusal = consumer_bind_verdict(b"secret-token").unwrap_err();
+        assert!(!refusal.contains("secret"), "{refusal}");
+
+        let (listener, port) = local_hub().await;
+        let (bundle, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let line = format!("INFO {{\"server_id\":\"NTEST\"}}\r\nMSG _INBOX_x 1 {}\r\n", usize::MAX);
+            stream.write_all(line.as_bytes()).await.unwrap();
+            stream
+        });
+        let Err(error) = HubChangeSource::connect(&bundle, Some(&grant)).await else {
+            panic!("an oversized frame is no feed")
+        };
+        assert!(error.to_string().contains("malformed"), "{error}");
+        drop(server.await.unwrap());
+    }
+
+    #[test]
+    fn the_delivery_number_is_read_from_both_ack_shapes() {
+        for (ack, known) in [
+            ("$JS.ACK.OPAL_WAL.d.1.7.3.99.0", true),
+            ("$JS.ACK.hub.HASH.OPAL_WAL.d.1.7.3.99.0", true),
+            ("$JS.ACK.hub.HASH.OPAL_WAL.d.1.7.3.99.0.token", true),
+            ("$JS.ACK.OPAL_WAL.d.1.7", false),
+            ("$JS.FC.OPAL_WAL.d.1.7.3.99", false),
+        ] {
+            let expected = known.then_some(Delivery {
+                consumer: "d",
+                stream_seq: 7,
+                number: 3,
+            });
+            assert_eq!(delivery_of(ack), expected, "{ack}");
+        }
+    }
+
+    /// Buffers the acknowledged delivery of the transaction at `position`.
+    fn buffer_acked(source: &HubChangeSource, position: u64) {
+        let payload = serde_json::to_vec(&tx(position, "actor:1")).unwrap();
+        let line = format!("MSG opal.wal.x 2 $JS.ACK.OPAL_WAL.d.1.{position}.1.1.0 {}", payload.len());
+        source.buffer_frame(&line, "", &payload);
+    }
+
+    fn positions(window: &[ChangeTransaction]) -> Vec<u64> {
+        window.iter().map(|tx| tx.position).collect()
+    }
+
+    /// An acknowledged entry below the asked position that was never
+    /// handed out still reaches the pipeline, several times: the asked
+    /// position does not tell a failed pass from a quiet stream.
+    #[tokio::test]
+    async fn an_unseen_entry_below_the_asked_position_is_handed_out() {
+        let source = HubChangeSource::buffering(Vec::new());
+        buffer_acked(&source, 1);
+        buffer_acked(&source, 3);
+        assert_eq!(positions(&source.fetch(1, 10).await.unwrap()), vec![1, 3]);
+        // Redelivered while the pipeline settles it: nothing new.
+        buffer_acked(&source, 3);
+        assert_eq!(source.fetch(4, 10).await.unwrap(), Vec::new());
+        buffer_acked(&source, 2);
+        for _ in 0..=LATE_PAUSES.len() {
+            assert_eq!(positions(&source.fetch(4, 10).await.unwrap()), vec![2]);
+            assert_eq!(source.fetch(4, 10).await.unwrap(), Vec::new(), "not before the pause is over");
+            for late in &mut source.lock().late {
+                late.due = Instant::now();
+            }
+        }
+        assert_eq!(source.fetch(4, 10).await.unwrap(), Vec::new());
+        assert!(source.lock().late.is_empty() && source.lock().owed.is_empty());
+    }
+
+    /// A revoke that arrives while hundreds of entries below the position
+    /// wait is in the very next window. A steady stream of changes does
+    /// not starve the late entries either.
+    #[tokio::test]
+    async fn new_entries_go_before_late_ones() {
+        let source = HubChangeSource::buffering(Vec::new());
+        for position in 1..=90 {
+            buffer_acked(&source, position);
+        }
+        let first = positions(&source.fetch(100, 256).await.unwrap());
+        assert_eq!(first, vec![1, 2, 3, 4], "a few at a time, so a new entry waits for few");
+        buffer_acked(&source, 100);
+        assert_eq!(positions(&source.fetch(100, 256).await.unwrap()), vec![100]);
+        for late in &mut source.lock().late {
+            late.due = Instant::now().checked_sub(LATE_PATIENCE).unwrap();
+        }
+        let mut served = Vec::new();
+        for position in 101..=104 {
+            buffer_acked(&source, position);
+            served.push(positions(&source.fetch(101, 256).await.unwrap()));
+        }
+        assert_eq!(served[0], vec![5, 6, 7, 8], "overdue, and never offered before");
+        assert_eq!(served[1], vec![101, 102]);
+        assert_eq!(served[2], vec![9, 10, 11, 12]);
+        assert_eq!(served[3], vec![101, 102, 103, 104]);
+    }
+
+    /// A store with the convergent merge that fails its first pass over
+    /// one position.
+    #[derive(Default)]
+    struct FlakyStore {
+        settled: Mutex<Vec<u64>>,
+        fail_once: Mutex<Option<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ingest::ChangeApplier for FlakyStore {
+        async fn apply(
+            &self,
+            tx: &ChangeTransaction,
+        ) -> Result<crate::types::ApplyOutcome, SyncError> {
+            let mut fail_once = self.fail_once.lock().unwrap();
+            if *fail_once == Some(tx.position) {
+                *fail_once = None;
+                return Err(SyncError::Apply("the disk is full".into()));
+            }
+            let mut settled = self.settled.lock().unwrap();
+            if settled.contains(&tx.position) {
+                return Ok(crate::types::ApplyOutcome::Replayed);
+            }
+            settled.push(tx.position);
+            Ok(crate::types::ApplyOutcome::Applied)
+        }
+
+        async fn applied_position(&self) -> Result<Option<u64>, SyncError> {
+            Ok(self.settled.lock().unwrap().iter().max().copied())
+        }
+    }
+
+    /// The late entry through the real pipeline: a pass that fails on it
+    /// does not lose it.
+    #[tokio::test]
+    async fn a_late_entry_survives_a_failed_pass() {
+        let source = Arc::new(HubChangeSource::buffering(Vec::new()));
+        let store = Arc::new(FlakyStore::default());
+        let ingestor = crate::Ingestor::new(
+            Arc::clone(&store),
+            Arc::clone(&source),
+            4,
+            Duration::from_millis(10),
+        );
+        buffer_acked(&source, 1);
+        buffer_acked(&source, 3);
+        ingestor.catch_up_once().await.unwrap();
+        buffer_acked(&source, 2);
+        *store.fail_once.lock().unwrap() = Some(2);
+        assert!(ingestor.catch_up_once().await.is_err());
+        source.lock().late[0].due = Instant::now();
+        ingestor.catch_up_once().await.unwrap();
+        assert_eq!(*store.settled.lock().unwrap(), vec![1, 3, 2]);
+    }
+
+    /// A pass that failed to apply its window asks for the same position
+    /// again. The hub saw the acks, so the feed must still hold it.
+    #[tokio::test]
+    async fn a_window_that_was_not_applied_is_offered_again() {
+        let source = HubChangeSource::buffering(Vec::new());
+        for position in 1..=3u64 {
+            let (line, payload) = frame(&tx(position, "actor:1"));
+            source.buffer_frame(&line, "", &payload);
+        }
+        let positions = |window: Vec<ChangeTransaction>| -> Vec<u64> {
+            window.iter().map(|tx| tx.position).collect()
+        };
+        assert_eq!(positions(source.fetch(1, 10).await.unwrap()), vec![1, 2, 3]);
+        assert_eq!(positions(source.fetch(2, 10).await.unwrap()), vec![2, 3]);
+        // Position 3 settled: a redelivery of the whole stream after a
+        // reconnect brings nothing back.
+        assert_eq!(source.fetch(4, 10).await.unwrap(), Vec::new());
+        for position in 1..=4u64 {
+            let (line, payload) = frame(&tx(position, "actor:1"));
+            source.buffer_frame(&line, "", &payload);
+        }
+        assert_eq!(positions(source.fetch(4, 10).await.unwrap()), vec![4]);
+        assert_eq!(source.fetch(5, 10).await.unwrap(), Vec::new());
+        assert_eq!(source.lock().transactions, Vec::new());
+    }
+
+    /// A key removed from a bucket arrives with no payload; it is a
+    /// removal, not a control frame. An entry of the data plane that
+    /// arrives while a pass stands in the files plane is kept.
+    #[tokio::test]
+    async fn a_kv_removal_and_a_late_data_entry_reach_the_pipeline() {
+        let source = Arc::new(HubChangeSource::buffering(Vec::new()));
+        let view = KvSourceView::new(Arc::clone(&source));
+        source.buffer_frame("MSG $KV.POLICY_FILES.default.bundle 3 $JS.ACK.KV_POLICY_FILES.k.1.9.1.1.0 1", "", b"x");
+        let files = view.fetch(1, 10).await.unwrap();
+        assert_eq!(files.len(), 1);
+        for (seq, operation) in [(5, "DEL"), (6, "PURGE")] {
+            let headers = format!("NATS/1.0\r\nKV-Operation: {operation}\r\n\r\n");
+            source.buffer_frame(
+                &format!(
+                    "HMSG $KV.POLICY_DATA.{ENV}.data.k{seq} 2 $JS.ACK.KV_POLICY_DATA.d.1.{seq}.1.1.0 {0} {0}",
+                    headers.len()
+                ),
+                &headers,
+                b"",
+            );
+        }
+        assert_eq!(view.fetch(files[0].position + 1, 10).await.unwrap(), Vec::new());
+        let removals = view.fetch(1, 10).await.unwrap();
+        assert_eq!(removals.len(), 2);
+        for removal in removals {
+            assert_eq!(removal.operations[0].action, OperationAction::Delete);
+        }
+    }
+
+    /// The removal markers as nats-server 2.15.3 delivers them: a header
+    /// frame on the bucket subject, no payload, an ack reply. They reach
+    /// the pipeline and are acknowledged; a heartbeat does neither. After
+    /// a reconnect the KV binds ask for the whole state again, the WAL
+    /// bind for what follows its acks, and every entry is handed out once.
+    #[tokio::test]
+    async fn kv_removals_are_acknowledged_and_the_kv_state_is_asked_for_again() {
+        let (listener, port) = local_hub().await;
+        let (_, mut grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        grant.consumers.push(format!("data-source-{ENV}-edge0001"));
+        let hub = Supervised::start_with("kv", port, Some(grant), FAST);
+        let view = KvSourceView::new(Arc::clone(&hub.feed.source));
+        for _ in 0..2 {
+            let mut conn = HubConn::accept(&listener).await;
+            assert_eq!(conn.bind_seqs, vec![None, Some(1)], "{:?}", conn.binds);
+            let heartbeat = "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Stream: 7\r\n\r\n";
+            conn.write(&format!(
+                "HMSG deliver.{ENV}.data.edge0001 3 {0} {0}\r\n{heartbeat}\r\n",
+                heartbeat.len()
+            ))
+            .await;
+            for (seq, operation) in [(6, "DEL"), (7, "PURGE")] {
+                let headers = format!("NATS/1.0\r\nKV-Operation: {operation}\r\n\r\n");
+                conn.write(&format!(
+                    "HMSG $KV.POLICY_DATA.{ENV}.data.k{seq} 3 $JS.ACK.KV_POLICY_DATA.d.1.{seq}.1.1.0 {0} {0}\r\n{headers}\r\n",
+                    headers.len()
+                ))
+                .await;
+                conn.expect_ack(seq).await;
+            }
+            // The buffer took each entry before its ack was written.
+            let removals = view.fetch(1, 10).await.unwrap();
+            let seen: Vec<_> = removals
+                .iter()
+                .map(|tx| (tx.position - KV_POSITION_BASE, tx.operations[0].action))
+                .collect();
+            assert_eq!(
+                seen,
+                vec![(6, OperationAction::Delete), (7, OperationAction::Delete)]
+            );
+            assert_eq!(view.fetch(1, 10).await.unwrap(), Vec::new(), "handed out once");
+        }
+    }
+
+    /// One request to the local nats-server on `port`, answered on `r`.
+    async fn nats(port: u16, request: String) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream
+            .write_all(format!("CONNECT {{\"headers\":true}}\r\nSUB r 1\r\n{request}PING\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_millis(400), stream.read_to_end(&mut out)).await;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn publish(subject: &str, body: &str) -> String {
+        format!("PUB {subject} r {}\r\n{body}\r\n", body.len())
+    }
+
+    /// A TCP proxy in front of `upstream` that swallows both directions of
+    /// every connection it holds each time `dead` counts up, and closes
+    /// none of them: what a half-open connection looks like from both ends.
+    async fn half_open_proxy(upstream: u16, dead: watch::Receiver<u32>) -> u16 {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (listener, port) = local_hub().await;
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let server = tokio::net::TcpStream::connect(("127.0.0.1", upstream)).await.unwrap();
+                let generation = *dead.borrow();
+                let (client_read, client_write) = client.into_split();
+                let (server_read, server_write) = server.into_split();
+                for (mut from, mut to) in [(client_read, server_write), (server_read, client_write)] {
+                    let dead = dead.clone();
+                    tokio::spawn(async move {
+                        let mut chunk = vec![0u8; 65536];
+                        while let Ok(read) = from.read(&mut chunk).await {
+                            let swallowed = *dead.borrow() != generation;
+                            if read == 0 || (!swallowed && to.write_all(&chunk[..read]).await.is_err()) {
+                                break;
+                            }
+                        }
+                        // The far end learns nothing of a swallowed close.
+                        if *dead.borrow() != generation {
+                            std::future::pending::<()>().await;
+                        }
+                    });
+                }
+            }
+        });
+        port
+    }
+
+    /// The half-open loss against a real server, whose pings (every two
+    /// minutes) keep the dead connection subscribed for the whole test.
+    /// What was published into it arrives after the reconnect and not
+    /// after the ack wait of ten minutes, for consumers that take each
+    /// ack of its own and for the configuration of the live hub, which
+    /// acknowledges by flow control and never sends an entry again by
+    /// itself. There a backlog past `max_ack_pending` must arrive whole.
+    #[tokio::test]
+    #[ignore = "needs a nats-server binary (measured with 2.15.3); run explicitly with --ignored"]
+    async fn a_real_server_redelivers_past_a_half_open_connection() {
+        for ack_policy in ["explicit", "flow_control"] {
+            half_open_loss_on_a_real_server(ack_policy).await;
+        }
+    }
+
+    /// A nats-server with an empty store; dropping it ends the process.
+    struct Server(std::process::Child, PathBuf);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+            std::fs::remove_dir_all(&self.1).ok();
+        }
+    }
+
+    async fn local_nats_server(name: &str) -> (Server, u16) {
+        let dir = std::env::temp_dir().join(format!("hub-feed-nats-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (free, port) = local_hub().await;
+        drop(free);
+        let conf = dir.join("nats.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "listen: 127.0.0.1:{port}\njetstream {{ store_dir: \"{}\" }}\nmappings = {{ \"HUB.API.>\": \"$JS.API.>\" }}\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        let child = std::process::Command::new("nats-server")
+            .arg("-c")
+            .arg(&conf)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("a nats-server binary is on the PATH");
+        let server = Server(child, dir.clone());
+        let deadline = Instant::now() + STEP;
+        while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+            assert!(Instant::now() < deadline, "the nats-server never listened");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (server, port)
+    }
+
+    async fn half_open_loss_on_a_real_server(ack_policy: &str) {
+        let (_server, port) = local_nats_server(ack_policy).await;
+        let wal = format!("wal-source-{ENV}-edge0001");
+        let data = format!("data-source-{ENV}-edge0001");
+        for (stream, subjects, extra) in [
+            ("OPAL_WAL", "opal.wal.>", ""),
+            ("KV_POLICY_DATA", "$KV.POLICY_DATA.>", r#","max_msgs_per_subject":1"#),
+        ] {
+            let body = format!(r#"{{"name":"{stream}","subjects":["{subjects}"]{extra}}}"#);
+            let answer = nats(port, publish(&format!("$JS.API.STREAM.CREATE.{stream}"), &body)).await;
+            assert!(!answer.contains("\"error\""), "{answer}");
+        }
+        let ack_wait = if ack_policy == "explicit" { r#","ack_wait":600000000000"# } else { "" };
+        for (stream, durable, segment) in [("OPAL_WAL", &wal, "wal"), ("KV_POLICY_DATA", &data, "data")] {
+            let filter = if segment == "wal" { "opal.wal.>".to_string() } else { format!("$KV.POLICY_DATA.{ENV}.>") };
+            let body = format!(
+                r#"{{"stream_name":"{stream}","config":{{"durable_name":"{durable}","deliver_subject":"deliver.{ENV}.{segment}.edge0001","deliver_policy":"all","filter_subject":"{filter}","ack_policy":"{ack_policy}"{ack_wait},"max_ack_pending":1000,"flow_control":true,"idle_heartbeat":1000000000}}}}"#
+            );
+            let answer = nats(port, publish(&format!("$JS.API.CONSUMER.DURABLE.CREATE.{stream}.{durable}"), &body)).await;
+            assert!(!answer.contains("\"error\""), "{answer}");
+        }
+        let change = |position| {
+            publish(&format!("opal.wal.{ENV}"), &serde_json::to_string(&tx(position, "actor:1")).unwrap())
+        };
+        let grants_key = format!("$KV.POLICY_DATA.{ENV}.data.role_permissions");
+        nats(port, change(1) + &publish(&grants_key, r#"["read","write"]"#)).await;
+
+        let (dead, dead_rx) = watch::channel(0u32);
+        let proxy = half_open_proxy(port, dead_rx).await;
+        let timing = FeedTiming {
+            idle_ping: Duration::from_millis(1500),
+            pong_budget: Duration::from_millis(1500),
+            ..FAST
+        };
+        let (_, mut grant) = issued_bundle(ENV, proxy, &issued_jwt(ENV).0);
+        grant.consumers.push(data.clone());
+        let mut hub = Supervised::start_with(&format!("real-{ack_policy}"), proxy, Some(grant), timing);
+        let view = KvSourceView::new(Arc::clone(&hub.feed.source));
+        hub.expect_state(FeedState::Up).await;
+        assert_eq!(fetch_exactly(&hub.feed.source, 1, 1).await, vec![1]);
+        let value = |window: &[ChangeTransaction]| window.last().and_then(|tx| tx.operations[0].value.clone());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let granted = view.fetch(1, 10).await.unwrap();
+        assert_eq!(granted.len(), 1);
+
+        dead.send(1).unwrap();
+        nats(port, change(2) + &publish(&grants_key, r#"["read"]"#)).await;
+        hub.expect_state(FeedState::Down).await;
+        hub.expect_state(FeedState::Up).await;
+        nats(port, change(3)).await;
+        assert_eq!(fetch_exactly(&hub.feed.source, 2, 2).await, vec![2, 3], "{ack_policy}");
+        let revoked = view.fetch(1, 10).await.unwrap();
+        assert_eq!(revoked.len(), 1, "{ack_policy}: the revoke arrives with the reconnect");
+        assert_ne!(value(&revoked), value(&granted));
+        // Heartbeats and flow control do not disturb the count.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(*hub.feed.state.borrow(), FeedState::Up);
+        // More than twice what the hub sends without an ack.
+        for chunk in (4..2504u64).collect::<Vec<_>>().chunks(500) {
+            nats(port, chunk.iter().map(|position| change(*position)).collect()).await;
+        }
+        let deadline = Instant::now() + STEP;
+        let mut from = 4;
+        while from < 2504 {
+            assert!(Instant::now() < deadline, "{ack_policy}: the feed stopped at {from}");
+            let window = hub.feed.source.fetch(from, 256).await.unwrap();
+            if let Some(last) = window.last() {
+                assert_eq!(window[0].position, from);
+                from = last.position + 1;
+            } else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        for (stream, durable) in [("OPAL_WAL", &wal), ("KV_POLICY_DATA", &data)] {
+            let deadline = Instant::now() + STEP;
+            loop {
+                let info = nats(port, publish(&format!("$JS.API.CONSUMER.INFO.{stream}.{durable}"), "")).await;
+                if info.contains("\"num_ack_pending\":0") {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{ack_policy}: {info}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_jittered_delay_stays_in_the_upper_half() {
+        for _ in 0..200 {
+            let delay = jittered(Duration::from_secs(2));
+            assert!((Duration::from_secs(1)..=Duration::from_secs(2)).contains(&delay));
+        }
     }
 }
