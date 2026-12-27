@@ -342,6 +342,19 @@ struct Edge {
     opa_port: u16,
 }
 
+/// A test that fails must not leave the children of the edge behind, so
+/// the edge gets the time to end them.
+impl Drop for Edge {
+    fn drop(&mut self) {
+        let Some(mut process) = self.process.take() else { return };
+        signal(process.0.id(), libc::SIGTERM);
+        let end = Instant::now() + Duration::from_secs(10);
+        while matches!(process.0.try_wait(), Ok(None)) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 impl Edge {
     fn new(opa: &Path, nats: &Path, dir: &Path, wss_port: u16) -> Self {
         let user = nkeys::KeyPair::new_user();
