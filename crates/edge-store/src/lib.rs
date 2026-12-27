@@ -24,7 +24,7 @@ pub mod triples;
 mod test_support;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::AtomicU64;
 
 use async_trait::async_trait;
@@ -57,13 +57,23 @@ pub use triples::{FactSnapshot, RelationTriple};
 
 /// The store the sync path writes and the query loopback reads: the
 /// active record cache plus the generation layout of `EDGE_DB_PATH`.
+///
+/// Dropping the store closes its database and returns once the lock on the
+/// volume is released (see [`RecordCache`]).
 pub struct EdgeStore {
     /// `None` in memory mode: no markers, no generations, no persistence.
     db_path: Option<PathBuf>,
     identity: Option<Identity>,
     active: tokio::sync::Mutex<Active>,
+    /// The client the heartbeat writes through, set by the first
+    /// [`heartbeat_writer`](Self::heartbeat_writer). A swap points it at
+    /// the engine that serves from then on.
+    heartbeat: HeartbeatClient,
     generation_counter: AtomicU64,
 }
+
+/// The heartbeat client of the serving engine, shared with the writers.
+type HeartbeatClient = Arc<Mutex<Option<Arc<Surreal<surrealdb::engine::local::Db>>>>>;
 
 /// The generation that serves right now.
 struct Active {
@@ -89,6 +99,7 @@ impl EdgeStore {
                 generation: None,
                 covered_through: None,
             }),
+            heartbeat: HeartbeatClient::default(),
             generation_counter: AtomicU64::new(0),
         })
     }
@@ -157,6 +168,7 @@ impl EdgeStore {
                 generation,
                 covered_through,
             }),
+            heartbeat: HeartbeatClient::default(),
             generation_counter: AtomicU64::new(0),
         })
     }
@@ -314,16 +326,21 @@ impl EdgeStore {
         self.active.lock().await.covered_through
     }
 
-    /// A heartbeat writer bound to the served engine (CONTRACT §6). The
-    /// heartbeat lives in its own namespace beside the record data.
+    /// A heartbeat writer on the served engine (CONTRACT §6), which
+    /// follows a generation swap. The heartbeat lives in its own namespace
+    /// beside the record data.
     ///
     /// # Errors
     /// Returns the error of the heartbeat namespace activation.
     pub async fn heartbeat_writer(
         &self,
     ) -> Result<impl HeartbeatWrite + use<>, SyncError> {
-        let client = self.active.lock().await.cache.heartbeat_client()?;
-        Ok(EngineHeartbeat { client })
+        let active = self.active.lock().await;
+        let client = active.cache.heartbeat_client()?;
+        set_client(&self.heartbeat, client);
+        Ok(EngineHeartbeat {
+            client: Arc::clone(&self.heartbeat),
+        })
     }
 
     /// Removes every generation directory except the active one; a
@@ -345,16 +362,27 @@ impl EdgeStore {
     }
 }
 
+fn set_client(slot: &HeartbeatClient, client: Surreal<surrealdb::engine::local::Db>) {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(client));
+}
+
 /// One heartbeat write against the served engine.
 struct EngineHeartbeat {
-    client: Surreal<surrealdb::engine::local::Db>,
+    client: HeartbeatClient,
 }
 
 impl HeartbeatWrite for EngineHeartbeat {
     async fn write(&self) -> std::time::Duration {
         let started = std::time::Instant::now();
-        let wrote = self
+        let client = self
             .client
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(client) = client else {
+            return heartbeat::WRITE_BUDGET + std::time::Duration::from_secs(1);
+        };
+        let wrote = client
             .query("CREATE type::record($table, $key) SET at = time::now();")
             .bind(("table", records::HEARTBEAT_TABLE))
             .bind((
@@ -432,8 +460,12 @@ impl GenerationBuilder for EdgeStore {
             SyncError::Io(format!("generation directory {}: {e}", dir.display()))
         })?;
         let fresh = RecordCache::open_at(&dir).await?;
-        fresh.import(&records)?;
-        drop(fresh);
+        let imported = fresh.import(&records);
+        // Closed off this worker thread, a failed import included, and
+        // before the sidecar files name the generation complete: the swap
+        // opens the same directory right after.
+        fresh.close().await?;
+        imported?;
         generations::write_sidecar_files(&dir, envelope)?;
         Ok(generation)
     }
@@ -454,7 +486,8 @@ impl GenerationSwapper for EdgeStore {
     /// Swaps a built generation in atomically: the `ACTIVE` marker flips
     /// to the new generation in one rename, the served engine reopens on
     /// the new files, and the stale directories are cleaned up (CONTRACT
-    /// §8).
+    /// §8). The superseded engine closes after the new one serves, and
+    /// before its directory goes.
     async fn swap(&self, generation: &str) -> Result<(), SyncError> {
         let Some(db_path) = &self.db_path else {
             return Err(SyncError::Snapshot(
@@ -468,15 +501,35 @@ impl GenerationSwapper for EdgeStore {
         generations::generation_ready(db_path, generation)?;
         let position = generations::read_position(&generation_path(db_path, generation))?;
         let cache = RecordCache::open_at(&generation_path(db_path, generation)).await?;
-        write_active(
-            db_path,
-            &generations::marker_of(identity, generation, position),
-        )?;
+        let prepared = cache.heartbeat_client().and_then(|heartbeat| {
+            write_active(
+                db_path,
+                &generations::marker_of(identity, generation, position),
+            )?;
+            Ok(heartbeat)
+        });
+        let heartbeat = match prepared {
+            Ok(heartbeat) => heartbeat,
+            Err(refused) => {
+                // Serving goes on while the unused engine closes.
+                cache.close().await?;
+                return Err(refused);
+            }
+        };
         let mut active = self.active.lock().await;
-        active.cache = cache;
+        let superseded = std::mem::replace(&mut active.cache, cache);
+        if self
+            .heartbeat
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+        {
+            set_client(&self.heartbeat, heartbeat);
+        }
         active.generation = Some(generation.to_string());
         active.covered_through = Some(position);
         drop(active);
+        superseded.close().await?;
         // A leftover directory from an older generation only wastes
         // volume; its removal never misleads serving.
         let _ = markers::cleanup_generations(db_path, generation);
@@ -527,3 +580,7 @@ mod ingest_map_tests;
 #[cfg(test)]
 #[path = "reopen_tests.rs"]
 mod reopen_tests;
+
+#[cfg(test)]
+#[path = "close_tests.rs"]
+mod close_tests;
