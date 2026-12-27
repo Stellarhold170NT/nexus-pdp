@@ -12,6 +12,18 @@ use tokio::sync::Semaphore;
 use crate::source::ChangeSource;
 use crate::types::{ApplyOutcome, ChangeTransaction, SyncError};
 
+/// Where an ingest pass starts to ask the source for changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumePoint {
+    /// Everything through this position is settled: ask for what follows
+    /// it. Zero asks from the first change.
+    After(u64),
+    /// The applier knows of no position below which nothing is missing:
+    /// ask for everything the source still holds. The applier settles
+    /// whatever it already has as a replay.
+    Everything,
+}
+
 /// The write side of the sync path. `edge-store` implements it; the
 /// convergent-merge rules of CONTRACT §8 (strictly newer wins, atomic
 /// transactions, replays have no effect) are enforced in that one place.
@@ -23,8 +35,33 @@ pub trait ChangeApplier: Send + Sync {
 
     /// The position of the last settled transaction, or `None` before the
     /// first one. A reconnect resumes from here without re-fetching
-    /// (CONTRACT §8).
+    /// (CONTRACT §8), unless [`resume_point`](Self::resume_point) says
+    /// otherwise.
     async fn applied_position(&self) -> Result<Option<u64>, SyncError>;
+
+    /// Where the next pass resumes. The default follows
+    /// [`applied_position`](Self::applied_position), which is right for a
+    /// stream of contiguous positions. An applier whose entries may
+    /// arrive below a position it already settled answers
+    /// [`ResumePoint::Everything`]. An applier that still owes a durable
+    /// write from a failed pass completes it here, before it answers.
+    async fn resume_point(&self) -> Result<ResumePoint, SyncError> {
+        Ok(ResumePoint::After(
+            self.applied_position().await?.unwrap_or(0),
+        ))
+    }
+
+    /// Settles a whole window at once, one outcome per transaction in
+    /// order, for an applier whose durable write covers many
+    /// transactions. `None`, the default, leaves the window to the
+    /// pipeline, which applies each transaction on its own within the
+    /// `EDGE_PARALLELISM` bound.
+    async fn apply_window(
+        &self,
+        _window: &[ChangeTransaction],
+    ) -> Result<Option<Vec<ApplyOutcome>>, SyncError> {
+        Ok(None)
+    }
 }
 
 /// How much work one pass of [`Ingestor::catch_up_once`] settled.
@@ -33,7 +70,7 @@ pub struct IngestSummary {
     pub applied: u64,
     pub stale: u64,
     pub replayed: u64,
-    /// The last settled position after the pass, if any.
+    /// The highest position the pass settled, if any.
     pub position: Option<u64>,
 }
 
@@ -69,33 +106,57 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
     /// window allows. A hard failure stops the pass at the failed batch;
     /// positions never advance past a transaction that did not settle.
     ///
+    /// With [`ResumePoint::Everything`] every window asks from the start
+    /// again: a source that hands each change out once drops what lies
+    /// below the asked position, and that may be an entry that arrived
+    /// after the previous window. Only a source that returns the same
+    /// window twice, and so keeps what it handed out, is read forward.
+    ///
     /// # Errors
     /// Returns the error of the applied-position view, of the change
     /// source, or of a transaction application that did not settle.
     pub async fn catch_up_once(&self) -> Result<IngestSummary, SyncError> {
         let mut summary = IngestSummary::default();
-        let mut from = match self.applier.applied_position().await? {
-            Some(position) => position + 1,
-            None => 1,
+        let resume = self.applier.resume_point().await?;
+        let mut from = match resume {
+            ResumePoint::After(position) => position + 1,
+            ResumePoint::Everything => 1,
         };
+        let mut previous: Vec<ChangeTransaction> = Vec::new();
         loop {
             let batch = self.source.fetch(from, self.batch_limit).await?;
-            if batch.is_empty() {
+            let Some(last) = batch.last().map(|tx| tx.position) else {
                 break;
-            }
-            let outcomes = self.apply_batch(&batch).await?;
-            for (tx, outcome) in batch.iter().zip(&outcomes) {
+            };
+            let outcomes = match self.applier.apply_window(&batch).await? {
+                Some(outcomes) => outcomes,
+                None => self.apply_batch(&batch).await?,
+            };
+            for outcome in &outcomes {
                 match outcome {
                     ApplyOutcome::Applied => summary.applied += 1,
                     ApplyOutcome::Stale => summary.stale += 1,
                     ApplyOutcome::Replayed => summary.replayed += 1,
                 }
-                summary.position = Some(tx.position);
             }
-            from = summary.position.map_or(from, |p| p + 1);
+            summary.position = summary.position.max(Some(last));
             if batch.len() < self.batch_limit as usize {
                 break;
             }
+            let read_forward = match resume {
+                ResumePoint::After(_) => true,
+                ResumePoint::Everything => {
+                    from > 1
+                        || batch
+                            .iter()
+                            .map(|tx| &tx.transaction_id)
+                            .eq(previous.iter().map(|tx| &tx.transaction_id))
+                }
+            };
+            if read_forward {
+                from = last + 1;
+            }
+            previous = batch;
         }
         Ok(summary)
     }
