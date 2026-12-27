@@ -24,6 +24,16 @@ pub enum ResumePoint {
     Everything,
 }
 
+/// What one ingest pass works against: where it starts, and which
+/// generation of the applier that position belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassStart {
+    pub resume: ResumePoint,
+    /// Names the generation within the applier's lifetime. An applier
+    /// that never swaps its data has only one, zero.
+    pub generation: u64,
+}
+
 /// The write side of the sync path. `edge-store` implements it; the
 /// convergent-merge rules of CONTRACT §8 (strictly newer wins, atomic
 /// transactions, replays have no effect) are enforced in that one place.
@@ -51,11 +61,34 @@ pub trait ChangeApplier: Send + Sync {
         ))
     }
 
+    /// Starts a pass. The resume point and the generation must be read as
+    /// one: an applier that swaps generations overrides this together
+    /// with [`apply_in`](Self::apply_in).
+    async fn begin_pass(&self) -> Result<PassStart, SyncError> {
+        Ok(PassStart {
+            resume: self.resume_point().await?,
+            generation: 0,
+        })
+    }
+
+    /// Applies one transaction of a pass that began on `generation`. An
+    /// applier that serves another generation by now refuses it: the pass
+    /// skipped what the old generation had, so its positions would cover
+    /// changes the new one never saw.
+    async fn apply_in(
+        &self,
+        _generation: u64,
+        tx: &ChangeTransaction,
+    ) -> Result<ApplyOutcome, SyncError> {
+        self.apply(tx).await
+    }
+
     /// Settles a whole window at once, one outcome per transaction in
     /// order, for an applier whose durable write covers many
     /// transactions. `None`, the default, leaves the window to the
     /// pipeline, which applies each transaction on its own within the
-    /// `EDGE_PARALLELISM` bound.
+    /// `EDGE_PARALLELISM` bound. The window does not name its generation,
+    /// so an applier that swaps generations leaves this at `None`.
     async fn apply_window(
         &self,
         _window: &[ChangeTransaction],
@@ -114,10 +147,12 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
     ///
     /// # Errors
     /// Returns the error of the applied-position view, of the change
-    /// source, or of a transaction application that did not settle.
+    /// source, or of a transaction application that did not settle. A
+    /// generation swapped in during the pass ends it this way too; the
+    /// next pass resumes from the position of the new generation.
     pub async fn catch_up_once(&self) -> Result<IngestSummary, SyncError> {
         let mut summary = IngestSummary::default();
-        let resume = self.applier.resume_point().await?;
+        let PassStart { resume, generation } = self.applier.begin_pass().await?;
         let mut from = match resume {
             ResumePoint::After(position) => position + 1,
             ResumePoint::Everything => 1,
@@ -130,7 +165,7 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
             };
             let outcomes = match self.applier.apply_window(&batch).await? {
                 Some(outcomes) => outcomes,
-                None => self.apply_batch(&batch).await?,
+                None => self.apply_batch(generation, &batch).await?,
             };
             for outcome in &outcomes {
                 match outcome {
@@ -167,6 +202,7 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
     /// a batch is safe; a hard error aborts the whole batch.
     async fn apply_batch(
         &self,
+        generation: u64,
         batch: &[ChangeTransaction],
     ) -> Result<Vec<ApplyOutcome>, SyncError> {
         let semaphore = Arc::new(Semaphore::new(self.parallelism));
@@ -179,7 +215,7 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
             let applier = self.applier.clone();
             let tx = tx.clone();
             handles.push(tokio::spawn(async move {
-                let outcome = applier.apply(&tx).await;
+                let outcome = applier.apply_in(generation, &tx).await;
                 drop(permit);
                 (tx.position, outcome)
             }));
@@ -450,5 +486,100 @@ mod tests {
         source.publish(tx(3, 1_003, "actor:1"));
         let second = pipeline.catch_up_once().await.unwrap();
         assert!(!is_snapshot_pass(true, &second));
+    }
+
+    /// An applier with two generations: the swap leaves nothing of what
+    /// the first one settled.
+    #[derive(Default)]
+    struct SwappingStore {
+        settled: Mutex<(u64, Vec<u64>)>,
+    }
+
+    #[async_trait]
+    impl ChangeApplier for SwappingStore {
+        async fn apply(&self, tx: &ChangeTransaction) -> Result<ApplyOutcome, SyncError> {
+            self.settled.lock().unwrap().1.push(tx.position);
+            Ok(ApplyOutcome::Applied)
+        }
+
+        async fn applied_position(&self) -> Result<Option<u64>, SyncError> {
+            Ok(self.settled.lock().unwrap().1.iter().max().copied())
+        }
+
+        async fn begin_pass(&self) -> Result<PassStart, SyncError> {
+            let settled = self.settled.lock().unwrap();
+            Ok(PassStart {
+                resume: ResumePoint::After(settled.1.iter().max().copied().unwrap_or(0)),
+                generation: settled.0,
+            })
+        }
+
+        async fn apply_in(
+            &self,
+            generation: u64,
+            tx: &ChangeTransaction,
+        ) -> Result<ApplyOutcome, SyncError> {
+            if self.settled.lock().unwrap().0 != generation {
+                return Err(SyncError::Apply("superseded".into()));
+            }
+            self.apply(tx).await
+        }
+    }
+
+    /// Swaps the generation before it hands out the second window.
+    struct SwapBeforeTheSecondWindow {
+        stream: MemorySource,
+        store: Arc<SwappingStore>,
+    }
+
+    #[async_trait]
+    impl ChangeSource for SwapBeforeTheSecondWindow {
+        async fn fetch(&self, from: u64, limit: u32) -> Result<Vec<ChangeTransaction>, SyncError> {
+            {
+                let mut settled = self.store.settled.lock().unwrap();
+                if from > 1 && settled.0 == 0 {
+                    *settled = (1, Vec::new());
+                }
+            }
+            self.stream.fetch(from, limit).await
+        }
+
+        async fn oldest_retained(&self) -> Result<u64, SyncError> {
+            self.stream.oldest_retained().await
+        }
+
+        async fn newest(&self) -> Result<Option<u64>, SyncError> {
+            self.stream.newest().await
+        }
+
+        fn mark_live(&self) {
+            self.stream.mark_live();
+        }
+
+        fn last_live(&self) -> Option<std::time::Instant> {
+            self.stream.last_live()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_swap_between_two_windows_ends_the_pass_and_the_next_starts_over() {
+        let store = Arc::new(SwappingStore::default());
+        let stream = MemorySource::new();
+        for p in 1..=5u64 {
+            stream.publish(tx(p, 1_000 + p, "actor:1"));
+        }
+        let source = Arc::new(SwapBeforeTheSecondWindow {
+            stream,
+            store: store.clone(),
+        });
+        let mut pipeline = Ingestor::new(store.clone(), source, 4, Duration::from_millis(10));
+        pipeline.batch_limit = 2;
+
+        assert!(pipeline.catch_up_once().await.is_err());
+        assert_eq!(store.applied_position().await.unwrap(), None);
+        pipeline.catch_up_once().await.unwrap();
+        let mut settled = store.settled.lock().unwrap().1.clone();
+        settled.sort_unstable();
+        assert_eq!(settled, [1, 2, 3, 4, 5]);
     }
 }
