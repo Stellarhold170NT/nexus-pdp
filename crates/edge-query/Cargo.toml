@@ -10,6 +10,8 @@ axum.workspace = true
 edge-config.workspace = true
 edge-store.workspace = true
 serde_json.workspace = true
+# The entity tag of the policy bundle.
+sha2 = "0.10"
 tokio.workspace = true
 
 [dev-dependencies]

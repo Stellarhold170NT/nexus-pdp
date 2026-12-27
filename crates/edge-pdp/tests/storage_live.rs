@@ -100,6 +100,32 @@ async fn settle_edge(
         .unwrap();
 }
 
+/// Gives one actor the `reader` role in the tenant `t1`.
+async fn settle_tenant_role(store: &EdgeStore, actor: &str, ns: i64) {
+    settle_edge(
+        store,
+        RelationKind::Assigned,
+        &[actor, "__tenant", "t1", "reader"],
+        "reader",
+        ("actor", &[actor]),
+        ("instance", &["__tenant", "t1"]),
+        ns,
+    )
+    .await;
+}
+
+/// The whole actor answer behind [`settle_tenant_role`].
+fn one_tenant_role(actor: &str) -> serde_json::Value {
+    serde_json::json!({
+        "assignments": [{
+            "subject": {"id": actor, "type": "__user", "tenant": "t1"},
+            "predicate": {"id": "reader", "type": "role"},
+            "object": {"id": "t1", "type": "__tenant", "tenant": "t1"},
+        }],
+        "relationships": [],
+    })
+}
+
 /// The loopback router of the store-backed source, gated by one token.
 fn loopback(store: Arc<EdgeStore>) -> Router {
     query_router(
@@ -247,17 +273,26 @@ async fn graph() -> Arc<EdgeStore> {
 /// The token gate holds on the store-backed router: nothing answers
 /// without the bearer, whatever the store holds.
 async fn the_token_gate_holds(router: Router) {
-    let (status, _) = call(router.clone(), "GET", "/v1/actors/42/triples", None, "").await;
+    let (status, _) = call(router.clone(), "GET", "/v1/actors/__user:42/triples", None, "").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _) = call(
         router.clone(),
         "GET",
-        "/v1/actors/42/triples",
+        "/v1/actors/__user:42/triples",
         Some("Bearer wrong"),
         "",
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// One `parent` edge between two documents as the triples carry it.
+fn parent(subject: &str, object: &str) -> serde_json::Value {
+    serde_json::json!({
+        "subject": {"id": subject, "type": "document"},
+        "predicate": {"id": "parent", "type": "relation"},
+        "object": {"id": object, "type": "document"},
+    })
 }
 
 /// The actor triples carry the live assignments of the store, and the
@@ -267,32 +302,39 @@ async fn the_actor_triples_carry_the_store(router: Router) {
     let (status, body) = call(
         router.clone(),
         "GET",
-        "/v1/actors/42/triples",
+        "/v1/actors/__user:42/triples",
         Some(TOKEN),
         "",
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["user_key"], "42");
     assert_eq!(
-        body["assigned"],
-        serde_json::json!(["__tenant:t1", "document:123"])
+        body["assignments"],
+        serde_json::json!([
+            {"subject": {"id": "42", "type": "__user"},
+             "predicate": {"id": "admin", "type": "role"},
+             "object": {"id": "123", "type": "document"}},
+            {"subject": {"id": "42", "type": "__user", "tenant": "t1"},
+             "predicate": {"id": "tenant", "type": "role"},
+             "object": {"id": "t1", "type": "__tenant", "tenant": "t1"}},
+        ])
     );
     assert_eq!(
-        body["instances"],
-        serde_json::json!([["document:123", "document:456", "document:789"]])
+        body["relationships"],
+        serde_json::json!([parent("123", "456"), parent("456", "789")])
     );
-    let (status, _) = call(
+    let empty = serde_json::json!({"assignments": [], "relationships": []});
+    let (status, body) = call(
         router.clone(),
         "GET",
-        "/v1/actors/43/triples",
+        "/v1/actors/__user:43/triples",
         Some(TOKEN),
         "",
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = call(router, "GET", "/v1/actors/99/triples", Some(TOKEN), "").await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!((status, &body), (StatusCode::OK, &empty));
+    let (status, body) = call(router, "GET", "/v1/actors/__user:99/triples", Some(TOKEN), "").await;
+    assert_eq!((status, &body), (StatusCode::OK, &empty));
 }
 
 /// The instance triples carry the live assignments back to their actors
@@ -308,19 +350,13 @@ async fn the_instance_triples_carry_the_store(router: Router) {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["assignments"], serde_json::json!(["42"]));
-    assert_eq!(
-        body["relationships"],
-        serde_json::json!([{
-            "key": "parent",
-            "source": "document:123",
-            "target": "document:456",
-        }])
-    );
-    assert_eq!(
-        body["paths"],
-        serde_json::json!([["document:123", "document:456", "document:789"]])
-    );
+    let assignment = serde_json::json!([{
+        "subject": {"id": "42", "type": "__user"},
+        "predicate": {"id": "admin", "type": "role"},
+        "object": {"id": "123", "type": "document"},
+    }]);
+    assert_eq!(body["assignments"], assignment);
+    assert_eq!(body["relationships"], serde_json::json!([]));
 
     // The assignment of the tombstoned actor never serves: the actor
     // liveness rides the store row, not the edge row.
@@ -333,22 +369,8 @@ async fn the_instance_triples_carry_the_store(router: Router) {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["assignments"], serde_json::json!([]));
-    assert_eq!(
-        body["relationships"],
-        serde_json::json!([
-            {
-                "key": "parent",
-                "source": "document:123",
-                "target": "document:456",
-            },
-            {
-                "key": "parent",
-                "source": "document:456",
-                "target": "document:789",
-            },
-        ])
-    );
+    assert_eq!(body["assignments"], assignment);
+    assert_eq!(body["relationships"], serde_json::json!([parent("123", "456")]));
 
     // A malformed instance id answers 400 before any store read.
     let (status, _) = call(
@@ -1215,10 +1237,16 @@ async fn migration_reopen() {
     // carries the settled assignment.
     let store = Arc::new(reopened);
     let router = loopback(Arc::clone(&store));
-    let (status, body) = call(router, "GET", "/v1/actors/42/triples", Some(TOKEN), "").await;
+    let (status, body) = call(router, "GET", "/v1/actors/__user:42/triples", Some(TOKEN), "").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["user_key"], "42");
-    assert_eq!(body["assigned"], serde_json::json!(["document:123"]));
+    assert_eq!(
+        body["assignments"],
+        serde_json::json!([{
+            "subject": {"id": "42", "type": "__user"},
+            "predicate": {"id": "owner", "type": "role"},
+            "object": {"id": "123", "type": "document"},
+        }])
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1532,10 +1560,12 @@ async fn snapshot_replay_restart() {
         Some(serde_json::json!({"team": "restart"})),
     )
     .await;
+    settle_fact(&store, FactKind::Instance, &["__tenant", "t1"], 4_100, ULID_A, None).await;
+    settle_tenant_role(&store, "77", 4_200).await;
     let router = loopback(Arc::clone(&store));
-    let (status, body) = call(router, "GET", "/v1/actors/77/triples", Some(TOKEN), "").await;
+    let (status, body) = call(router, "GET", "/v1/actors/__user:77/triples", Some(TOKEN), "").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["user_key"], "77");
+    assert_eq!(body, one_tenant_role("77"));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1606,7 +1636,8 @@ fn component_up(body: &serde_json::Value, name: &str) -> bool {
         })
 }
 
-/// Seeds the store on `db_path` with one actor and one tenant before the
+/// Seeds the store on `db_path` with one actor, one tenant and the role
+/// of the actor in it before the
 /// binary boots, so the loopback the binary serves reads the binary's own
 /// store.
 async fn seed_store(db_path: &Path, identity: Identity) {
@@ -1629,6 +1660,7 @@ async fn seed_store(db_path: &Path, identity: Identity) {
         Some(serde_json::json!({"region": "eu"})),
     )
     .await;
+    settle_tenant_role(&seeded, "42", 3_000).await;
     drop(seeded);
 }
 
@@ -1712,14 +1744,14 @@ async fn smoke_loopbacks(query_port: u16, bundle_port: u16) {
     let (status, body) = http(
         query_port,
         "GET",
-        "/v1/actors/42/triples",
+        "/v1/actors/__user:42/triples",
         Some("Bearer loopback-token"),
         "",
     )
     .await
     .expect("the query loopback answers");
     assert_eq!(status, 200, "the actor triples read the store: {body}");
-    assert_eq!(body["user_key"], "42");
+    assert_eq!(body, one_tenant_role("42"));
     let (status, body) = http(
         query_port,
         "POST",
