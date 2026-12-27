@@ -52,7 +52,7 @@ use crate::kv_snapshot::{
 use crate::offline::{ReconnectBackoff, SignupRecord, RECONNECT_BACKOFF_CEILING};
 use crate::signup::{
     greeting_connect, inbox_suffix, jwt_expiry, jwt_sub_claim, parse_greeting,
-    permitted_wal_subject, protocol_error, signup_transport, unsupported_reason, FeedGrant,
+    permitted_wal_subject, protocol_error, rejects_credentials, signup_transport, unsupported_reason, FeedGrant,
     HubAddress, SignupClient, SignupOutcome, SignupTransport, Wire, WAL_SUBJECT_PREFIX,
 };
 use crate::types::{ChangeTransaction, SyncError};
@@ -127,6 +127,11 @@ pub enum FeedState {
     /// The connection ended, could not be made, or the feed was stopped.
     /// What was buffered before still reaches the pipeline.
     Down,
+    /// Down, and the hub also rejected the credentials this edge asked
+    /// for a new grant with. An expired grant alone reads
+    /// [`FeedState::Down`]: its renewal is still open. The feed keeps
+    /// retrying, and this stands until the hub accepts the edge again.
+    Rejected,
 }
 
 /// What a supervised feed runs on ([`HubChangeSource::supervise`]).
@@ -224,6 +229,7 @@ impl HubChangeSource {
             grant: Some(Arc::new(grant)),
             renew: false,
             refusal_logged: false,
+            rejected: false,
             timing: FeedTiming::default(),
         };
         let link = supervisor.dial(FEED_TIMEOUT).await.map_err(|f| f.error)?;
@@ -262,6 +268,7 @@ impl HubChangeSource {
             grant: None,
             renew: false,
             refusal_logged: false,
+            rejected: false,
             timing,
         };
         supervisor.transport()?;
@@ -479,11 +486,7 @@ impl FeedFailure {
     fn refusal(line: &str) -> Self {
         let detail = protocol_error(line).unwrap_or(line);
         let reason = format!("the hub refused the data feed: {detail}");
-        let lower = detail.to_ascii_lowercase();
-        let rejects_grant = ["authenti", "authoriz", "permissions violation", "expired", "revoked"]
-            .iter()
-            .any(|word| lower.contains(word));
-        if rejects_grant {
+        if rejects_credentials(detail) {
             Self::grant(reason)
         } else {
             Self::link(reason)
@@ -518,6 +521,8 @@ struct FeedSupervisor {
     renew: bool,
     /// The refused renewal has been logged; the retries stay at debug.
     refusal_logged: bool,
+    /// The hub rejected the credentials of the last answered renewal.
+    rejected: bool,
     timing: FeedTiming,
 }
 
@@ -551,9 +556,17 @@ impl FeedSupervisor {
                 Err(failure) => failure,
             };
             self.renew |= failure.renew;
-            match source.upgrade() {
-                Some(source) => source.set_state(FeedState::Down),
-                None => return,
+            {
+                let Some(source) = source.upgrade() else {
+                    return;
+                };
+                // A connection that came up is an acceptance.
+                self.rejected &= *source.state.borrow() != FeedState::Up;
+                source.set_state(if self.rejected {
+                    FeedState::Rejected
+                } else {
+                    FeedState::Down
+                });
             }
             let delay = jittered(backoff.next().unwrap_or(RECONNECT_BACKOFF_CEILING))
                 / self.timing.backoff_divisor;
@@ -587,6 +600,7 @@ impl FeedSupervisor {
                 if let Some(grant) = grants.borrow_and_update().clone() {
                     self.grant = Some(grant);
                     self.renew = false;
+                    self.rejected = false;
                 }
             }
         }
@@ -620,6 +634,7 @@ impl FeedSupervisor {
         match outcome {
             SignupOutcome::SignedUp { feed } => {
                 self.refusal_logged = false;
+                self.rejected = false;
                 tracing::info!("the hub renewed the data-feed grant");
                 // The hub accepted this edge just now; the record says so.
                 let recorded = self.bundle.env_hex().and_then(|environment| {
@@ -636,6 +651,9 @@ impl FeedSupervisor {
                 Ok(feed.unwrap_or_else(|| Arc::new(FeedGrant::bootstrap(&self.bundle))))
             }
             SignupOutcome::Refused { status } => {
+                // 401 and 403 reject who asks. Any other status refuses
+                // this signup only, and the edge heals on (CONTRACT §7.4).
+                self.rejected = matches!(status, 401 | 403);
                 if !std::mem::replace(&mut self.refusal_logged, true) {
                     tracing::warn!(status, "the hub refuses this edge's signup while it heals");
                 }
@@ -2210,6 +2228,49 @@ mod tests {
         );
     }
 
+    /// Expired credentials read as down while their renewal is open. Once
+    /// the hub rejects the renewal's credentials too the feed reads as
+    /// rejected, also while the old grant is tried again, and recovers when
+    /// the hub accepts the edge.
+    #[tokio::test]
+    async fn a_rejected_renewal_reads_as_rejected_until_the_hub_accepts_again() {
+        let (listener, port) = local_hub().await;
+        let mut hub = Supervised::start("rejected", port, Some(&issued_jwt(ENV).0));
+        let mut states = hub.feed.source.feed_state();
+        let seen = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while seen.last() != Some(&FeedState::Rejected) {
+                states.changed().await.unwrap();
+                seen.push(*states.borrow_and_update());
+            }
+            seen
+        });
+        let mut conn = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+        conn.write("-ERR 'User Authentication Expired'\r\n").await;
+        drop(conn);
+        hub.expect_state(FeedState::Down).await;
+        serve_signup(&listener, r#"{"status":403}"#).await;
+        hub.expect_state(FeedState::Rejected).await;
+        assert_eq!(
+            tokio::time::timeout(STEP, seen).await.unwrap().unwrap(),
+            vec![FeedState::Up, FeedState::Down, FeedState::Rejected]
+        );
+        // The old grant is tried again and refused: still rejected.
+        hub.feed.state.mark_unchanged();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        {
+            use tokio::io::AsyncWriteExt as _;
+            stream.write_all(b"-ERR 'Authorization Violation'\r\n").await.unwrap();
+        }
+        drop(stream);
+        let renewed = expiring_jwt("renewed", u64::MAX);
+        serve_signup(&listener, &signup_reply(&renewed)).await;
+        assert!(!hub.feed.state.has_changed().unwrap(), "the state never flapped");
+        let _conn = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+    }
+
     /// A grant already past its `exp` is not worth a dial.
     #[tokio::test]
     async fn an_expired_grant_signs_up_before_it_dials() {
@@ -2251,6 +2312,7 @@ mod tests {
             grant: Some(Arc::new(grant)),
             renew: false,
             refusal_logged: false,
+            rejected: false,
             timing: FAST,
         };
         let Err(silent) = supervisor.dial(HANDSHAKE_BUDGET).await else {

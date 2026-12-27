@@ -92,10 +92,35 @@ const REPLY_INBOX_PREFIX: &str = "_INBOX.";
 /// reference edge's issued credentials and stream config, 2026-12-26).
 pub const WAL_SUBJECT_PREFIX: &str = "opal.wal.";
 
-/// The status a protocol-level refusal maps onto: the hub rejected the
-/// exchange before any status document existed, which is a credential
-/// rejection (`-ERR 'Authorization Violation'` and friends).
+/// The status a protocol-level refusal of the credentials maps onto: the
+/// hub rejected the exchange before any status document existed
+/// (`-ERR 'Authorization Violation'` and friends).
 const PROTOCOL_REFUSAL_STATUS: u16 = 401;
+
+/// The status every other protocol-level refusal maps onto (a connection
+/// limit, a restart): the hub turned the exchange away, not the
+/// credentials.
+const PROTOCOL_UNAVAILABLE_STATUS: u16 = 503;
+
+/// Whether the detail of an `-ERR` line rejects the credentials or what
+/// they permit, as opposed to only ending the connection.
+pub(crate) fn rejects_credentials(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    ["authenti", "authoriz", "permissions violation", "expired", "revoked"]
+        .iter()
+        .any(|word| detail.contains(word))
+}
+
+/// The refusal an `-ERR` with this detail ends the signup in.
+fn protocol_refusal(detail: &str) -> SignupOutcome {
+    SignupOutcome::Refused {
+        status: if rejects_credentials(detail) {
+            PROTOCOL_REFUSAL_STATUS
+        } else {
+            PROTOCOL_UNAVAILABLE_STATUS
+        },
+    }
+}
 
 /// The control-plane address the signup dials.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1229,9 +1254,7 @@ async fn exchange(
             error = %preview(error),
             "the hub refused the signup at the protocol level"
         );
-        return Ok(SignupOutcome::Refused {
-            status: PROTOCOL_REFUSAL_STATUS,
-        });
+        return Ok(protocol_refusal(error));
     }
     let greeting = parse_greeting(&greeting_line)?;
     ExchangeStage::PublishingRequest.store(stage);
@@ -1288,9 +1311,7 @@ async fn exchange(
                 error = %preview(error),
                 "the hub refused the signup at the protocol level"
             );
-            return Ok(SignupOutcome::Refused {
-                status: PROTOCOL_REFUSAL_STATUS,
-            });
+            return Ok(protocol_refusal(error));
         }
         if line.starts_with("PONG") {
             continue;
@@ -2107,6 +2128,23 @@ mod tests {
             "a -ERR is a credential refusal at the protocol level"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn only_a_credential_refusal_maps_onto_401() {
+        for (detail, expected) in [
+            ("'Authorization Violation'", 401),
+            ("'User Authentication Expired'", 401),
+            ("'Permissions Violation for Publish to \"opal.signup.x\"'", 401),
+            ("'maximum connections exceeded'", 503),
+            ("'Stale Connection'", 503),
+        ] {
+            assert_eq!(
+                protocol_refusal(detail),
+                SignupOutcome::Refused { status: expected },
+                "{detail}"
+            );
+        }
     }
 
     #[tokio::test]

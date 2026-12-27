@@ -35,13 +35,16 @@ pub const HUB_COMPONENTS: [Component; 5] = [
     Component::PolicyDataSource,
 ];
 
-/// The four source components the hub data feed fills.
-const SOURCE_COMPONENTS: [Component; 4] = [
-    Component::WalMirror,
-    Component::KvSource,
-    Component::PolicyFilesSource,
-    Component::PolicyDataSource,
-];
+/// The source components that follow the hub data feed through a loss of
+/// the control plane (CONTRACT §6: their loss keeps an edge that has
+/// served ready, serving stale).
+const FEED_COMPONENTS: [Component; 2] = [Component::WalMirror, Component::KvSource];
+
+/// The source components that hold what the feed brought. The policy an
+/// edge has loaded survives the loss of the control plane, so once up they
+/// go down only for a fault of their own (CONTRACT §6, §7.1).
+const POLICY_COMPONENTS: [Component; 2] =
+    [Component::PolicyFilesSource, Component::PolicyDataSource];
 
 /// The five local gating components (CONTRACT §7.3): the cold-start gate
 /// of an offline serve — the components that serve the volume without the
@@ -475,9 +478,15 @@ pub async fn run_pipeline(
 }
 
 /// [`run_pipeline`] with the four source components reported from the
-/// state of the hub data feed: down while the feed is dead, up once it is
-/// connected again, whatever the leaf link says. `hub_link` keeps
-/// following the leaf link.
+/// state of the hub data feed, whatever the leaf link says: `wal_mirror`
+/// and `kv_source` are down while the feed is dead and up once it is
+/// connected. `policy_files_source` and `policy_data_source` are down
+/// until the feed has first been up. That is reported once; from then on
+/// their status belongs to whoever watches the loaded policy.
+///
+/// `hub_link` keeps following the leaf link, except that it reads
+/// `rejected` while the hub rejects this edge's credentials
+/// ([`FeedState::Rejected`]).
 ///
 /// The feed must run beside this pipeline from the start
 /// ([`crate::HubChangeSource::supervise`] over the receiver of the
@@ -533,7 +542,10 @@ async fn drive_pipeline(
     // The sources serve the volume after an offline start; they keep that
     // status until the feed itself has something to report.
     let mut serving_volume = matches!(phase, SignupPhase::Offline { .. });
-    // Whether the last tick saw every hub-dependent component up.
+    // Whether the policy sources have been up; an offline start serves
+    // the policy of its volume.
+    let mut policy_held = serving_volume;
+    // Whether the last tick saw the link and the feed up.
     let mut current = false;
     loop {
         let wait = match &phase {
@@ -575,9 +587,9 @@ async fn drive_pipeline(
             if matches!(phase, SignupPhase::Online) && sources != FeedState::Starting {
                 serving_volume = false;
             }
-            report_hub_link(&link, reporter);
+            report_hub_link(&link, sources, reporter);
             if !serving_volume {
-                report_sources(sources, reporter);
+                report_sources(sources, &mut policy_held, reporter);
             }
             let now_current = matches!(phase, SignupPhase::Online)
                 && link == LeafLink::Up
@@ -601,6 +613,7 @@ async fn drive_pipeline(
                         }
                         phase = next;
                         serving_volume = matches!(phase, SignupPhase::Offline { .. });
+                        policy_held |= serving_volume;
                         apply_signup_phase(&phase, reporter);
                     }
                 }
@@ -640,7 +653,7 @@ fn apply_signup_phase(phase: &SignupPhase, reporter: &dyn HubReporter) {
             // The four source components serve the local volume's assets
             // while offline: they report up with the local store, stale
             // with the episode the wiring began.
-            for component in SOURCE_COMPONENTS {
+            for component in FEED_COMPONENTS.into_iter().chain(POLICY_COMPONENTS) {
                 reporter.report(component, ComponentStatus::Up);
             }
         }
@@ -680,24 +693,34 @@ fn link_as_feed(link: &LeafLink) -> FeedState {
     }
 }
 
-/// Reports the leaf link as `hub_link` (CONTRACT §7.1).
-fn report_hub_link(link: &LeafLink, reporter: &dyn HubReporter) {
-    let status = match link {
-        LeafLink::Up => ComponentStatus::Up,
-        LeafLink::Down | LeafLink::MonitorDown => ComponentStatus::Down,
+/// Reports the leaf link as `hub_link` (CONTRACT §7.1); a hub that rejects
+/// this edge's credentials reads as `rejected` whatever the link says
+/// (CONTRACT §6).
+fn report_hub_link(link: &LeafLink, feed: FeedState, reporter: &dyn HubReporter) {
+    let status = match (feed, link) {
+        (FeedState::Rejected, _) => ComponentStatus::Rejected,
+        (_, LeafLink::Up) => ComponentStatus::Up,
+        (_, LeafLink::Down | LeafLink::MonitorDown) => ComponentStatus::Down,
     };
     reporter.report(Component::HubLink, status);
 }
 
-/// Reports what the feed delivers as the four source components: only a
-/// connected feed is up.
-fn report_sources(feed: FeedState, reporter: &dyn HubReporter) {
+/// Reports what the feed delivers as the source components: only a
+/// connected feed is up. The policy components are left alone once they
+/// have been up (`policy_held`).
+fn report_sources(feed: FeedState, policy_held: &mut bool, reporter: &dyn HubReporter) {
     let status = match feed {
         FeedState::Up => ComponentStatus::Up,
-        FeedState::Starting | FeedState::Down => ComponentStatus::Down,
+        FeedState::Starting | FeedState::Down | FeedState::Rejected => ComponentStatus::Down,
     };
-    for component in SOURCE_COMPONENTS {
+    for component in FEED_COMPONENTS {
         reporter.report(component, status);
+    }
+    if !*policy_held {
+        for component in POLICY_COMPONENTS {
+            reporter.report(component, status);
+        }
+        *policy_held = feed == FeedState::Up;
     }
 }
 
@@ -1106,8 +1129,9 @@ mod tests {
     /// Maps one link probe onto the five components, the way a pipeline
     /// without a feed reports it.
     fn report_link(link: &LeafLink, reporter: &dyn HubReporter) {
-        report_hub_link(link, reporter);
-        report_sources(link_as_feed(link), reporter);
+        let sources = link_as_feed(link);
+        report_hub_link(link, sources, reporter);
+        report_sources(sources, &mut false, reporter);
     }
 
     #[test]
@@ -1180,11 +1204,15 @@ mod tests {
                 .collect()
         }
 
-        /// Waits until `hub_link` reads `link` and every source reads
-        /// `sources`.
-        async fn expect(&self, link: ComponentStatus, sources: ComponentStatus) {
-            let mut wanted = vec![Some(sources); HUB_COMPONENTS.len()];
-            wanted[0] = Some(link);
+        /// Waits until `hub_link` reads `link`, the WAL and KV sources read
+        /// `sources` and the two policy sources read `policy`.
+        async fn expect(
+            &self,
+            link: ComponentStatus,
+            sources: ComponentStatus,
+            policy: ComponentStatus,
+        ) {
+            let wanted = [link, sources, sources, policy, policy].map(Some);
             let deadline = std::time::Instant::now() + Duration::from_secs(8);
             while self.hub_statuses() != wanted {
                 assert!(
@@ -1215,9 +1243,10 @@ mod tests {
         }
     }
 
-    /// The leaf link stays up all along: a dead feed alone takes the four
-    /// sources down, its recovery brings them back and reports the edge
-    /// online again, which ends the stale episode.
+    /// The leaf link stays up all along: a dead feed alone takes the WAL
+    /// and KV sources down, the policy sources hold once they have been up,
+    /// and the recovery reports the edge online again, which ends the
+    /// stale episode.
     #[tokio::test]
     async fn the_sources_follow_the_feed_and_not_the_leaf_link() {
         use ComponentStatus::{Down, Up};
@@ -1235,29 +1264,32 @@ mod tests {
         let task = tokio::spawn(async move {
             run_pipeline_with_feed(&config, task_reporter.as_ref(), feed_rx).await
         });
-        reporter.expect(Up, Down).await;
+        reporter.expect(Up, Down, Down).await;
+        feed.send(FeedState::Down).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        reporter.expect(Up, Down, Down).await;
         assert!(
             grants.borrow().is_some(),
             "a signup without issued credentials still hands the feed a grant"
         );
         feed.send(FeedState::Up).unwrap();
-        reporter.expect(Up, Up).await;
+        reporter.expect(Up, Up, Up).await;
         for lost in [FeedState::Down, FeedState::Starting] {
             feed.send(lost).unwrap();
-            reporter.expect(Up, Down).await;
+            reporter.expect(Up, Down, Up).await;
             let online_reports = reporter.gates.lock().unwrap().len();
             feed.send(FeedState::Up).unwrap();
-            reporter.expect(Up, Up).await;
+            reporter.expect(Up, Up, Up).await;
             tokio::time::sleep(Duration::from_millis(60)).await;
             let gates = reporter.gates.lock().unwrap().clone();
             assert_eq!(gates.len(), online_reports + 1, "one report per recovery");
             assert_eq!(gates.last(), Some(&GateSet::Online));
         }
         link.send(false).unwrap();
-        reporter.expect(Down, Up).await;
+        reporter.expect(Down, Up, Up).await;
         // The feed is gone for good: its last word does not stand.
         drop(feed);
-        reporter.expect(Down, Down).await;
+        reporter.expect(Down, Down, Up).await;
         task.abort();
         let _ = task.await;
         std::fs::remove_dir_all(&dir).ok();
@@ -1302,7 +1334,7 @@ mod tests {
         let offline = tokio::spawn(async move {
             run_pipeline_with_feed(&config, offline_reporter.as_ref(), offline_feed).await
         });
-        reporter.expect(Down, Up).await;
+        reporter.expect(Down, Up, Up).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(reporter.hub_statuses()[1..], [Some(Up); 4]);
         offline.abort();
@@ -1312,7 +1344,7 @@ mod tests {
         let online = tokio::spawn(async move {
             run_pipeline_with_feed(&linked, task_reporter.as_ref(), feed_rx).await
         });
-        reporter.expect(Up, Up).await;
+        reporter.expect(Up, Up, Up).await;
         serve_signups(tokio::net::TcpListener::bind(("127.0.0.1", hub_port)).await.unwrap());
         tokio::time::timeout(Duration::from_secs(8), grants.wait_for(Option::is_some))
             .await
@@ -1322,14 +1354,155 @@ mod tests {
         assert_eq!(reporter.hub_statuses()[1..], [Some(Up); 4]);
         assert!(!reporter.gates.lock().unwrap().contains(&GateSet::Online));
         feed.send(FeedState::Down).unwrap();
-        reporter.expect(Up, Down).await;
+        reporter.expect(Up, Down, Up).await;
         feed.send(FeedState::Up).unwrap();
-        reporter.expect(Up, Up).await;
+        reporter.expect(Up, Up, Up).await;
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(reporter.gates.lock().unwrap().last(), Some(&GateSet::Online));
         assert!(reporter.stops.lock().unwrap().is_empty());
         online.abort();
         let _ = online.await;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Reports onto the real health state the way the binary wires it: an
+    /// online report ends the stale episode.
+    struct HealthReporter(Arc<edge_health::HealthState>);
+
+    impl HubReporter for HealthReporter {
+        fn report(&self, component: Component, status: ComponentStatus) {
+            self.0.set_component(component, status);
+        }
+        fn gate(&self, gate: GateSet) {
+            if gate == GateSet::Online {
+                self.0.end_stale_episode();
+            }
+        }
+        fn stop(&self, reason: &str) {
+            panic!("unexpected stop: {reason}");
+        }
+    }
+
+    /// Waits until readiness reads `state`, then checks the verdict and
+    /// whether a stale episode runs.
+    async fn expect_readiness(
+        health: &edge_health::HealthState,
+        state: edge_health::HealthStateValue,
+        ready: bool,
+        stale: bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while health.readiness().state != state
+            || health.snapshot_stale_seconds().is_some() != stale
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected {state:?} (stale: {stale}), got {:?}",
+                health.detail_report()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(health.readiness().ready, ready);
+    }
+
+    /// CONTRACT §6 and §7.1 over the real health state. A dead feed keeps
+    /// the gate of an edge that never served closed. Once it has served,
+    /// the loss of the feed alone starts the stale episode at 200, and only
+    /// the link and the feed together end it.
+    #[tokio::test]
+    async fn a_lost_feed_serves_stale_until_link_and_feed_are_both_back() {
+        use edge_health::HealthStateValue::{NotReady, Ready, ServingStale, Starting};
+        let hub = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_port = hub.local_addr().unwrap().port();
+        serve_signups(hub);
+        let (link, link_rx) = watch::channel(true);
+        let config = feed_config("stale", hub_port, serve_monitor(link_rx).await);
+        let dir = config.data_dir.clone();
+        let (feed, feed_rx) = watch::channel(FeedState::Down);
+        // The second edge tolerates no staleness (PDP_MAX_STALE_SECS=0).
+        let health = Arc::new(edge_health::HealthState::new(None));
+        let strict = Arc::new(edge_health::HealthState::new(Some(Duration::ZERO)));
+        let mut tasks = Vec::new();
+        for state in [&health, &strict] {
+            for component in LOCAL_COMPONENTS {
+                state.set_component(component, ComponentStatus::Up);
+            }
+            let reporter = HealthReporter(Arc::clone(state));
+            let (config, feed) = (config.clone(), feed_rx.clone());
+            tasks.push(tokio::spawn(async move {
+                run_pipeline_with_feed(&config, &reporter, feed).await
+            }));
+        }
+        let hub_link_up = |state: &edge_health::HealthState| {
+            state
+                .health_report()
+                .components
+                .iter()
+                .any(|c| c.name == "hub_link" && c.status == ComponentStatus::Up)
+        };
+        while !hub_link_up(&health) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        expect_readiness(&health, Starting, false, false).await;
+
+        feed.send(FeedState::Up).unwrap();
+        expect_readiness(&health, Ready, true, false).await;
+        expect_readiness(&strict, Ready, true, false).await;
+        health.mark_served();
+        strict.mark_served();
+
+        feed.send(FeedState::Down).unwrap();
+        expect_readiness(&health, ServingStale, true, true).await;
+        expect_readiness(&strict, NotReady, false, true).await;
+        assert!(hub_link_up(&health), "the leaf link was up all along");
+
+        // The feed returns while the link is gone: still behind.
+        link.send(false).unwrap();
+        while hub_link_up(&health) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        feed.send(FeedState::Up).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        expect_readiness(&health, ServingStale, true, true).await;
+        link.send(true).unwrap();
+        expect_readiness(&health, Ready, true, false).await;
+        expect_readiness(&strict, Ready, true, false).await;
+
+        // Rejected credentials drop readiness, and the edge is stale.
+        feed.send(FeedState::Rejected).unwrap();
+        expect_readiness(&health, NotReady, false, true).await;
+        assert!(health
+            .health_report()
+            .components
+            .iter()
+            .any(|c| c.name == "hub_link" && c.status == ComponentStatus::Rejected));
+        feed.send(FeedState::Up).unwrap();
+        expect_readiness(&health, Ready, true, false).await;
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The pipeline without a feed follows the same rule for the link, and
+    /// a policy source that its owner took down is not lifted again.
+    #[test]
+    fn the_policy_sources_are_reported_until_they_have_been_up() {
+        let reporter = RecordingReporter::default();
+        let mut held = false;
+        report_sources(FeedState::Down, &mut held, &reporter);
+        assert_eq!(reporter.reports.lock().unwrap().len(), 4);
+        report_sources(FeedState::Up, &mut held, &reporter);
+        reporter.report(Component::PolicyFilesSource, ComponentStatus::Down);
+        for feed in [FeedState::Down, FeedState::Rejected, FeedState::Up] {
+            report_sources(feed, &mut held, &reporter);
+        }
+        let reports = reporter.reports.lock().unwrap();
+        let last = |component| reports.iter().rev().find(|(c, _)| *c == component).unwrap().1;
+        assert_eq!(last(Component::WalMirror), ComponentStatus::Up);
+        assert_eq!(last(Component::PolicyDataSource), ComponentStatus::Up);
+        assert_eq!(last(Component::PolicyFilesSource), ComponentStatus::Down);
     }
 }
