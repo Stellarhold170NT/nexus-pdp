@@ -52,7 +52,12 @@
 //! answer to its flow-control request, when its headers name the last
 //! delivery that arrived; without them the consumer stops for good after
 //! `max_ack_pending` (1000) entries and goes on sending heartbeats. No
-//! timer delivers an entry again there, only a reset does.
+//! timer delivers an entry again there, only a reset does. The request
+//! subject has two forms, with and without a domain and an account before
+//! the stream, so the consumer is read from its end. A consumer that goes
+//! on waiting although it was answered takes the feed down and is bound
+//! again, and the feed reads up only once the new connection has outlived
+//! the time such a stall takes to show.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -139,6 +144,9 @@ struct FeedTiming {
     settled_after: Duration,
     /// Divides the reconnect delays; 1 outside the tests.
     backoff_divisor: u32,
+    /// How long a consumer may keep reporting that it waits for a
+    /// flow-control answer, with the answers sent and no delivery coming.
+    stall_budget: Duration,
 }
 
 impl Default for FeedTiming {
@@ -149,6 +157,7 @@ impl Default for FeedTiming {
             frame_budget: Duration::from_secs(60),
             settled_after: Duration::from_secs(30),
             backoff_divisor: 1,
+            stall_budget: Duration::from_secs(10),
         }
     }
 }
@@ -548,7 +557,19 @@ impl FeedBuffer {
             late.due = now + LATE_PAUSES.get(late.offers).copied().unwrap_or_default();
             late.offers += 1;
         }
-        self.late.retain(|late| late.offers <= LATE_PAUSES.len());
+        self.late.retain(|late| {
+            let keep = late.offers <= LATE_PAUSES.len();
+            if !keep {
+                tracing::error!(
+                    position = late.transaction.position,
+                    transaction_id = %late.transaction.transaction_id.0,
+                    offers = late.offers,
+                    "the hub data feed drops a change below the applied position after its \
+                     last offer: if every pass that carried it failed, the change is lost"
+                );
+            }
+            keep
+        });
         window.sort_by_key(|tx| tx.position);
         window
     }
@@ -598,6 +619,17 @@ fn delivery_of(ack: &str) -> Option<Delivery<'_>> {
     })
 }
 
+/// The consumer a flow-control subject names. It is read from the end:
+/// `$JS.FC.<stream>.<consumer>.<token>`, or with the server's
+/// `js_ack_fc_v2` flag `$JS.FC.<domain>.<account>.<stream>.<consumer>.<token>`
+/// (both measured on nats-server 2.15.3).
+fn flow_control_consumer(subject: &str) -> Option<&str> {
+    subject
+        .strip_prefix(FLOW_CONTROL_PREFIX)?
+        .rsplit('.')
+        .nth(1)
+}
+
 /// Resolves once the stop signal is raised, and never when its sender is
 /// gone without raising it: nobody can ask for the stop any more, and a
 /// feed that ended there would silently stop carrying revokes.
@@ -620,8 +652,8 @@ struct FeedFailure {
     /// consumer the hub no longer holds), so dialing again under the same
     /// grant cannot help: sign up again first.
     renew: bool,
-    /// The hub denied the publish of an ack.
-    acks_denied: bool,
+    /// What the end of the connection says about the acks.
+    acks: AckAccess,
 }
 
 impl From<SyncError> for FeedFailure {
@@ -629,7 +661,7 @@ impl From<SyncError> for FeedFailure {
         FeedFailure {
             error,
             renew: false,
-            acks_denied: false,
+            acks: AckAccess::Assumed,
         }
     }
 }
@@ -684,11 +716,15 @@ struct FeedLink {
     acks_unproven: bool,
     /// An ack is out with a `PING` behind it, which a denial would precede.
     ack_probed: bool,
+    stall_budget: Duration,
+    /// A consumer stalled on an earlier connection: the feed stays down
+    /// until this one has outlived the time a stall takes to show.
+    up_after: Option<Instant>,
 }
 
 impl FeedLink {
     fn may_read_up(&self) -> bool {
-        !self.acks_unproven && self.awaited().is_none()
+        !self.acks_unproven && self.up_after.is_none() && self.awaited().is_none()
     }
 
     /// A consumer whose bind answer counts deliveries that have not
@@ -736,10 +772,9 @@ impl FeedLink {
     /// delivery, or the answer to a flow-control request, which arrives on
     /// its own or, once the consumer stalled, named in a heartbeat.
     fn answer_to(&self, frame: &WireFrame) -> Option<String> {
-        let target = frame.reply().or_else(|| frame.control_header("Nats-Consumer-Stalled"))?;
-        if let Some(rest) = target.strip_prefix(FLOW_CONTROL_PREFIX) {
-            // `$JS.FC.<stream>.<consumer>.<token>`
-            let consumer = rest.split('.').nth(1).unwrap_or_default();
+        let target = frame.reply().or_else(|| frame.stalled_on())?;
+        if target.starts_with(FLOW_CONTROL_PREFIX) {
+            let consumer = flow_control_consumer(target).unwrap_or_default();
             let arrived = self
                 .progress
                 .iter()
@@ -767,6 +802,64 @@ impl FeedLink {
     }
 }
 
+impl FeedLink {
+    /// Whether a consumer asked for flow control within the stall budget
+    /// and has delivered nothing since.
+    fn waits(&self) -> bool {
+        self.progress.iter().any(|progress| {
+            progress.stall.as_ref().is_some_and(|stall| {
+                stall.arrived == progress.arrived && stall.last.elapsed() < self.stall_budget
+            })
+        })
+    }
+
+    /// Watches for a consumer that waits on although it was answered. It
+    /// repeats its request, or names it in every heartbeat, and delivers
+    /// nothing (each about once a second on nats-server 2.15.3). The clock
+    /// starts at the first answer and starts over with each delivery: a
+    /// slow reader finds several such frames behind a large backlog, but
+    /// all at once, and the deliveries go on after its answer. The consumer
+    /// is found by the subject it delivers on, so a request whose own
+    /// subject has an unknown form counts as well.
+    fn watch_stall(&mut self, frame: &WireFrame) -> Result<(), FeedFailure> {
+        let waits = frame
+            .reply()
+            .or_else(|| frame.stalled_on())
+            .is_some_and(|target| target.starts_with(FLOW_CONTROL_PREFIX));
+        if !waits {
+            return Ok(());
+        }
+        let (now, budget) = (Instant::now(), self.stall_budget);
+        let subject = frame.subject();
+        let Some(progress) = self.progress.iter_mut().find(|p| p.deliver_subject == subject) else {
+            return Ok(());
+        };
+        let arrived = progress.arrived;
+        // Two requests far apart are two requests, not one long wait.
+        let stall = progress
+            .stall
+            .take()
+            .filter(|stall| stall.arrived == arrived && now.duration_since(stall.last) < budget);
+        let since = stall.map_or(now, |stall| stall.since);
+        progress.stall = Some(Stall {
+            since,
+            last: now,
+            arrived,
+        });
+        if now.duration_since(since) < budget {
+            return Ok(());
+        }
+        Err(FeedFailure {
+            acks: AckAccess::Ignored,
+            ..FeedFailure::link(format!(
+                "the hub data feed consumer {} is stalled: it delivers nothing and keeps \
+                 waiting for a flow-control answer that was sent",
+                progress.durable
+            ))
+        })
+    }
+}
+
 /// The delivery count of one bound consumer.
 struct ConsumerProgress {
     durable: String,
@@ -781,6 +874,16 @@ struct ConsumerProgress {
     /// The consumer takes the flow-control answers as its acks and
     /// ignores any other.
     acks_by_flow_control: bool,
+    stall: Option<Stall>,
+}
+
+/// A consumer that asks for flow control and delivers nothing.
+struct Stall {
+    /// The first request answered at this point of the count.
+    since: Instant,
+    last: Instant,
+    /// The last delivery that had arrived.
+    arrived: Option<(u64, u64)>,
 }
 
 /// One `MSG` or `HMSG` with its body.
@@ -841,6 +944,12 @@ impl WireFrame {
         self.control_header("Nats-Last-Consumer")?.parse().ok()
     }
 
+    /// The flow-control request a heartbeat names while its consumer
+    /// waits for the answer.
+    fn stalled_on(&self) -> Option<&str> {
+        self.control_header("Nats-Consumer-Stalled")
+    }
+
     /// A header of a control frame without a reply subject.
     fn control_header(&self, wanted: &str) -> Option<&str> {
         if !self.payload.is_empty() || self.reply().is_some() {
@@ -879,6 +988,8 @@ enum AckAccess {
     Assumed,
     /// The hub denied an ack, and none has gone through since.
     Denied,
+    /// A consumer went on waiting for an answer it had been sent.
+    Ignored,
 }
 
 impl FeedSupervisor {
@@ -911,8 +1022,8 @@ impl FeedSupervisor {
                 Err(failure) => failure,
             };
             self.renew |= failure.renew;
-            if failure.acks_denied {
-                self.acks = AckAccess::Denied;
+            if failure.acks != AckAccess::Assumed {
+                self.acks = failure.acks;
             }
             {
                 let Some(source) = source.upgrade() else {
@@ -1071,6 +1182,9 @@ impl FeedSupervisor {
                 progress: Vec::new(),
                 acks_unproven: self.acks == AckAccess::Denied,
                 ack_probed: false,
+                stall_budget: self.timing.stall_budget,
+                up_after: (self.acks == AckAccess::Ignored)
+                    .then(|| Instant::now() + self.timing.stall_budget * 2),
             };
             subscribe(&mut link, &subject, &bindings, grant).await?;
             Ok::<_, FeedFailure>(link)
@@ -1113,7 +1227,12 @@ impl FeedSupervisor {
             }
         }
         loop {
-            if !link.acks_unproven {
+            if link.up_after.is_some_and(|at| Instant::now() >= at) {
+                // A wait that is still open is judged first. The next
+                // heartbeat or `PONG` reads the feed up.
+                link.up_after = link.waits().then(|| Instant::now() + link.stall_budget);
+            }
+            if !link.acks_unproven && link.up_after.is_none() {
                 self.acks = AckAccess::Assumed;
             }
             if connected_at.elapsed() >= self.timing.pong_budget {
@@ -1363,6 +1482,7 @@ fn settle_bind(link: &mut FeedLink, binding: &FeedBinding, answer: &BindAnswer) 
         arrived: None,
         announced: answer.delivered,
         acks_by_flow_control: answer.acks_by_flow_control,
+        stall: None,
     });
 }
 
@@ -1623,7 +1743,7 @@ async fn read_frame_into(
             // is acks and flow-control replies. Without them the consumer
             // stops at its limit of unacknowledged entries.
             return Err(FeedFailure {
-                acks_denied: true,
+                acks: AckAccess::Denied,
                 ..FeedFailure::refusal(&line)
             });
         }
@@ -1664,6 +1784,7 @@ async fn accept_frame(
         }
         reply(&mut feed.wire, answer.as_bytes()).await?;
     }
+    feed.watch_stall(frame)?;
     Ok(true)
 }
 
@@ -2505,6 +2626,7 @@ mod tests {
         frame_budget: Duration::from_secs(5),
         settled_after: Duration::from_secs(30),
         backoff_divisor: 100,
+        stall_budget: Duration::from_secs(10),
     };
 
     /// A supervised feed against the local hub, with the ends the wiring
@@ -3211,6 +3333,163 @@ mod tests {
         source.buffer_frame(&line, "", &payload);
     }
 
+    #[test]
+    fn the_consumer_is_read_from_both_flow_control_subjects() {
+        for (subject, consumer) in [
+            ("$JS.FC.OPAL_WAL.wal-1.XAWg", Some("wal-1")),
+            ("$JS.FC._.szMpdrwD.OPAL_WAL.wal-1.09UL", Some("wal-1")),
+            ("$JS.FC.hub.szMpdrwD.OPAL_WAL.wal-1.09UL", Some("wal-1")),
+            ("$JS.FC.x", None),
+            ("$JS.ACK.OPAL_WAL.wal-1.1.7.3.99.0", None),
+        ] {
+            assert_eq!(flow_control_consumer(subject), consumer, "{subject}");
+        }
+    }
+
+    /// A flow-control request on its own, or named in a heartbeat.
+    fn stall_sign(subject: &str, heartbeat: bool) -> String {
+        let (reply, headers) = if heartbeat {
+            (String::new(), format!("NATS/1.0 100 Idle Heartbeat\r\nNats-Consumer-Stalled: {subject}\r\n\r\n"))
+        } else {
+            (format!("{subject} "), "NATS/1.0 100 FlowControl Request\r\n\r\n".to_string())
+        };
+        format!("HMSG deliver.{ENV}.wal.edge0001 2 {reply}{0} {0}\r\n{headers}\r\n", headers.len())
+    }
+
+    /// A consumer that keeps waiting although it is answered carries no
+    /// further revoke, however well its connection looks. The feed goes
+    /// down and binds again, and it does not read up on the next
+    /// connection before that one had the time to show the same stall.
+    #[tokio::test]
+    async fn a_consumer_that_stays_stalled_takes_the_feed_down() {
+        let (listener, port) = local_hub().await;
+        let timing = FeedTiming {
+            stall_budget: Duration::from_millis(400),
+            ..FAST
+        };
+        for (heartbeat, subject) in [
+            (true, format!("$JS.FC.OPAL_WAL.wal-source-{ENV}-edge0001.a1")),
+            (false, "$JS.FC.a.form.nobody.knows.yet.a1".to_string()),
+        ] {
+            let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+            let mut hub = Supervised::start_with("stalled", port, Some(grant), timing);
+            let mut conn = HubConn::accept(&listener).await;
+            conn.push(1).await;
+            conn.expect_ack(1).await;
+            hub.expect_state(FeedState::Up).await;
+            let sign = stall_sign(&subject, heartbeat);
+            let stalled_at = Instant::now();
+            while *hub.feed.state.borrow() == FeedState::Up {
+                assert!(stalled_at.elapsed() < Duration::from_secs(3), "the feed reads up over a stall");
+                conn.write(&sign).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(stalled_at.elapsed() >= timing.stall_budget);
+            hub.feed.state.mark_unchanged();
+            let bound_at = Instant::now();
+            let mut conn = HubConn::accept(&listener).await;
+            conn.push(2).await;
+            conn.expect_ack(2).await;
+            // Heartbeats without a stall, as an idle consumer sends them.
+            let headers = "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 1\r\n\r\n";
+            let idle = format!("HMSG deliver.{ENV}.wal.edge0001 2 {0} {0}\r\n{headers}\r\n", headers.len());
+            // One more wait just before the feed would read up holds it back.
+            let mut late_sign = Some(&sign);
+            while !hub.feed.state.has_changed().unwrap() {
+                assert!(bound_at.elapsed() < Duration::from_secs(3), "the feed never came back");
+                conn.write(&idle).await;
+                if bound_at.elapsed() >= timing.stall_budget * 3 / 2 {
+                    if let Some(sign) = late_sign.take() {
+                        conn.write(sign).await;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(*hub.feed.state.borrow(), FeedState::Up);
+            assert!(bound_at.elapsed() >= timing.stall_budget * 5 / 2);
+        }
+    }
+
+    /// A large backlog asks for flow control all the time, and a slow
+    /// reader finds several requests for the same point at once. Neither
+    /// is a stall as long as deliveries follow, nor are two requests with
+    /// a long quiet stream between them.
+    #[tokio::test]
+    async fn a_draining_backlog_is_not_a_stall() {
+        let (listener, port) = local_hub().await;
+        let timing = FeedTiming {
+            stall_budget: Duration::from_millis(400),
+            ..FAST
+        };
+        let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        let mut hub = Supervised::start_with("draining", port, Some(grant), timing);
+        let mut conn = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+        hub.feed.state.mark_unchanged();
+        let subject = format!("$JS.FC.OPAL_WAL.wal-source-{ENV}-edge0001.a1");
+        let signs = stall_sign(&subject, false) + &stall_sign(&subject, true).repeat(3);
+        // Three times the budget, with a delivery inside each budget.
+        for position in 1..=12 {
+            conn.push(position).await;
+            conn.write(&signs).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for _ in 0..2 {
+            tokio::time::sleep(timing.stall_budget + Duration::from_millis(100)).await;
+            conn.write(&signs).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!hub.feed.state.has_changed().unwrap(), "a healthy drain took the feed down");
+    }
+
+    /// Counts the error events of the current thread.
+    struct ErrorCount(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for ErrorCount {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::ERROR
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    let _ = write!(self.0, "{field}={value:?} ");
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0.lock().unwrap().push(text.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The last offer of a late entry is the last anyone sees of it, so
+    /// the drop is an error in the log, once and with the position.
+    #[test]
+    fn a_dropped_late_entry_is_an_error_in_the_log() {
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let source = HubChangeSource::buffering(Vec::new());
+        buffer_acked(&source, 2);
+        source.lock().sort_out_below(4, &BTreeSet::new());
+        tracing::subscriber::with_default(ErrorCount(Arc::clone(&errors)), || {
+            for offer in 0..=LATE_PAUSES.len() {
+                assert_eq!(*errors.lock().unwrap(), Vec::<String>::new(), "offer {offer}");
+                let mut buffer = source.lock();
+                buffer.late[0].due = Instant::now();
+                assert_eq!(positions(&buffer.offer_late(10)), vec![2]);
+            }
+        });
+        let errors = errors.lock().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("position=2"), "{errors:?}");
+    }
+
     fn positions(window: &[ChangeTransaction]) -> Vec<u64> {
         window.iter().map(|tx| tx.position).collect()
     }
@@ -3476,12 +3755,18 @@ mod tests {
     /// after the ack wait of ten minutes, for consumers that take each
     /// ack of its own and for the configuration of the live hub, which
     /// acknowledges by flow control and never sends an entry again by
-    /// itself. There a backlog past `max_ack_pending` must arrive whole.
+    /// itself, with either form of its flow-control subjects. There a
+    /// backlog past `max_ack_pending` must arrive whole, and a revoke
+    /// after it.
     #[tokio::test]
     #[ignore = "needs a nats-server binary (measured with 2.15.3); run explicitly with --ignored"]
     async fn a_real_server_redelivers_past_a_half_open_connection() {
-        for ack_policy in ["explicit", "flow_control"] {
-            half_open_loss_on_a_real_server(ack_policy).await;
+        for (ack_policy, flags) in [
+            ("explicit", ""),
+            ("flow_control", ""),
+            ("flow_control", "feature_flags { js_ack_fc_v2: true }"),
+        ] {
+            half_open_loss_on_a_real_server(ack_policy, flags).await;
         }
     }
 
@@ -3495,7 +3780,7 @@ mod tests {
         }
     }
 
-    async fn local_nats_server(name: &str) -> (Server, u16) {
+    async fn local_nats_server(name: &str, flags: &str) -> (Server, u16) {
         let dir = std::env::temp_dir().join(format!("hub-feed-nats-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (free, port) = local_hub().await;
@@ -3504,7 +3789,7 @@ mod tests {
         std::fs::write(
             &conf,
             format!(
-                "listen: 127.0.0.1:{port}\njetstream {{ store_dir: \"{}\" }}\nmappings = {{ \"HUB.API.>\": \"$JS.API.>\" }}\n",
+                "listen: 127.0.0.1:{port}\njetstream {{ store_dir: \"{}\" }}\nmappings = {{ \"HUB.API.>\": \"$JS.API.>\" }}\n{flags}\n",
                 dir.display()
             ),
         )
@@ -3524,8 +3809,8 @@ mod tests {
         (server, port)
     }
 
-    async fn half_open_loss_on_a_real_server(ack_policy: &str) {
-        let (_server, port) = local_nats_server(ack_policy).await;
+    async fn half_open_loss_on_a_real_server(ack_policy: &str, flags: &str) {
+        let (_server, port) = local_nats_server(ack_policy, flags).await;
         let wal = format!("wal-source-{ENV}-edge0001");
         let data = format!("data-source-{ENV}-edge0001");
         for (stream, subjects, extra) in [
@@ -3597,6 +3882,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+        nats(port, change(2504) + &publish(&grants_key, "[]")).await;
+        assert_eq!(fetch_exactly(&hub.feed.source, 2504, 1).await, vec![2504], "{ack_policy} {flags}");
         for (stream, durable) in [("OPAL_WAL", &wal), ("KV_POLICY_DATA", &data)] {
             let deadline = Instant::now() + STEP;
             loop {
