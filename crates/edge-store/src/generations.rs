@@ -5,12 +5,13 @@
 //! payload itself is a JSON array of records with versions, applied with
 //! the convergent merge of the live path.
 
+use std::io::Write;
 use std::path::Path;
 
 use edge_sync::coldstart::SnapshotEnvelope;
 use edge_sync::types::SyncError;
 
-use crate::markers::{generation_path, Identity};
+use crate::markers::{generation_path, sync_dir, Identity};
 use crate::records::SnapshotRecord;
 
 /// The position file of a generation: the stream position the imported
@@ -36,7 +37,9 @@ pub fn parse_database_payload(payload: &[u8]) -> Result<Vec<SnapshotRecord>, Syn
 }
 
 /// Writes the files a generation carries beside its database: the stream
-/// position, the Rego bundle, and the policy schema.
+/// position, the Rego bundle, and the policy schema. The position goes
+/// last, since a generation without it does not open, and everything is on
+/// disk on return: the swap makes this the only copy.
 ///
 /// # Errors
 /// Returns [`SyncError::Snapshot`] when the schema does not serialize and
@@ -45,20 +48,26 @@ pub fn write_sidecar_files(
     generation_dir: &Path,
     envelope: &SnapshotEnvelope,
 ) -> Result<(), SyncError> {
-    std::fs::write(
-        generation_dir.join(POSITION_FILE),
-        envelope.position.to_string(),
+    write_durable(&generation_dir.join(BUNDLE_FILE), &envelope.bundle)
+        .map_err(sidecar("the bundle file", generation_dir))?;
+    let schema = serde_json::to_vec(&envelope.schema)
+        .map_err(|e| SyncError::Snapshot(format!("the snapshot schema: {e}")))?;
+    write_durable(&generation_dir.join(SCHEMA_FILE), &schema)
+        .map_err(sidecar("the schema file", generation_dir))?;
+    write_durable(
+        &generation_dir.join(POSITION_FILE),
+        envelope.position.to_string().as_bytes(),
     )
     .map_err(sidecar("the position file", generation_dir))?;
-    std::fs::write(generation_dir.join(BUNDLE_FILE), &envelope.bundle)
-        .map_err(sidecar("the bundle file", generation_dir))?;
-    std::fs::write(
-        generation_dir.join(SCHEMA_FILE),
-        serde_json::to_vec(&envelope.schema)
-            .map_err(|e| SyncError::Snapshot(format!("the snapshot schema: {e}")))?,
-    )
-    .map_err(sidecar("the schema file", generation_dir))?;
-    Ok(())
+    sync_dir(generation_dir)
+        .and_then(|()| generation_dir.parent().map_or(Ok(()), sync_dir))
+        .map_err(sidecar("the directory entries", generation_dir))
+}
+
+fn write_durable(path: &Path, payload: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(payload)?;
+    file.sync_all()
 }
 
 /// The stream position a generation directory covers.

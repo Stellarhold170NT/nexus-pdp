@@ -5,7 +5,7 @@
 //! `/health/detail`), the next successful write returns it to up. The
 //! stall never affects readiness.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use edge_health::HealthState;
@@ -66,17 +66,23 @@ pub trait HeartbeatWrite: Send + Sync {
 /// the ticker classifies it against the budget, logs the stall
 /// transitions, and reports into the one state owner (ADR-007).
 pub struct HeartbeatTicker<W: HeartbeatWrite> {
-    write: W,
+    write: Arc<W>,
+    /// The write a tick gave up on, while it still runs. Ends with the
+    /// ticker.
+    in_flight: tokio::sync::Mutex<tokio::task::JoinSet<Duration>>,
+    budget: Duration,
     tracker: Mutex<WriteStallTracker>,
     health: Option<std::sync::Arc<HealthState>>,
 }
 
-impl<W: HeartbeatWrite> HeartbeatTicker<W> {
+impl<W: HeartbeatWrite + 'static> HeartbeatTicker<W> {
     /// A ticker over `write`; `health` receives
     /// [`HealthState::report_write_result`] when present.
     pub fn new(write: W, health: Option<std::sync::Arc<HealthState>>) -> Self {
         HeartbeatTicker {
-            write,
+            write: Arc::new(write),
+            in_flight: tokio::sync::Mutex::default(),
+            budget: WRITE_BUDGET,
             tracker: Mutex::new(WriteStallTracker::default()),
             health,
         }
@@ -85,8 +91,8 @@ impl<W: HeartbeatWrite> HeartbeatTicker<W> {
     /// Performs one heartbeat write and reports it. Returns whether the
     /// ingest block is stalled after this write.
     pub async fn tick_once(&self) -> bool {
-        let took = self.write.write().await;
-        let within = took <= WRITE_BUDGET;
+        let started = std::time::Instant::now();
+        let within = self.write_within_budget().await;
         let stalled = {
             let mut tracker = self
                 .tracker
@@ -98,11 +104,38 @@ impl<W: HeartbeatWrite> HeartbeatTicker<W> {
             health.report_write_result(within);
         }
         tracing::trace!(
-            took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             within_budget = within,
             "heartbeat write"
         );
         stalled
+    }
+
+    /// One heartbeat write on a task of its own, so that a write which
+    /// never returns, or blocks its thread, still counts as slow once the
+    /// budget is over. Only one runs at a time: while the write of an
+    /// earlier tick is still going, another would pile up behind it, so
+    /// the tick waits for that one first.
+    async fn write_within_budget(&self) -> bool {
+        let mut in_flight = self.in_flight.lock().await;
+        while !in_flight.is_empty() {
+            if tokio::time::timeout(self.budget, in_flight.join_next())
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        let write = Arc::clone(&self.write);
+        in_flight.spawn(async move { write.write().await });
+        match tokio::time::timeout(self.budget, in_flight.join_next()).await {
+            Ok(Some(Ok(took))) => took <= self.budget,
+            Ok(Some(Err(error))) => {
+                tracing::warn!(%error, "the heartbeat write ended without a result");
+                false
+            }
+            Ok(None) | Err(_) => false,
+        }
     }
 
     /// Runs one heartbeat every [`HEARTBEAT_INTERVAL`] until `shutdown`
@@ -122,7 +155,6 @@ impl<W: HeartbeatWrite> HeartbeatTicker<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     /// A scripted heartbeat write whose durations the test controls.
     struct Scripted {
@@ -217,5 +249,53 @@ mod tests {
         assert!(!ticker.tick_once().await);
         assert!(!ticker.tick_once().await);
         assert!(ticker.tick_once().await);
+    }
+
+    /// Counts the writes that have started and never ends one: by waiting,
+    /// or by blocking its thread for longer than the test takes.
+    struct Stuck {
+        started: Arc<std::sync::atomic::AtomicU32>,
+        blocks_the_thread: bool,
+    }
+
+    impl HeartbeatWrite for Stuck {
+        async fn write(&self) -> Duration {
+            self.started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.blocks_the_thread {
+                std::thread::sleep(Duration::from_secs(3));
+            } else {
+                std::future::pending::<()>().await;
+            }
+            Duration::from_millis(1)
+        }
+    }
+
+    /// A write that never returns is slow (CONTRACT §6), three in a row
+    /// are a stall, and they do not pile up on the stuck engine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_write_that_never_returns_counts_as_slow() {
+        for blocks_the_thread in [false, true] {
+            let started = Arc::default();
+            let health = Arc::new(HealthState::new(None));
+            let mut ticker = HeartbeatTicker::new(
+                Stuck {
+                    started: Arc::clone(&started),
+                    blocks_the_thread,
+                },
+                Some(health.clone()),
+            );
+            ticker.budget = Duration::from_millis(100);
+            let ticks = async {
+                assert!(!ticker.tick_once().await);
+                assert!(!ticker.tick_once().await);
+                assert!(ticker.tick_once().await);
+            };
+            tokio::time::timeout(Duration::from_secs(2), ticks)
+                .await
+                .expect("a tick waits for the write without a bound");
+            assert!(health.detail_report().ingest.stalled);
+            assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
     }
 }

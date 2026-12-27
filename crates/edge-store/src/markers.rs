@@ -9,6 +9,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use edge_sync::offline::{ActiveMarker, FreshMarker};
 use edge_sync::types::SyncError;
@@ -49,6 +50,77 @@ pub fn active_path(db_path: &Path) -> PathBuf {
 #[must_use]
 pub fn fresh_path(db_path: &Path) -> PathBuf {
     db_path.join("FRESH")
+}
+
+/// The lock file of the database root. Its content means nothing and the
+/// file stays; only the lock a live process holds on it counts.
+const VOLUME_LOCK: &str = "LOCK";
+/// The pause between two attempts on a locked root.
+const LOCK_RETRY_PAUSE: Duration = Duration::from_millis(25);
+
+/// Locks the database root for one store and waits up to `wait` for a
+/// predecessor that is still closing. Every generation has a lock of its
+/// own, but a store changes generations while it lives; this lock is what
+/// keeps a second store off the volume throughout. The operating system
+/// releases it when the holder ends in any way.
+///
+/// # Errors
+/// Returns [`SyncError::Io`] when the lock file does not open or lock,
+/// and [`SyncError::Apply`] when the root stayed locked.
+pub(crate) async fn lock_volume(
+    db_path: &Path,
+    wait: Duration,
+) -> Result<std::fs::File, SyncError> {
+    let path = db_path.join(VOLUME_LOCK);
+    let failed = |e: std::io::Error| SyncError::Io(format!("the volume lock {}: {e}", path.display()));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(failed)?;
+    let started = Instant::now();
+    let mut waiting = false;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(failed(e)),
+        }
+        if started.elapsed() >= wait {
+            let serves = read_active(db_path)
+                .ok()
+                .flatten()
+                .map_or_else(String::new, |marker| {
+                    format!(" and serves generation {}", marker.generation)
+                });
+            return Err(SyncError::Apply(format!(
+                "the database root {} did not open: another live process holds it{serves}, and \
+                 did not release it within {wait:?}; one process at a time may use a data \
+                 directory",
+                db_path.display()
+            )));
+        }
+        if !waiting {
+            waiting = true;
+            tracing::warn!(
+                path = %db_path.display(),
+                wait_secs = wait.as_secs(),
+                "the database root is in use; waiting for its release"
+            );
+        }
+        tokio::time::sleep(LOCK_RETRY_PAUSE).await;
+    }
+}
+
+/// Makes the entries of a directory survive a power loss: the files
+/// created in it, renamed into it or removed from it.
+///
+/// # Errors
+/// Returns the error of the directory open or of the sync.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
 }
 
 /// Writes `payload` over `path` atomically: same-directory temporary file,
@@ -157,7 +229,9 @@ pub fn read_fresh(db_path: &Path) -> Result<Option<FreshMarker>, SyncError> {
 /// misleads serving, because the `ACTIVE` marker alone names what serves.
 ///
 /// # Errors
-/// Returns [`SyncError::Io`] when the generation directory does not scan.
+/// Returns [`SyncError::Io`] when the generation directory does not scan,
+/// or when the marker that names `keep` cannot be made durable first: a
+/// power loss could then bring back a marker whose directory is gone.
 pub fn cleanup_generations(db_path: &Path, keep: &str) -> Result<u64, SyncError> {
     let gens = db_path.join(GENERATIONS_DIR);
     let mut removed = 0;
@@ -171,6 +245,8 @@ pub fn cleanup_generations(db_path: &Path, keep: &str) -> Result<u64, SyncError>
             )))
         }
     };
+    sync_dir(db_path)
+        .map_err(|e| SyncError::Io(format!("database root {}: {e}", db_path.display())))?;
     for entry in entries {
         let entry = entry
             .map_err(|e| SyncError::Io(format!("generation scan: {e}")))?;
