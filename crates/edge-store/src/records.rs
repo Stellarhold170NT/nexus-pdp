@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use edge_sync::ingest::ChangeApplier;
 use edge_sync::types::{ApplyOutcome, ChangeTransaction, OperationAction, SyncError};
 use surrealdb::engine::local::{Db, Mem, SurrealKv};
+use surrealdb::opt::Config;
 use surrealdb::types::SurrealValue;
 use surrealdb::{IndexedResults, Surreal};
 
@@ -30,10 +31,21 @@ use crate::record_key::RecordKey;
 const ENGINE_OPEN_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 /// How long dropping a cache waits for its engine to close. The close
-/// syncs the log, the value log and the directories, which takes from a
-/// fraction of a second to a few seconds on a slow disk; the bound only
-/// keeps a disk that never answers from holding the caller for good.
-const CLOSE_BUDGET: Duration = Duration::from_secs(30);
+/// syncs about fifteen files and directories, which takes from a fraction
+/// of a second to a few seconds, and more on a badly overloaded disk. The
+/// bound keeps an engine that never finishes from holding its caller for
+/// good. A process that exits after it loses nothing: every commit was
+/// synced before it returned, and the lock ends with the process.
+const CLOSE_BUDGET: Duration = Duration::from_secs(20);
+
+/// How often the engine rewrites the row that marks its node alive. The
+/// default is 3 seconds and 10 is the longest the engine accepts for any
+/// store; it calls a node dead after 30. No other node uses the volume.
+/// A close that begins while this write is being synced can hang: the
+/// engine aborts a commit of its own on the conflict, and surrealkv 1.2.0
+/// can lose count of the aborted commit and wait for it forever. Fewer of
+/// these writes make that rarer, and CLOSE_BUDGET bounds it.
+const NODE_REFRESH: Duration = Duration::from_secs(10);
 
 /// How long an open waits for a directory another process has locked. A
 /// process that is closing keeps the lock for as long as its final syncs
@@ -623,7 +635,8 @@ async fn open_kv_with_lock_retry(
     let started = std::time::Instant::now();
     let mut waiting = false;
     loop {
-        let err = match Surreal::new::<SurrealKv>(path.clone()).await {
+        let config = Config::new().node_membership_refresh_interval(NODE_REFRESH);
+        let err = match Surreal::new::<SurrealKv>((path.clone(), config)).await {
             Ok(engine) => {
                 if waiting {
                     tracing::info!(
