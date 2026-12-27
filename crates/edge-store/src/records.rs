@@ -44,7 +44,7 @@ const CLOSE_BUDGET: Duration = Duration::from_secs(20);
 /// A close that begins while this write is being synced can hang: the
 /// engine aborts a commit of its own on the conflict, and surrealkv 1.2.0
 /// can lose count of the aborted commit and wait for it forever. Fewer of
-/// these writes make that rarer, and CLOSE_BUDGET bounds it.
+/// these writes make that rarer, and `CLOSE_BUDGET` bounds it.
 const NODE_REFRESH: Duration = Duration::from_secs(10);
 
 /// How long an open waits for a directory another process has locked. A
@@ -628,10 +628,7 @@ impl RecordCache {
 /// # Errors
 /// Returns the mapped open error of a failed attempt, or the refusal of a
 /// directory that stayed locked.
-async fn open_kv_with_lock_retry(
-    path: PathBuf,
-    wait: Duration,
-) -> Result<Surreal<Db>, SyncError> {
+async fn open_kv_with_lock_retry(path: PathBuf, wait: Duration) -> Result<Surreal<Db>, SyncError> {
     let started = std::time::Instant::now();
     let mut waiting = false;
     loop {

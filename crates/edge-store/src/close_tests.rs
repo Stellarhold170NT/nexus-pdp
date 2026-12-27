@@ -84,7 +84,10 @@ fn a_runtime_that_ends_closes_the_store_a_detached_task_holds() {
         drop(store);
     });
     let lock = lock_file(&root);
-    assert!(lock.try_lock().is_err(), "the detached task keeps the store open");
+    assert!(
+        lock.try_lock().is_err(),
+        "the detached task keeps the store open"
+    );
     drop(runtime);
     assert!(lock.try_lock().is_ok(), "the lock outlived the runtime");
 }
@@ -212,7 +215,10 @@ async fn a_live_process_is_refused_and_a_killed_one_blocks_nobody() {
         if let Some(status) = holder.try_wait().unwrap() {
             panic!("the second process ended early: {status}");
         }
-        assert!(Instant::now() < deadline, "the second process never held the volume");
+        assert!(
+            Instant::now() < deadline,
+            "the second process never held the volume"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
