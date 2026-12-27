@@ -318,3 +318,42 @@ impl EngineApi {
         serde_json::from_slice(&response.bytes().await.ok()?).ok()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stale(state: &HealthState) -> bool {
+        state.snapshot_stale_seconds().is_some()
+    }
+
+    #[test]
+    fn the_stale_episode_ends_only_when_no_cause_is_left() {
+        let state = Arc::new(HealthState::new(None));
+        let staleness = Staleness::new(Arc::clone(&state));
+        for source in [Component::HubLink, Component::WalMirror, Component::KvSource] {
+            state.set_component(source, ComponentStatus::Up);
+        }
+        // The return of the control plane does not mend the policy.
+        staleness.offline_since(SystemTime::now());
+        staleness.policy_behind(true);
+        staleness.online();
+        assert!(stale(&state));
+        staleness.policy_behind(false);
+        assert!(!stale(&state));
+        // A mended policy does not bring the control plane back.
+        staleness.offline_since(SystemTime::now());
+        staleness.policy_behind(true);
+        staleness.policy_behind(false);
+        assert!(stale(&state));
+        staleness.online();
+        assert!(!stale(&state));
+        // The same for a source lost while the edge serves.
+        staleness.policy_behind(true);
+        state.set_component(Component::KvSource, ComponentStatus::Down);
+        staleness.policy_behind(false);
+        assert!(stale(&state));
+        staleness.online();
+        assert!(!stale(&state));
+    }
+}
