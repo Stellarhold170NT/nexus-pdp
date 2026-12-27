@@ -1228,7 +1228,7 @@ impl FeedSupervisor {
         }
         loop {
             if link.up_after.is_some_and(|at| Instant::now() >= at) {
-                // A wait that is still open is judged first. The next
+                // A wait that is still open is settled first. The next
                 // heartbeat or `PONG` reads the feed up.
                 link.up_after = link.waits().then(|| Instant::now() + link.stall_budget);
             }
