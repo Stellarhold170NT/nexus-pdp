@@ -12,13 +12,28 @@ pub struct ChildSpec {
     pub component: Component,
     pub program: std::path::PathBuf,
     pub args: Vec<String>,
+    /// Variables of the child's environment, on top of the inherited one.
+    /// The configuration of this process (`PDP_*`, `EDGE_*`) is not
+    /// inherited: it carries credentials no child needs.
+    pub env: Vec<(String, String)>,
     pub probe: Option<HealthProbe>,
+    /// Answers 200 once the child can do its work. Until then the
+    /// component reads down, and the child is left running. `None` takes
+    /// a started child for a ready one.
+    pub ready: Option<HealthProbe>,
 }
+
+/// The engine is ready once every bundle is active. The two plug-ins of
+/// the vendor build that follow the control plane do not count: an edge
+/// serves without it.
+const OPA_READY: &str = "/health?bundles&plugins&exclude-plugin=nats&exclude-plugin=permitio";
 
 impl ChildSpec {
     /// The OPA child: the policy engine on loopback
     /// (CONTRACT §1, IMAGE-FOOTPRINT §5: the binary dials
-    /// `http://127.0.0.1:8181`).
+    /// `http://127.0.0.1:8181`). `PDP_RUNTIME=edge` is what makes the
+    /// policy read its data from the engine's own memory. The wiring adds
+    /// the configuration file that names the bundles.
     pub fn opa(config: &Config) -> ChildSpec {
         let mut args = vec![
             "run".to_string(),
@@ -34,10 +49,12 @@ impl ChildSpec {
             component: Component::Opa,
             program: config.children.opa_bin.clone(),
             args,
+            env: vec![("PDP_RUNTIME".to_string(), "edge".to_string())],
             probe: Some(HealthProbe::loopback(
                 config.storage.opa_port,
                 "/health",
             )),
+            ready: Some(HealthProbe::loopback(config.storage.opa_port, OPA_READY)),
         }
     }
 
@@ -65,10 +82,12 @@ impl ChildSpec {
             component: Component::NatsLeaf,
             program: config.children.nats_bin.clone(),
             args,
+            env: Vec::new(),
             probe: Some(HealthProbe::loopback(
                 config.storage.nats_monitor_port,
                 "/healthz",
             )),
+            ready: None,
         }
     }
 }
@@ -113,6 +132,11 @@ mod tests {
         assert_eq!(probe.port, 8181);
         assert_eq!(probe.path, "/health");
         assert_eq!(probe.host, "127.0.0.1");
+        // Alive is not ready: that takes the bundles.
+        let ready = spec.ready.unwrap();
+        assert_eq!(ready.port, 8181);
+        assert!(ready.path.starts_with("/health?bundles&"));
+        assert_eq!(spec.env, [("PDP_RUNTIME".to_string(), "edge".to_string())]);
     }
 
     #[test]

@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 axum.workspace = true
+# The check sum of the policy-data bundle, which is a stored gzip member.
+crc32fast = "1"
 edge-auth.workspace = true
 edge-authz.workspace = true
 edge-config.workspace = true
@@ -27,12 +29,18 @@ reqwest = { version = "0.13", default-features = false, features = [
     "rustls-native-certs",
     "stream",
 ] }
+# The per-boot credentials between this process and the policy engine.
+rand = "0.8"
+serde_json.workspace = true
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+base64 = "0.22"
+nkeys = "0.4.5"
 tower = { version = "0.5", features = ["util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
