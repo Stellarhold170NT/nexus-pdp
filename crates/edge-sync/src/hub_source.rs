@@ -57,7 +57,7 @@
 //! the stream, so the consumer is read from its end. A consumer that goes
 //! on waiting although it was answered takes the feed down and is bound
 //! again, and the feed reads up only once the new connection has outlived
-//! the time such a stall takes to show.
+//! the time such a stall takes to show ([`UpHold`]).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -719,12 +719,12 @@ struct FeedLink {
     stall_budget: Duration,
     /// A consumer stalled on an earlier connection: the feed stays down
     /// until this one has outlived the time a stall takes to show.
-    up_after: Option<Instant>,
+    up_hold: Option<UpHold>,
 }
 
 impl FeedLink {
     fn may_read_up(&self) -> bool {
-        !self.acks_unproven && self.up_after.is_none() && self.awaited().is_none()
+        !self.acks_unproven && self.up_hold.is_none() && self.awaited().is_none()
     }
 
     /// A consumer whose bind answer counts deliveries that have not
@@ -803,24 +803,9 @@ impl FeedLink {
 }
 
 impl FeedLink {
-    /// Whether a consumer asked for flow control within the stall budget
-    /// and has delivered nothing since.
-    fn waits(&self) -> bool {
-        self.progress.iter().any(|progress| {
-            progress.stall.as_ref().is_some_and(|stall| {
-                stall.arrived == progress.arrived && stall.last.elapsed() < self.stall_budget
-            })
-        })
-    }
-
-    /// Watches for a consumer that waits on although it was answered. It
-    /// repeats its request, or names it in every heartbeat, and delivers
-    /// nothing (each about once a second on nats-server 2.15.3). The clock
-    /// starts at the first answer and starts over with each delivery: a
-    /// slow reader finds several such frames behind a large backlog, but
-    /// all at once, and the deliveries go on after its answer. The consumer
-    /// is found by the subject it delivers on, so a request whose own
-    /// subject has an unknown form counts as well.
+    /// Fails the connection when the consumer behind this frame is
+    /// stalled. The consumer is found by the subject it delivers on, so a
+    /// request whose own subject has an unknown form counts as well.
     fn watch_stall(&mut self, frame: &WireFrame) -> Result<(), FeedFailure> {
         let waits = frame
             .reply()
@@ -829,24 +814,11 @@ impl FeedLink {
         if !waits {
             return Ok(());
         }
-        let (now, budget) = (Instant::now(), self.stall_budget);
-        let subject = frame.subject();
+        let (now, budget, subject) = (Instant::now(), self.stall_budget, frame.subject());
         let Some(progress) = self.progress.iter_mut().find(|p| p.deliver_subject == subject) else {
             return Ok(());
         };
-        let arrived = progress.arrived;
-        // Two requests far apart are two requests, not one long wait.
-        let stall = progress
-            .stall
-            .take()
-            .filter(|stall| stall.arrived == arrived && now.duration_since(stall.last) < budget);
-        let since = stall.map_or(now, |stall| stall.since);
-        progress.stall = Some(Stall {
-            since,
-            last: now,
-            arrived,
-        });
-        if now.duration_since(since) < budget {
+        if !progress.stalls(now, budget) {
             return Ok(());
         }
         Err(FeedFailure {
@@ -857,6 +829,39 @@ impl FeedLink {
                 progress.durable
             ))
         })
+    }
+}
+
+/// Keeps the feed down on the connection after a stall, until that one had
+/// the time to show the same stall: two stall budgets, and on while a
+/// consumer still waits. A wait ends with a delivery, with the consumer
+/// no longer repeating its request, or with the connection once it lasted
+/// a whole budget. The hold ends in any case after `latest`, by when a
+/// wait open at `ends` is decided: 33 s with the budget of 10 s, so one
+/// stall and the hold after it fit the startup deadline of 120 s
+/// (CONTRACT §7.3).
+struct UpHold {
+    ends: Instant,
+    latest: Instant,
+    /// A waiting consumer repeats its request about once a second. One
+    /// that has not for this long took the answer.
+    repeats_within: Duration,
+}
+
+impl UpHold {
+    fn new(now: Instant, stall_budget: Duration) -> UpHold {
+        let repeats_within = stall_budget * 3 / 10;
+        let ends = now + stall_budget * 2;
+        UpHold {
+            ends,
+            latest: ends + stall_budget + repeats_within,
+            repeats_within,
+        }
+    }
+
+    fn is_over(&self, now: Instant, consumers: &[ConsumerProgress]) -> bool {
+        let waits = |consumer: &ConsumerProgress| consumer.waits(now, self.repeats_within);
+        now >= self.latest || (now >= self.ends && !consumers.iter().any(waits))
     }
 }
 
@@ -875,6 +880,39 @@ struct ConsumerProgress {
     /// ignores any other.
     acks_by_flow_control: bool,
     stall: Option<Stall>,
+}
+
+impl ConsumerProgress {
+    /// Takes note of a flow-control request and says whether the consumer
+    /// waits on although it was answered. It repeats its request, or names
+    /// it in every heartbeat, and delivers nothing (each about once a
+    /// second on nats-server 2.15.3). The clock starts at the first answer
+    /// and starts over with each delivery: a slow reader finds several such
+    /// frames behind a large backlog, but all at once, and the deliveries
+    /// go on after its answer.
+    fn stalls(&mut self, now: Instant, budget: Duration) -> bool {
+        let arrived = self.arrived;
+        // Two requests far apart are two requests, not one long wait.
+        let stall = self
+            .stall
+            .take()
+            .filter(|stall| stall.arrived == arrived && now.duration_since(stall.last) < budget);
+        let since = stall.map_or(now, |stall| stall.since);
+        self.stall = Some(Stall {
+            since,
+            last: now,
+            arrived,
+        });
+        now.duration_since(since) >= budget
+    }
+
+    /// Whether the consumer asked for flow control within `span` and has
+    /// delivered nothing since.
+    fn waits(&self, now: Instant, span: Duration) -> bool {
+        self.stall.as_ref().is_some_and(|stall| {
+            stall.arrived == self.arrived && now.duration_since(stall.last) < span
+        })
+    }
 }
 
 /// A consumer that asks for flow control and delivers nothing.
@@ -1183,8 +1221,8 @@ impl FeedSupervisor {
                 acks_unproven: self.acks == AckAccess::Denied,
                 ack_probed: false,
                 stall_budget: self.timing.stall_budget,
-                up_after: (self.acks == AckAccess::Ignored)
-                    .then(|| Instant::now() + self.timing.stall_budget * 2),
+                up_hold: (self.acks == AckAccess::Ignored)
+                    .then(|| UpHold::new(Instant::now(), self.timing.stall_budget)),
             };
             subscribe(&mut link, &subject, &bindings, grant).await?;
             Ok::<_, FeedFailure>(link)
@@ -1227,12 +1265,12 @@ impl FeedSupervisor {
             }
         }
         loop {
-            if link.up_after.is_some_and(|at| Instant::now() >= at) {
-                // A wait that is still open is settled first. The next
-                // heartbeat or `PONG` reads the feed up.
-                link.up_after = link.waits().then(|| Instant::now() + link.stall_budget);
+            // The next heartbeat or `PONG` reads the feed up.
+            let now = Instant::now();
+            if link.up_hold.as_ref().is_some_and(|hold| hold.is_over(now, &link.progress)) {
+                link.up_hold = None;
             }
-            if !link.acks_unproven && link.up_after.is_none() {
+            if !link.acks_unproven && link.up_hold.is_none() {
                 self.acks = AckAccess::Assumed;
             }
             if connected_at.elapsed() >= self.timing.pong_budget {
@@ -2493,6 +2531,12 @@ mod tests {
             self.reader.get_mut().write_all(text.as_bytes()).await.unwrap();
         }
 
+        /// Writes to a client that may have hung up.
+        async fn write_lossy(&mut self, text: &str) {
+            use tokio::io::AsyncWriteExt as _;
+            self.reader.get_mut().write_all(text.as_bytes()).await.ok();
+        }
+
         /// The next protocol line of the client.
         async fn line(&mut self) -> String {
             use tokio::io::AsyncBufReadExt as _;
@@ -2678,6 +2722,17 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("the feed never read {state:?}"))
                 .unwrap();
+        }
+
+        /// Repeats `sign` until the feed goes down.
+        async fn stall(&mut self, conn: &mut HubConn, sign: &str) {
+            let begun = Instant::now();
+            while *self.feed.state.borrow() == FeedState::Up {
+                assert!(begun.elapsed() < STEP, "the feed reads up over a stall");
+                conn.write_lossy(sign).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            self.feed.state.mark_unchanged();
         }
     }
 
@@ -3393,20 +3448,214 @@ mod tests {
             // Heartbeats without a stall, as an idle consumer sends them.
             let headers = "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 1\r\n\r\n";
             let idle = format!("HMSG deliver.{ENV}.wal.edge0001 2 {0} {0}\r\n{headers}\r\n", headers.len());
-            // One more wait just before the feed would read up holds it back.
-            let mut late_sign = Some(&sign);
             while !hub.feed.state.has_changed().unwrap() {
                 assert!(bound_at.elapsed() < Duration::from_secs(3), "the feed never came back");
                 conn.write(&idle).await;
-                if bound_at.elapsed() >= timing.stall_budget * 3 / 2 {
-                    if let Some(sign) = late_sign.take() {
-                        conn.write(sign).await;
-                    }
-                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             assert_eq!(*hub.feed.state.borrow(), FeedState::Up);
-            assert!(bound_at.elapsed() >= timing.stall_budget * 5 / 2);
+            assert!(bound_at.elapsed() >= timing.stall_budget * 2);
+        }
+    }
+
+    /// The consumer stalls on every connection, on the second one only
+    /// shortly before the feed would read up again. The feed stays down
+    /// from the first stall on.
+    #[tokio::test]
+    async fn a_stall_that_comes_back_never_reads_up() {
+        let (listener, port) = local_hub().await;
+        let timing = FeedTiming {
+            stall_budget: Duration::from_millis(400),
+            ..FAST
+        };
+        let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        let mut hub = Supervised::start_with("stalled-again", port, Some(grant), timing);
+        let mut conn = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+        let sign = stall_sign(&format!("$JS.FC.OPAL_WAL.wal-source-{ENV}-edge0001.a1"), true);
+        hub.stall(&mut conn, &sign).await;
+        for (connection, quiet) in [(2, 700), (3, 0)] {
+            let bound_at = Instant::now();
+            let mut conn = HubConn::accept(&listener).await;
+            tokio::time::sleep(Duration::from_millis(quiet)).await;
+            // The feed hangs up, and the next connection is its proof.
+            let next = tokio::time::timeout(STEP, async {
+                loop {
+                    tokio::select! {
+                        next = listener.accept() => break next.unwrap(),
+                        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    }
+                    conn.write_lossy(&sign).await;
+                }
+            });
+            drop(next.await.unwrap_or_else(|_| panic!("connection {connection} never ended")));
+            assert!(bound_at.elapsed() >= timing.stall_budget);
+            assert!(!hub.feed.state.has_changed().unwrap(), "the feed read up on connection {connection}");
+        }
+    }
+
+    /// A connection lost within the hold for any other reason proves
+    /// nothing about the stall: the next one is held as long.
+    #[tokio::test]
+    async fn a_connection_lost_in_the_hold_does_not_end_it() {
+        let (listener, port) = local_hub().await;
+        let timing = FeedTiming {
+            stall_budget: Duration::from_millis(400),
+            ..FAST
+        };
+        let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        let mut hub = Supervised::start_with("lost-in-hold", port, Some(grant), timing);
+        let mut conn = HubConn::accept(&listener).await;
+        hub.expect_state(FeedState::Up).await;
+        let sign = stall_sign(&format!("$JS.FC.OPAL_WAL.wal-source-{ENV}-edge0001.a1"), true);
+        hub.stall(&mut conn, &sign).await;
+        let mut conn = HubConn::accept(&listener).await;
+        conn.push(1).await;
+        conn.expect_ack(1).await;
+        drop(conn);
+        let bound_at = Instant::now();
+        let mut conn = HubConn::accept(&listener).await;
+        for position in 2.. {
+            conn.push(position).await;
+            conn.expect_ack(position).await;
+            if hub.feed.state.has_changed().unwrap() {
+                break;
+            }
+            assert!(bound_at.elapsed() < STEP, "the feed never came back");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(*hub.feed.state.borrow(), FeedState::Up);
+        assert!(bound_at.elapsed() >= timing.stall_budget * 2);
+    }
+
+    /// Changes that trickle in after a cleared stall each leave an
+    /// answered request behind. The feed is current and reads up as soon
+    /// as the hold ends.
+    #[tokio::test]
+    async fn a_trickle_after_a_stall_reads_up() {
+        let (listener, port) = local_hub().await;
+        let timing = FeedTiming {
+            stall_budget: Duration::from_millis(500),
+            ..FAST
+        };
+        let sign = stall_sign(&format!("$JS.FC.OPAL_WAL.wal-source-{ENV}-edge0001.a1"), false);
+        for gap in [200, 300, 450] {
+            let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+            let mut hub = Supervised::start_with(&format!("trickle-{gap}"), port, Some(grant), timing);
+            let mut conn = HubConn::accept(&listener).await;
+            hub.expect_state(FeedState::Up).await;
+            hub.stall(&mut conn, &sign).await;
+            let mut conn = HubConn::accept(&listener).await;
+            let bound_at = Instant::now();
+            for position in 1.. {
+                conn.push(position).await;
+                conn.write(&sign).await;
+                tokio::time::sleep(Duration::from_millis(gap)).await;
+                if hub.feed.state.has_changed().unwrap() {
+                    break;
+                }
+                assert!(bound_at.elapsed() < timing.stall_budget * 4, "a change every {gap} ms holds the feed down");
+            }
+            assert_eq!(*hub.feed.state.borrow(), FeedState::Up);
+        }
+    }
+
+    /// The hold after a stall with the real budget, on a clock of its own.
+    struct HoldClock {
+        start: Instant,
+        consumers: Vec<ConsumerProgress>,
+        hold: UpHold,
+    }
+
+    const BUDGET: Duration = Duration::from_secs(10);
+
+    impl HoldClock {
+        fn new(consumers: usize) -> HoldClock {
+            let start = Instant::now();
+            let consumer = |n| ConsumerProgress {
+                durable: format!("c{n}"),
+                deliver_subject: String::new(),
+                next: None,
+                arrived: None,
+                announced: 0,
+                acks_by_flow_control: true,
+                stall: None,
+            };
+            HoldClock {
+                start,
+                consumers: (0..consumers).map(consumer).collect(),
+                hold: UpHold::new(start, BUDGET),
+            }
+        }
+
+        /// When the hold ends, with a change on each consumer in turn after
+        /// each of `gaps` (ms). A request and a stalled heartbeat follow
+        /// every change at once, and the frames of a second look at the clock.
+        fn trickle(mut self, mut gaps: impl FnMut() -> u64) -> u64 {
+            let (mut due, mut number) = (0, 0);
+            for ms in 0..200_000 {
+                let now = self.start + Duration::from_millis(ms);
+                if ms == due {
+                    let turn = usize::try_from(number).unwrap() % self.consumers.len();
+                    let consumer = &mut self.consumers[turn];
+                    number += 1;
+                    consumer.arrived = Some((number, number));
+                    if self.hold.is_over(now, &self.consumers) {
+                        return ms;
+                    }
+                    for _ in 0..2 {
+                        assert!(!self.consumers[turn].stalls(now, BUDGET), "a trickle is no stall");
+                    }
+                    due += gaps().max(1);
+                }
+                if ms % 1000 == 0 && self.hold.is_over(now, &self.consumers) {
+                    return ms;
+                }
+            }
+            u64::MAX
+        }
+    }
+
+    #[test]
+    fn a_trickle_does_not_prolong_the_hold() {
+        for gap in [500, 1000, 2000, 2999, 4000, 6000, 9000, 9999, 12_000, 30_000] {
+            let over = HoldClock::new(1).trickle(|| gap);
+            assert!((20_000..=23_000).contains(&over), "a change every {gap} ms: {over} ms");
+        }
+        let mut seed: u64 = 1;
+        for mean in [500, 2000, 4000, 6000, 9000] {
+            for _ in 0..50 {
+                let over = HoldClock::new(1).trickle(|| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    (seed >> 33) % (2 * mean)
+                });
+                assert!((20_000..=23_000).contains(&over), "a random change, {mean} ms on average: {over} ms");
+            }
+        }
+        // Consumers that take turns leave an open request at any moment.
+        for gap in [500, 900] {
+            let over = HoldClock::new(3).trickle(|| gap);
+            assert!((20_000..=33_000).contains(&over), "three consumers, {gap} ms: {over} ms");
+        }
+    }
+
+    /// Wherever within the hold a lasting stall begins, it is found before
+    /// the hold ends.
+    #[test]
+    fn a_lasting_stall_ends_before_the_hold() {
+        for begins in (0..20_000).step_by(100) {
+            let mut clock = HoldClock::new(1);
+            clock.consumers[0].arrived = Some((1000, 1000));
+            let mut found = false;
+            for ms in (0..40_000).step_by(100) {
+                let now = clock.start + Duration::from_millis(ms);
+                if ms >= begins && (ms - begins) % 1000 == 0 && clock.consumers[0].stalls(now, BUDGET) {
+                    found = true;
+                    break;
+                }
+                assert!(!clock.hold.is_over(now, &clock.consumers), "begun at {begins} ms, up at {ms} ms");
+            }
+            assert!(found, "begun at {begins} ms");
         }
     }
 
