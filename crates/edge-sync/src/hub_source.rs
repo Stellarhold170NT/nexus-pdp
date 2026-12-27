@@ -45,6 +45,14 @@
 //! 1, and from there every delivery counts up by one. A number that is
 //! missing is an entry that went elsewhere: the feed ends the connection
 //! and binds again instead of reading on past it.
+//!
+//! The consumers of the live hub (2.14.4, read from its bind answers on
+//! 2026-12-27) have the ack policy `flow_control` and no ack wait. Such a
+//! consumer ignores a reply to the ack subject. What acknowledges is the
+//! answer to its flow-control request, when its headers name the last
+//! delivery that arrived; without them the consumer stops for good after
+//! `max_ack_pending` (1000) entries and goes on sending heartbeats. No
+//! timer delivers an entry again there, only a reset does.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -92,13 +100,26 @@ pub const FEED_QUIET_BUDGET: Duration = Duration::from_secs(50);
 /// `max_payload`. A larger size is a corrupt line, not a delivery.
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-/// How long the hub waits for an ack before it delivers an entry again:
-/// the value every bind names.
+/// The ack wait every bind names. The hub keeps its own consumer
+/// configuration and only reads this.
 const ACK_WAIT: Duration = Duration::from_secs(600);
 
-/// The pauses between two offers of one late entry ([`LateEntry`]).
-const LATE_RETRY_FLOOR: Duration = Duration::from_secs(1);
-const LATE_RETRY_CEILING: Duration = Duration::from_secs(60);
+/// The pauses between the offers of one late entry ([`LateEntry`]); after
+/// the last one it is dropped.
+const LATE_PAUSES: [Duration; 4] = [
+    Duration::from_secs(5),
+    Duration::from_secs(60),
+    Duration::from_secs(600),
+    Duration::from_secs(3600),
+];
+
+/// How many late entries one window carries. The store takes a good part
+/// of a second for each, and a new change waits for the window before it.
+const LATE_WINDOW: usize = 4;
+
+/// How long due late entries let new ones go first before they get a
+/// window in between.
+const LATE_PATIENCE: Duration = Duration::from_secs(5);
 
 /// The clocks of a supervised feed (the tests shrink them).
 #[derive(Debug, Clone, Copy)]
@@ -118,10 +139,6 @@ struct FeedTiming {
     settled_after: Duration,
     /// Divides the reconnect delays; 1 outside the tests.
     backoff_divisor: u32,
-    /// How long a bind that did not prove the reset keeps the feed from
-    /// reading up: past it the hub has delivered every unacknowledged
-    /// entry again.
-    ack_wait: Duration,
 }
 
 impl Default for FeedTiming {
@@ -132,7 +149,6 @@ impl Default for FeedTiming {
             frame_budget: Duration::from_secs(60),
             settled_after: Duration::from_secs(30),
             backoff_divisor: 1,
-            ack_wait: ACK_WAIT,
         }
     }
 }
@@ -214,8 +230,8 @@ struct FeedBuffer {
     /// The acknowledged entries that lie below the position the pipeline
     /// asks from.
     late: Vec<LateEntry>,
-    /// The position the last fetch asked from.
-    asked_from: u64,
+    /// The last window carried late entries.
+    late_served: bool,
     kv_entries: Vec<KvEntry>,
     /// The deliver subjects of the KV bindings the current connection
     /// subscribed: a frame on one of them is a KV entry, not a WAL
@@ -235,15 +251,12 @@ struct FeedBuffer {
 ///
 /// The position the pipeline asks from says nothing about an entry below
 /// it, so a pass that failed looks like one that succeeded. The entry is
-/// offered again after growing pauses, until the pipeline moves on past a
-/// window that carried it.
+/// therefore offered several times over more than an hour
+/// ([`LATE_PAUSES`]); a repeated offer settles as a replay.
 struct LateEntry {
     transaction: ChangeTransaction,
     due: Instant,
-    pause: Duration,
-    /// The last window carried it together with entries of the stream, so
-    /// a later position proves it settled as it does for them.
-    provable: bool,
+    offers: usize,
 }
 
 impl HubChangeSource {
@@ -506,31 +519,36 @@ impl FeedBuffer {
             self.late.push(LateEntry {
                 transaction,
                 due: Instant::now(),
-                pause: LATE_RETRY_FLOOR,
-                provable: false,
+                offers: 0,
             });
         }
         self.owed = self.owed.split_off(&from);
     }
 
-    /// The late entries of the next window, in position order. A window
-    /// with entries of the stream carries them all, due or not, so that
-    /// its settlement covers them; without any they come when due, and
-    /// never fill the window, which would ask the pipeline to read on.
-    fn offer_late(&mut self, limit: usize, with_stream: bool) -> Vec<ChangeTransaction> {
+    /// The late entries of the next window. New changes go first: a
+    /// revoke must not wait behind replays. So the late entries come when
+    /// no change is waiting, a few at a time, and when they have waited
+    /// long enough, in every other window. Those never offered before
+    /// lead, for they may be news as well.
+    fn offer_late(&mut self, limit: usize) -> Vec<ChangeTransaction> {
         let now = Instant::now();
-        let all = with_stream && limit > 1;
-        self.late.sort_by_key(|late| (late.due > now, late.transaction.position));
-        let mut window = Vec::new();
-        for late in &mut self.late {
-            late.provable = false;
-            if window.len() < limit.saturating_sub(1).max(1) && (all || late.due <= now) {
-                late.provable = all;
-                late.due = now + late.pause;
-                late.pause = (late.pause * 2).min(LATE_RETRY_CEILING);
-                window.push(late.transaction.clone());
-            }
+        let overdue = self.late.iter().any(|late| late.due + LATE_PATIENCE <= now);
+        self.late_served =
+            self.transactions.is_empty() || (overdue && !self.late_served);
+        if !self.late_served {
+            return Vec::new();
         }
+        self.late
+            .sort_by_key(|late| (late.due > now, late.offers, late.transaction.position));
+        // A full window asks the pipeline to read on from behind it.
+        let count = LATE_WINDOW.min(limit.saturating_sub(1)).max(1);
+        let mut window = Vec::new();
+        for late in self.late.iter_mut().take(count).filter(|late| late.due <= now) {
+            window.push(late.transaction.clone());
+            late.due = now + LATE_PAUSES.get(late.offers).copied().unwrap_or_default();
+            late.offers += 1;
+        }
+        self.late.retain(|late| late.offers <= LATE_PAUSES.len());
         window.sort_by_key(|tx| tx.position);
         window
     }
@@ -552,19 +570,32 @@ fn reply_subject<'a>(tokens: &[&'a str]) -> Option<&'a str> {
     }
 }
 
-/// The consumer and its delivery sequence in an ack subject:
-/// `$JS.ACK.[<domain>.<account>.]<stream>.<consumer>.<delivered>.<stream
-/// seq>.<consumer seq>.<timestamp>.<pending>`, the bracketed part only
-/// across a `JetStream` domain. `None` for a shape this feed does not know,
-/// which then goes unchecked.
-fn delivery_sequence(ack: &str) -> Option<(&str, u64)> {
+/// What an ack subject says about its delivery.
+#[derive(Debug, PartialEq, Eq)]
+struct Delivery<'a> {
+    consumer: &'a str,
+    /// The sequence of the entry in its stream.
+    stream_seq: u64,
+    /// The number the consumer gave this delivery.
+    number: u64,
+}
+
+/// Reads `$JS.ACK.[<domain>.<account>.]<stream>.<consumer>.<delivered>.
+/// <stream seq>.<consumer seq>.<timestamp>.<pending>`, the bracketed part
+/// only across a `JetStream` domain. `None` for a shape this feed does not
+/// know, which then goes unchecked.
+fn delivery_of(ack: &str) -> Option<Delivery<'_>> {
     let tokens: Vec<&str> = ack.strip_prefix(ACK_PREFIX)?.split('.').collect();
     let base = match tokens.len() {
         7 => 0,
         9.. => 2,
         _ => return None,
     };
-    Some((tokens[base + 1], tokens[base + 4].parse().ok()?))
+    Some(Delivery {
+        consumer: tokens[base + 1],
+        stream_seq: tokens[base + 3].parse().ok()?,
+        number: tokens[base + 4].parse().ok()?,
+    })
 }
 
 /// Resolves once the stop signal is raised, and never when its sender is
@@ -648,11 +679,6 @@ struct FeedLink {
     early: Vec<WireFrame>,
     /// How far each bound consumer has counted.
     progress: Vec<ConsumerProgress>,
-    /// A bind left open whether the hub still waits for the ack of an
-    /// entry it delivered to an earlier connection.
-    unproven: bool,
-    /// The earliest moment the feed may read up, when a bind is unproven.
-    up_after: Option<Instant>,
     /// The hub denied the acks of an earlier connection: the feed stays
     /// down until one went through on this one.
     acks_unproven: bool,
@@ -662,7 +688,15 @@ struct FeedLink {
 
 impl FeedLink {
     fn may_read_up(&self) -> bool {
-        !self.acks_unproven && self.up_after.is_none_or(|at| Instant::now() >= at)
+        !self.acks_unproven && self.awaited().is_none()
+    }
+
+    /// A consumer whose bind answer counts deliveries that have not
+    /// arrived yet.
+    fn awaited(&self) -> Option<&ConsumerProgress> {
+        self.progress
+            .iter()
+            .find(|progress| progress.next.is_some_and(|next| next <= progress.announced))
     }
 
     /// Checks one frame against the count of its consumer. Every delivery
@@ -674,14 +708,16 @@ impl FeedLink {
                 "the hub data feed missed a delivery of {durable}: expected number {next}, the hub is at {got}"
             ))
         };
-        if let Some((consumer, number)) = frame.reply().and_then(delivery_sequence) {
-            if let Some(progress) = self.progress.iter_mut().find(|p| p.durable == consumer) {
+        if let Some(delivery) = frame.reply().and_then(delivery_of) {
+            let number = delivery.number;
+            if let Some(progress) = self.progress.iter_mut().find(|p| p.durable == delivery.consumer) {
                 match progress.next {
                     Some(next) if number != next && number != 1 => {
-                        return Err(missed(consumer, next, number));
+                        return Err(missed(delivery.consumer, next, number));
                     }
                     _ => progress.next = Some(number.saturating_add(1)),
                 }
+                progress.arrived = Some((number, delivery.stream_seq));
             }
         } else if let Some(last) = frame.last_consumer_sequence() {
             let subject = frame.subject();
@@ -695,12 +731,56 @@ impl FeedLink {
     }
 }
 
+impl FeedLink {
+    /// What this frame asks the feed to publish, if anything: the ack of a
+    /// delivery, or the answer to a flow-control request, which arrives on
+    /// its own or, once the consumer stalled, named in a heartbeat.
+    fn answer_to(&self, frame: &WireFrame) -> Option<String> {
+        let target = frame.reply().or_else(|| frame.control_header("Nats-Consumer-Stalled"))?;
+        if let Some(rest) = target.strip_prefix(FLOW_CONTROL_PREFIX) {
+            // `$JS.FC.<stream>.<consumer>.<token>`
+            let consumer = rest.split('.').nth(1).unwrap_or_default();
+            let arrived = self
+                .progress
+                .iter()
+                .find(|progress| progress.durable == consumer)
+                .and_then(|progress| progress.arrived);
+            return Some(match arrived {
+                Some((number, stream_seq)) => {
+                    let headers = format!(
+                        "NATS/1.0\r\nNats-Last-Consumer: {number}\r\nNats-Last-Stream: {stream_seq}\r\n\r\n"
+                    );
+                    format!("HPUB {target} {0} {0}\r\n{headers}\r\n", headers.len())
+                }
+                None => format!("PUB {target} 0\r\n\r\n"),
+            });
+        }
+        // The reply subject of a plain publish is the producer's own
+        // request channel, not ours to answer.
+        let consumer = delivery_of(target).map(|delivery| delivery.consumer);
+        let by_flow_control = self
+            .progress
+            .iter()
+            .any(|p| p.acks_by_flow_control && Some(p.durable.as_str()) == consumer);
+        (target.starts_with(ACK_PREFIX) && !by_flow_control)
+            .then(|| format!("PUB {target} 0\r\n\r\n"))
+    }
+}
+
 /// The delivery count of one bound consumer.
 struct ConsumerProgress {
     durable: String,
     deliver_subject: String,
     /// The number the next delivery carries; `None` until one tells.
     next: Option<u64>,
+    /// The number and the stream sequence of the last delivery that
+    /// arrived.
+    arrived: Option<(u64, u64)>,
+    /// The deliveries the hub had counted when it answered the bind.
+    announced: u64,
+    /// The consumer takes the flow-control answers as its acks and
+    /// ignores any other.
+    acks_by_flow_control: bool,
 }
 
 /// One `MSG` or `HMSG` with its body.
@@ -758,13 +838,17 @@ impl WireFrame {
 
     /// The delivery number an idle heartbeat names as the last one sent.
     fn last_consumer_sequence(&self) -> Option<u64> {
+        self.control_header("Nats-Last-Consumer")?.parse().ok()
+    }
+
+    /// A header of a control frame without a reply subject.
+    fn control_header(&self, wanted: &str) -> Option<&str> {
         if !self.payload.is_empty() || self.reply().is_some() {
             return None;
         }
         self.headers.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("Nats-Last-Consumer")
-                .then(|| value.trim().parse().ok())?
+            name.eq_ignore_ascii_case(wanted).then(|| value.trim())
         })
     }
 }
@@ -969,7 +1053,7 @@ impl FeedSupervisor {
             .filter(|binding| binding.stream != WAL_STREAM)
             .map(|binding| binding.deliver_subject.clone())
             .collect();
-        let mut link = tokio::time::timeout(budget, async {
+        let link = tokio::time::timeout(budget, async {
             let wire = tokio::time::timeout(
                 FEED_TIMEOUT,
                 Wire::connect(&self.bundle.nats_url, &self.address, transport),
@@ -985,8 +1069,6 @@ impl FeedSupervisor {
                 kv_deliver_subjects,
                 early: Vec::new(),
                 progress: Vec::new(),
-                unproven: false,
-                up_after: None,
                 acks_unproven: self.acks == AckAccess::Denied,
                 ack_probed: false,
             };
@@ -995,9 +1077,6 @@ impl FeedSupervisor {
         })
         .await
         .map_err(|_| FeedFailure::link("the hub data feed did not answer within the budget"))??;
-        if link.unproven {
-            link.up_after = Some(Instant::now() + self.timing.ack_wait);
-        }
         tracing::info!(
             subject = %subject,
             kv_subjects = link.kv_deliver_subjects.len(),
@@ -1036,6 +1115,14 @@ impl FeedSupervisor {
         loop {
             if !link.acks_unproven {
                 self.acks = AckAccess::Assumed;
+            }
+            if connected_at.elapsed() >= self.timing.pong_budget {
+                if let Some(progress) = link.awaited() {
+                    return Some(FeedFailure::link(format!(
+                        "the hub counted {} deliveries of {} that did not arrive here",
+                        progress.announced, progress.durable
+                    )));
+                }
             }
             let wait = probed_at.map_or(self.timing.idle_ping, |at| {
                 self.timing.pong_budget.saturating_sub(at.elapsed())
@@ -1105,7 +1192,7 @@ fn jittered(ceiling: Duration) -> Duration {
 /// hub publishes the cold-start values on (`$KV.POLICY_DATA.<env>.…`,
 /// `$KV.POLICY_FILES.…`), so a consumer bound on the hub's shared
 /// streams delivers only this environment's entries.
-fn consumer_config(binding: &FeedBinding, from_start: bool) -> String {
+fn consumer_config(binding: &FeedBinding) -> String {
     // The KV buckets publish on `$KV.<stream name>.…` (the wire capture:
     // `$KV.POLICY_DATA.<env>.data.schema.role_permissions`,
     // `$KV.POLICY_FILES.default.bundle`), so the filter derives from the
@@ -1136,9 +1223,7 @@ fn consumer_config(binding: &FeedBinding, from_start: bool) -> String {
         // again. Without a sequence the reset resumes behind the last ack,
         // and an entry that was acknowledged but never reached the disk
         // would stay missing.
-        if from_start {
-            config["seq"] = serde_json::Value::from(1);
-        }
+        config["seq"] = serde_json::Value::from(1);
     }
     config.to_string()
 }
@@ -1218,46 +1303,33 @@ async fn subscribe(
 }
 
 /// Resets one consumer and returns the hub's answer. A KV bind asks from
-/// the first entry on. The hub refuses a sequence for some deliver
-/// policies (nats-server 2.15.3: `last_per_subject`, "invalid reset: not
-/// allowed"); then the plain reset binds, which resumes behind the last
-/// ack.
+/// the first entry on, and a hub that refuses that is not bound at all: a
+/// reset behind the last ack leaves out what was acknowledged and not yet
+/// on disk when the edge died, and the feed would read up over an old
+/// plane.
 async fn bind_consumer(
     link: &mut FeedLink,
     binding: &FeedBinding,
     inbox: &str,
 ) -> Result<BindAnswer, FeedFailure> {
-    let mut from_start = binding.stream != WAL_STREAM;
-    loop {
-        let config = consumer_config(binding, from_start);
-        let request = format!(
-            "PUB HUB.API.CONSUMER.RESET.{}.{} {inbox} {}\r\n{config}\r\nPING\r\n",
-            binding.stream,
-            binding.durable,
-            config.len()
-        );
-        link.pongs_owed = link.pongs_owed.saturating_add(1);
-        reply(&mut link.wire, request.as_bytes()).await?;
-        let response = read_bind_answer(link, inbox).await?;
-        match consumer_bind_verdict(&response) {
-            Ok(answer) => return Ok(answer),
-            Err(refusal) if from_start && refusal.bad_request => {
-                tracing::info!(
-                    consumer = %binding.durable,
-                    refusal = %refusal.error,
-                    "the hub does not reset this consumer to its first entry: \
-                     the bind resumes behind the last ack"
-                );
-                from_start = false;
-            }
-            Err(refusal) => {
-                return Err(FeedFailure {
-                    renew: true,
-                    ..refusal.error.into()
-                })
-            }
-        }
-    }
+    let config = consumer_config(binding);
+    let request = format!(
+        "PUB HUB.API.CONSUMER.RESET.{}.{} {inbox} {}\r\n{config}\r\nPING\r\n",
+        binding.stream,
+        binding.durable,
+        config.len()
+    );
+    link.pongs_owed = link.pongs_owed.saturating_add(1);
+    reply(&mut link.wire, request.as_bytes()).await?;
+    let response = read_bind_answer(link, inbox).await?;
+    consumer_bind_verdict(&response).map_err(|error| {
+        let from = if binding.stream == WAL_STREAM {
+            "behind its last ack"
+        } else {
+            "from its first entry"
+        };
+        FeedFailure::grant(format!("no reset of {} {from}: {error}", binding.stream))
+    })
 }
 
 /// Sorts what arrived of a consumer before its bind was answered. What the
@@ -1268,40 +1340,29 @@ fn settle_bind(link: &mut FeedLink, binding: &FeedBinding, answer: &BindAnswer) 
     let number = |frame: &WireFrame| {
         frame
             .reply()
-            .and_then(delivery_sequence)
-            .filter(|(consumer, _)| *consumer == binding.durable)
-            .map(|(_, number)| number)
+            .and_then(delivery_of)
+            .filter(|delivery| delivery.consumer == binding.durable)
+            .map(|delivery| delivery.number)
     };
-    // Only a hub that restarted the count says where the reset lies.
-    let restarted = answer.delivered == Some(0);
-    let first_new = if restarted {
+    if answer.restarted {
         let start = link.early.iter().rposition(|frame| number(frame) == Some(1));
         let mut index = 0;
         link.early.retain(|frame| {
             let keep = number(frame).is_none() || start.is_some_and(|start| index >= start);
             index += 1;
-            keep
+            // A heartbeat from before the reset names the old count.
+            let heartbeat = frame.subject() == binding.deliver_subject
+                && frame.last_consumer_sequence().is_some();
+            keep && !heartbeat
         });
-        Some(1)
-    } else {
-        None
-    };
-    let arrived = link.early.iter().filter(|frame| number(frame).is_some()).count();
-    // An entry the hub waits on that did not arrive here went to another
-    // connection, and comes again only after the ack wait.
-    if !answer.reset || answer.ack_pending > u64::try_from(arrived).unwrap_or(u64::MAX) {
-        tracing::warn!(
-            consumer = %binding.durable,
-            ack_pending = answer.ack_pending,
-            "the hub may still wait for an earlier connection: the data feed reads down \
-             until the ack wait has passed"
-        );
-        link.unproven = true;
     }
     link.progress.push(ConsumerProgress {
         durable: binding.durable.clone(),
         deliver_subject: binding.deliver_subject.clone(),
-        next: first_new,
+        next: answer.restarted.then_some(1),
+        arrived: None,
+        announced: answer.delivered,
+        acks_by_flow_control: answer.acks_by_flow_control,
     });
 }
 
@@ -1441,61 +1502,45 @@ async fn read_bind_answer(feed: &mut FeedLink, inbox: &str) -> Result<Vec<u8>, F
         if frame.subject() == inbox {
             return Ok(frame.payload);
         }
-        match frame.reply() {
-            // The consumer stalls until this is answered.
-            Some(target) if target.starts_with(FLOW_CONTROL_PREFIX) => {
-                let answer = format!("PUB {target} 0\r\n\r\n");
-                reply(&mut feed.wire, answer.as_bytes()).await?;
-            }
-            // A backlog on its way is not silence. The hub stops at the
-            // consumer's limit of unacknowledged entries.
-            Some(_) => {
-                deadline = tokio::time::Instant::now() + FEED_TIMEOUT;
-                feed.early.push(frame);
-            }
-            None => feed.early.push(frame),
+        // A backlog on its way is not silence. The hub stops at the
+        // consumer's limit of unacknowledged entries, and at a
+        // flow-control request, which waits for its turn like the rest:
+        // the answer acknowledges what came before it.
+        if frame.reply().is_some_and(|r| r.starts_with(ACK_PREFIX)) {
+            deadline = tokio::time::Instant::now() + FEED_TIMEOUT;
         }
+        feed.early.push(frame);
     }
 }
 
 /// What the answer to a bind says about the consumer.
 #[derive(Debug, PartialEq, Eq)]
 struct BindAnswer {
-    /// The hub reset the consumer, rather than reporting that it exists.
-    reset: bool,
-    /// The number of the last delivery, when the answer names it.
-    delivered: Option<u64>,
-    /// The entries the hub delivered and waits on.
-    ack_pending: u64,
-}
-
-/// Why the hub refused a bind.
-#[derive(Debug)]
-struct BindRefusal {
-    error: SyncError,
-    /// The hub rejects the request itself (code 400), not the consumer.
-    bad_request: bool,
+    /// The answer names the sequence the reset resumed at, so the hub
+    /// speaks the reset that restarts the delivery count at 1 (measured
+    /// on 2.15.3, and answered so by the live 2.14.4).
+    restarted: bool,
+    /// The deliveries the hub had counted since the reset.
+    delivered: u64,
+    /// The ack policy is `flow_control`.
+    acks_by_flow_control: bool,
 }
 
 /// The bind verdict: a `JetStream` response with an `error` member is the
 /// hub's refusal (the grant names a consumer this account may not bind,
-/// or the delivery subject is outside the export) — an error carrying
-/// the hub's own code, never a silent empty feed. An error that proves
-/// the consumer already exists ("consumer already exists", an outdated
-/// reply racing the hub's own provisioning at signup) is not a refusal:
-/// the durable the grant names is bound, and the delivery subscription
-/// rides anyway.
-fn consumer_bind_verdict(response: &[u8]) -> Result<BindAnswer, BindRefusal> {
+/// the delivery subject is outside the export, or the hub does not reset
+/// the consumer to the entry the bind names) — an error carrying the hub's
+/// own code, never a silent empty feed. "Already exists" is one as well:
+/// the consumer was not reset, so entries may still wait for a dead
+/// connection, and the live hub would never send them again.
+fn consumer_bind_verdict(response: &[u8]) -> Result<BindAnswer, String> {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(response) else {
         // The content stays out of the error: it is logged, and nobody
         // knows what it holds.
-        return Err(BindRefusal {
-            error: SyncError::Hub(format!(
-                "the hub data feed consumer bind answered no JetStream document ({} bytes)",
-                response.len()
-            )),
-            bad_request: false,
-        });
+        return Err(format!(
+            "the hub data feed consumer bind answered no JetStream document ({} bytes)",
+            response.len()
+        ));
     };
     if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
         let code = error
@@ -1506,30 +1551,18 @@ fn consumer_bind_verdict(response: &[u8]) -> Result<BindAnswer, BindRefusal> {
             .get("description")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        let lower = description.to_ascii_lowercase();
-        if lower.contains("already") || lower.contains("outdated") {
-            tracing::warn!(
-                code,
-                description,
-                "the hub data feed consumer already exists — subscribing its deliveries"
-            );
-            return Ok(BindAnswer {
-                reset: false,
-                delivered: None,
-                ack_pending: 0,
-            });
-        }
-        return Err(BindRefusal {
-            error: SyncError::Hub(format!(
-                "the hub refused the data feed consumer bind ({code}): {description}"
-            )),
-            bad_request: code == 400,
-        });
+        return Err(format!(
+            "the hub refused the data feed consumer bind ({code}): {description}"
+        ));
     }
+    let restarted = value["reset_seq"].as_u64().is_some_and(|seq| seq > 0);
     Ok(BindAnswer {
-        reset: true,
-        delivered: value["delivered"]["consumer_seq"].as_u64(),
-        ack_pending: value["num_ack_pending"].as_u64().unwrap_or(0),
+        restarted,
+        delivered: value["delivered"]["consumer_seq"]
+            .as_u64()
+            .filter(|_| restarted)
+            .unwrap_or(0),
+        acks_by_flow_control: value["config"]["ack_policy"] == "flow_control",
     })
 }
 
@@ -1590,7 +1623,7 @@ async fn read_frame_into(
             // is acks and flow-control replies. Without them the consumer
             // stops at its limit of unacknowledged entries.
             return Err(FeedFailure {
-                acks_denied: line.contains(ACK_PREFIX),
+                acks_denied: true,
                 ..FeedFailure::refusal(&line)
             });
         }
@@ -1623,16 +1656,8 @@ async fn accept_frame(
             source.set_state(FeedState::Up);
         }
     }
-    // Only a JetStream reply subject is ours to answer: the ack target of
-    // a delivery, or a flow-control request, which stalls the consumer
-    // while it waits. The reply subject of a plain publish is the
-    // producer's own request channel.
-    if let Some(target) = frame
-        .reply()
-        .filter(|r| r.starts_with(ACK_PREFIX) || r.starts_with(FLOW_CONTROL_PREFIX))
-    {
-        let mut answer = format!("PUB {target} 0\r\n\r\n");
-        if feed.acks_unproven && !feed.ack_probed && target.starts_with(ACK_PREFIX) {
+    if let Some(mut answer) = feed.answer_to(frame) {
+        if feed.acks_unproven && !feed.ack_probed {
             answer.push_str("PING\r\n");
             feed.pongs_owed = feed.pongs_owed.saturating_add(1);
             feed.ack_probed = true;
@@ -1667,19 +1692,17 @@ impl ChangeSource for HubChangeSource {
                 settled.insert(transaction.position);
             }
         }
-        if from > buffer.asked_from {
-            buffer.late.retain(|late| !late.provable);
-        }
-        buffer.asked_from = from;
         // An entry below `from` that no window of this feed handed out is
         // not proven settled by the position alone ([`LateEntry`]).
         buffer.sort_out_below(from, &settled);
         let limit = limit as usize;
-        let mut window = buffer.offer_late(limit, !buffer.transactions.is_empty());
-        let count = buffer.transactions.len().min(limit.saturating_sub(window.len()));
+        let late = buffer.offer_late(limit);
+        if !late.is_empty() {
+            return Ok(late);
+        }
+        let count = buffer.transactions.len().min(limit);
         buffer.handed_out = buffer.transactions.drain(..count).collect();
-        window.extend_from_slice(&buffer.handed_out);
-        Ok(window)
+        Ok(buffer.handed_out.clone())
     }
 
     async fn oldest_retained(&self) -> Result<u64, SyncError> {
@@ -2234,7 +2257,7 @@ mod tests {
         /// reads.
         fn accepted(&self) -> String {
             self.answer(
-                r#"{"type":"io.nats.jetstream.api.v1.consumer_reset_response","delivered":{"consumer_seq":0,"stream_seq":0},"num_ack_pending":0}"#,
+                r#"{"type":"io.nats.jetstream.api.v1.consumer_reset_response","delivered":{"consumer_seq":0,"stream_seq":0},"num_ack_pending":0,"reset_seq":1}"#,
             )
         }
 
@@ -2262,6 +2285,40 @@ mod tests {
 
         /// [`Self::accept`], with `on_reset` writing what the hub sends
         /// for each consumer reset.
+        fn over(stream: tokio::net::TcpStream) -> HubConn {
+            HubConn {
+                reader: tokio::io::BufReader::new(stream),
+                jwt: String::new(),
+                binds: Vec::new(),
+                bind_seqs: Vec::new(),
+                delivered: 0,
+            }
+        }
+
+        /// The next consumer reset; `None` once the client closed.
+        async fn next_reset(&mut self) -> Option<Reset> {
+            use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+            loop {
+                let mut line = String::new();
+                if self.reader.read_line(&mut line).await.ok()? == 0 {
+                    return None;
+                }
+                let Some(rest) = line.strip_prefix("PUB ") else {
+                    continue;
+                };
+                let fields: Vec<&str> = rest.split_whitespace().collect();
+                let mut body = vec![0u8; fields[2].parse::<usize>().unwrap() + 2];
+                self.reader.read_exact(&mut body).await.unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&body[..body.len() - 2]).unwrap();
+                return Some(Reset {
+                    consumer: fields[0].trim_start_matches("HUB.API.CONSUMER.RESET.").to_string(),
+                    inbox: fields[1].to_string(),
+                    seq: request["seq"].as_u64(),
+                    subscribed: true,
+                });
+            }
+        }
+
         async fn accept_with(
             listener: &tokio::net::TcpListener,
             mut on_reset: impl FnMut(&Reset) -> String,
@@ -2271,13 +2328,7 @@ mod tests {
                 .await
                 .expect("the feed dials the hub")
                 .unwrap();
-            let mut conn = HubConn {
-                reader: tokio::io::BufReader::new(stream),
-                jwt: String::new(),
-                binds: Vec::new(),
-                bind_seqs: Vec::new(),
-                delivered: 0,
-            };
+            let mut conn = HubConn::over(stream);
             conn.write("INFO {\"server_id\":\"NTEST\",\"nonce\":\"QUJDREVGR0hJSg\"}\r\n").await;
             let mut subscriptions = Vec::new();
             // Each reset carries a PING; one without a reset ends it.
@@ -2454,7 +2505,6 @@ mod tests {
         frame_budget: Duration::from_secs(5),
         settled_after: Duration::from_secs(30),
         backoff_divisor: 100,
-        ack_wait: ACK_WAIT,
     };
 
     /// A supervised feed against the local hub, with the ends the wiring
@@ -2539,13 +2589,7 @@ mod tests {
             .await
             .expect("the feed signs up")
             .unwrap();
-        let mut conn = HubConn {
-            reader: tokio::io::BufReader::new(stream),
-            jwt: String::new(),
-            binds: Vec::new(),
-            bind_seqs: Vec::new(),
-            delivered: 0,
-        };
+        let mut conn = HubConn::over(stream);
         conn.write("INFO {\"server_id\":\"NTEST\",\"nonce\":\"QUJDREVGR0hJSg\"}\r\n").await;
         let mut inbox = String::new();
         loop {
@@ -2955,8 +2999,11 @@ mod tests {
     async fn a_delivery_from_before_the_reset_waits_for_its_turn() {
         let (listener, port) = local_hub().await;
         let hub = Supervised::start("overtaken", port, Some(&issued_jwt(ENV).0));
+        let headers = "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 7\r\n\r\n";
+        let heartbeat =
+            format!("HMSG deliver.{ENV}.wal.edge0001 2 {0} {0}\r\n{headers}\r\n", headers.len());
         let mut conn = HubConn::accept_with(&listener, |reset| {
-            wal_delivery(3, 7) + &wal_delivery(2, 1) + &reset.accepted()
+            wal_delivery(3, 7) + &heartbeat + &wal_delivery(2, 1) + &reset.accepted()
         })
         .await;
         conn.delivered = 1;
@@ -3005,60 +3052,114 @@ mod tests {
         assert_eq!(fetch_exactly(&hub.feed.source, 1, 3).await, vec![1, 2, 3]);
     }
 
-    /// An answer that leaves entries with an earlier connection does not
-    /// make the feed read up before the hub has sent them again. Those
-    /// that already arrived here are not with another connection.
+    /// The deliveries the bind answer already counts must arrive before
+    /// the feed reads up. They usually trail the answer by a moment; when
+    /// they do not come, the feed binds again and does not wait for a
+    /// timer, which could outlast the startup deadline of the process.
     #[tokio::test]
-    async fn entries_left_with_an_old_connection_keep_the_feed_down() {
+    async fn announced_deliveries_arrive_before_the_feed_reads_up() {
         let (listener, port) = local_hub().await;
         let timing = FeedTiming {
-            idle_ping: Duration::from_millis(50),
-            ack_wait: Duration::from_millis(600),
+            pong_budget: Duration::from_millis(500),
+            idle_ping: Duration::from_millis(100),
             ..FAST
         };
-        let pending = r#"{"delivered":{"consumer_seq":1},"num_ack_pending":1}"#;
-        let exists = r#"{"error":{"code":400,"description":"consumer already exists"}}"#;
-        for answer in [pending, exists] {
-            let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
-            let mut hub = Supervised::start_with("unproven", port, Some(grant), timing);
-            let bound_at = Instant::now();
-            let mut conn = HubConn::accept_with(&listener, |reset| reset.answer(answer)).await;
-            conn.push(1).await;
-            conn.expect_ack(1).await;
-            assert_eq!(*hub.feed.state.borrow(), FeedState::Starting);
-            let probes = tokio::spawn(async move {
-                while conn.answer_or_close().await {}
-            });
-            hub.expect_state(FeedState::Up).await;
-            assert!(bound_at.elapsed() >= timing.ack_wait, "{answer}");
-            drop(hub);
-            probes.await.unwrap();
-        }
-        let mut hub = Supervised::start("raced", port, Some(&issued_jwt(ENV).0));
-        let _conn = HubConn::accept_with(&listener, |reset| {
-            wal_delivery(1, 1) + &reset.answer(pending)
-        })
-        .await;
+        let (_, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        let mut hub = Supervised::start_with("announced", port, Some(grant), timing);
+        let announced =
+            |reset: &Reset| reset.answer(r#"{"delivered":{"consumer_seq":1},"num_ack_pending":1,"reset_seq":1}"#);
+        let mut lost = HubConn::accept_with(&listener, announced).await;
+        let probes = tokio::spawn(async move { while lost.answer_or_close().await {} });
+        hub.expect_state(FeedState::Down).await;
+        probes.await.unwrap();
+        hub.feed.state.mark_unchanged();
+        let mut conn = HubConn::accept_with(&listener, announced).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!hub.feed.state.has_changed().unwrap(), "the feed read up too early");
+        conn.push(1).await;
+        conn.expect_ack(1).await;
         hub.expect_state(FeedState::Up).await;
     }
 
-    /// nats-server 2.15.3 refuses a sequence for a `last_per_subject`
-    /// consumer; the KV bind then resumes without one.
+    /// A KV reset that does not start at the first entry would leave a gap
+    /// nobody sees, and a consumer that was not reset may keep entries for
+    /// a dead connection. Neither is bound: no second request without the
+    /// sequence, no feed, and the error names the refusal.
     #[tokio::test]
-    async fn a_refused_reset_sequence_is_left_out() {
+    async fn a_refused_reset_leaves_the_feed_down() {
+        for refusal in ["invalid reset: not allowed", "consumer already exists"] {
+            let (listener, port) = local_hub().await;
+            let (bundle, mut grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+            grant.consumers.push(format!("data-source-{ENV}-edge0001"));
+            let server = tokio::spawn(async move {
+                let mut asked = Vec::new();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut conn = HubConn::over(stream);
+                conn.write("INFO {\"server_id\":\"NTEST\",\"nonce\":\"QUJDREVGR0hJSg\"}\r\n").await;
+                while let Some(reset) = conn.next_reset().await {
+                    asked.push(reset.seq);
+                    let answer = match reset.seq {
+                        Some(_) => reset.answer(&format!(
+                            r#"{{"error":{{"code":400,"err_code":10204,"description":"{refusal}"}},"reset_seq":0}}"#
+                        )),
+                        None => reset.accepted(),
+                    };
+                    conn.write(&answer).await;
+                }
+                asked
+            });
+            let Err(error) = HubChangeSource::connect(&bundle, Some(&grant)).await else {
+                panic!("a KV plane that was not reset is no feed")
+            };
+            let error = error.to_string();
+            assert!(
+                error.contains(refusal) && error.contains("KV_POLICY_DATA") && error.contains("first entry"),
+                "{error}"
+            );
+            assert_eq!(server.await.unwrap(), vec![None, Some(1)]);
+        }
+    }
+
+    /// The consumers of the live hub acknowledge by flow control: the
+    /// answer to the request names the last delivery that arrived, a
+    /// stalled consumer names its request in the heartbeat, and nothing
+    /// goes to the ack subjects.
+    #[tokio::test]
+    async fn a_flow_control_consumer_is_acknowledged_by_its_answers() {
         let (listener, port) = local_hub().await;
-        let (_, mut grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
-        grant.consumers.push(format!("data-source-{ENV}-edge0001"));
-        let mut hub = Supervised::start_with("no-seq", port, Some(grant), FAST);
-        let conn = HubConn::accept_with(&listener, |reset| match reset.seq {
-            Some(_) => reset.answer(
-                r#"{"error":{"code":400,"err_code":10204,"description":"invalid reset: not allowed"},"reset_seq":0}"#,
-            ),
-            None => reset.accepted(),
+        let mut hub = Supervised::start("fc-acks", port, Some(&issued_jwt(ENV).0));
+        let durable = format!("wal-source-{ENV}-edge0001");
+        let mut conn = HubConn::accept_with(&listener, |reset| {
+            reset.answer(r#"{"config":{"ack_policy":"flow_control"},"delivered":{"consumer_seq":0},"reset_seq":7}"#)
         })
         .await;
-        assert_eq!(conn.bind_seqs, vec![None, Some(1), None]);
         hub.expect_state(FeedState::Up).await;
+        let control = |reply: &str, headers: &str| {
+            format!("HMSG deliver.{ENV}.wal.edge0001 2 {reply}{0} {0}\r\n{headers}\r\n", headers.len())
+        };
+        let request = format!("$JS.FC.OPAL_WAL.{durable}.a1b2");
+        conn.write(&control(&format!("{request} "), "NATS/1.0 100 FlowControl Request\r\n\r\n")).await;
+        assert_eq!(conn.answer().await, format!("PUB {request} 0"), "nothing arrived yet");
+        assert_eq!(conn.line().await, "");
+        conn.write(&wal_delivery(40, 1)).await;
+        conn.write(&wal_delivery(42, 2)).await;
+        for frame in [
+            control(&format!("{request} "), "NATS/1.0 100 FlowControl Request\r\n\r\n"),
+            control(
+                "",
+                &format!("NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: 2\r\nNats-Consumer-Stalled: {request}\r\n\r\n"),
+            ),
+        ] {
+            conn.write(&frame).await;
+            let line = conn.answer().await;
+            assert!(line.starts_with(&format!("HPUB {request} ")), "{line}");
+            assert_eq!(conn.line().await, "NATS/1.0");
+            assert_eq!(conn.line().await, "Nats-Last-Consumer: 2");
+            assert_eq!(conn.line().await, "Nats-Last-Stream: 42");
+            assert_eq!(conn.line().await, "");
+            assert_eq!(conn.line().await, "");
+        }
+        assert_eq!(fetch_exactly(&hub.feed.source, 1, 2).await, vec![40, 42]);
     }
 
     /// A bind answer that is no `JetStream` document stays out of the
@@ -3067,7 +3168,7 @@ mod tests {
     #[tokio::test]
     async fn a_bad_bind_answer_is_neither_quoted_nor_allocated() {
         let refusal = consumer_bind_verdict(b"secret-token").unwrap_err();
-        assert!(!refusal.error.to_string().contains("secret"), "{}", refusal.error);
+        assert!(!refusal.contains("secret"), "{refusal}");
 
         let (listener, port) = local_hub().await;
         let (bundle, grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
@@ -3087,14 +3188,19 @@ mod tests {
 
     #[test]
     fn the_delivery_number_is_read_from_both_ack_shapes() {
-        for (ack, expected) in [
-            ("$JS.ACK.OPAL_WAL.d.1.7.3.99.0", Some(("d", 3))),
-            ("$JS.ACK.hub.HASH.OPAL_WAL.d.1.7.3.99.0", Some(("d", 3))),
-            ("$JS.ACK.hub.HASH.OPAL_WAL.d.1.7.3.99.0.token", Some(("d", 3))),
-            ("$JS.ACK.OPAL_WAL.d.1.7", None),
-            ("$JS.FC.OPAL_WAL.d.1.7.3.99", None),
+        for (ack, known) in [
+            ("$JS.ACK.OPAL_WAL.d.1.7.3.99.0", true),
+            ("$JS.ACK.hub.HASH.OPAL_WAL.d.1.7.3.99.0", true),
+            ("$JS.ACK.hub.HASH.OPAL_WAL.d.1.7.3.99.0.token", true),
+            ("$JS.ACK.OPAL_WAL.d.1.7", false),
+            ("$JS.FC.OPAL_WAL.d.1.7.3.99", false),
         ] {
-            assert_eq!(delivery_sequence(ack), expected, "{ack}");
+            let expected = known.then_some(Delivery {
+                consumer: "d",
+                stream_seq: 7,
+                number: 3,
+            });
+            assert_eq!(delivery_of(ack), expected, "{ack}");
         }
     }
 
@@ -3105,39 +3211,59 @@ mod tests {
         source.buffer_frame(&line, "", &payload);
     }
 
+    fn positions(window: &[ChangeTransaction]) -> Vec<u64> {
+        window.iter().map(|tx| tx.position).collect()
+    }
+
     /// An acknowledged entry below the asked position that was never
-    /// handed out still reaches the pipeline. It is offered again until
-    /// the pipeline moves past a window that carried it.
+    /// handed out still reaches the pipeline, several times: the asked
+    /// position does not tell a failed pass from a quiet stream.
     #[tokio::test]
     async fn an_unseen_entry_below_the_asked_position_is_handed_out() {
         let source = HubChangeSource::buffering(Vec::new());
-        let positions = |window: Vec<ChangeTransaction>| -> Vec<u64> {
-            window.iter().map(|tx| tx.position).collect()
-        };
         buffer_acked(&source, 1);
         buffer_acked(&source, 3);
-        assert_eq!(positions(source.fetch(1, 10).await.unwrap()), vec![1, 3]);
+        assert_eq!(positions(&source.fetch(1, 10).await.unwrap()), vec![1, 3]);
         // Redelivered while the pipeline settles it: nothing new.
         buffer_acked(&source, 3);
         assert_eq!(source.fetch(4, 10).await.unwrap(), Vec::new());
         buffer_acked(&source, 2);
-        assert_eq!(positions(source.fetch(4, 10).await.unwrap()), vec![2]);
-        // The same position asked again may be a failed pass or a quiet
-        // stream: the entry comes again, after a pause.
+        for _ in 0..=LATE_PAUSES.len() {
+            assert_eq!(positions(&source.fetch(4, 10).await.unwrap()), vec![2]);
+            assert_eq!(source.fetch(4, 10).await.unwrap(), Vec::new(), "not before the pause is over");
+            for late in &mut source.lock().late {
+                late.due = Instant::now();
+            }
+        }
         assert_eq!(source.fetch(4, 10).await.unwrap(), Vec::new());
-        tokio::time::sleep(LATE_RETRY_FLOOR).await;
-        assert_eq!(positions(source.fetch(4, 10).await.unwrap()), vec![2]);
-        // Never a full window of late entries alone: the pipeline would
-        // read on from behind them.
-        buffer_acked(&source, 1);
-        source.lock().late[0].due = Instant::now();
-        assert_eq!(positions(source.fetch(4, 2).await.unwrap()).len(), 1);
-        buffer_acked(&source, 4);
-        assert_eq!(positions(source.fetch(4, 10).await.unwrap()), vec![1, 2, 4]);
-        assert_eq!(positions(source.fetch(4, 10).await.unwrap()), vec![1, 2, 4]);
-        assert_eq!(source.fetch(5, 10).await.unwrap(), Vec::new());
-        assert!(source.lock().late.is_empty(), "position 5 proves the window settled");
-        assert!(source.lock().owed.is_empty());
+        assert!(source.lock().late.is_empty() && source.lock().owed.is_empty());
+    }
+
+    /// A revoke that arrives while hundreds of entries below the position
+    /// wait is in the very next window. A steady stream of changes does
+    /// not starve the late entries either.
+    #[tokio::test]
+    async fn new_entries_go_before_late_ones() {
+        let source = HubChangeSource::buffering(Vec::new());
+        for position in 1..=90 {
+            buffer_acked(&source, position);
+        }
+        let first = positions(&source.fetch(100, 256).await.unwrap());
+        assert_eq!(first, vec![1, 2, 3, 4], "a few at a time, so a new entry waits for few");
+        buffer_acked(&source, 100);
+        assert_eq!(positions(&source.fetch(100, 256).await.unwrap()), vec![100]);
+        for late in &mut source.lock().late {
+            late.due = Instant::now().checked_sub(LATE_PATIENCE).unwrap();
+        }
+        let mut served = Vec::new();
+        for position in 101..=104 {
+            buffer_acked(&source, position);
+            served.push(positions(&source.fetch(101, 256).await.unwrap()));
+        }
+        assert_eq!(served[0], vec![5, 6, 7, 8], "overdue, and never offered before");
+        assert_eq!(served[1], vec![101, 102]);
+        assert_eq!(served[2], vec![9, 10, 11, 12]);
+        assert_eq!(served[3], vec![101, 102, 103, 104]);
     }
 
     /// A store with the convergent merge that fails its first pass over
@@ -3190,7 +3316,7 @@ mod tests {
         buffer_acked(&source, 2);
         *store.fail_once.lock().unwrap() = Some(2);
         assert!(ingestor.catch_up_once().await.is_err());
-        tokio::time::sleep(LATE_RETRY_FLOOR).await;
+        source.lock().late[0].due = Instant::now();
         ingestor.catch_up_once().await.unwrap();
         assert_eq!(*store.settled.lock().unwrap(), vec![1, 3, 2]);
     }
@@ -3347,26 +3473,30 @@ mod tests {
     /// The half-open loss against a real server, whose pings (every two
     /// minutes) keep the dead connection subscribed for the whole test.
     /// What was published into it arrives after the reconnect and not
-    /// after the ack wait of ten minutes, for a KV consumer that takes a
-    /// reset sequence and for one that refuses it.
+    /// after the ack wait of ten minutes, for consumers that take each
+    /// ack of its own and for the configuration of the live hub, which
+    /// acknowledges by flow control and never sends an entry again by
+    /// itself. There a backlog past `max_ack_pending` must arrive whole.
     #[tokio::test]
     #[ignore = "needs a nats-server binary (measured with 2.15.3); run explicitly with --ignored"]
     async fn a_real_server_redelivers_past_a_half_open_connection() {
-        for kv_policy in ["all", "last_per_subject"] {
-            half_open_loss_on_a_real_server(kv_policy).await;
+        for ack_policy in ["explicit", "flow_control"] {
+            half_open_loss_on_a_real_server(ack_policy).await;
         }
     }
 
-    async fn half_open_loss_on_a_real_server(kv_policy: &str) {
-        struct Server(std::process::Child, PathBuf);
-        impl Drop for Server {
-            fn drop(&mut self) {
-                self.0.kill().ok();
-                self.0.wait().ok();
-                std::fs::remove_dir_all(&self.1).ok();
-            }
+    /// A nats-server with an empty store; dropping it ends the process.
+    struct Server(std::process::Child, PathBuf);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+            std::fs::remove_dir_all(&self.1).ok();
         }
-        let dir = std::env::temp_dir().join(format!("hub-feed-nats-{kv_policy}-{}", std::process::id()));
+    }
+
+    async fn local_nats_server(name: &str) -> (Server, u16) {
+        let dir = std::env::temp_dir().join(format!("hub-feed-nats-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (free, port) = local_hub().await;
         drop(free);
@@ -3385,12 +3515,17 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("a nats-server binary is on the PATH");
-        let _server = Server(child, dir.clone());
+        let server = Server(child, dir.clone());
         let deadline = Instant::now() + STEP;
         while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
             assert!(Instant::now() < deadline, "the nats-server never listened");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        (server, port)
+    }
+
+    async fn half_open_loss_on_a_real_server(ack_policy: &str) {
+        let (_server, port) = local_nats_server(ack_policy).await;
         let wal = format!("wal-source-{ENV}-edge0001");
         let data = format!("data-source-{ENV}-edge0001");
         for (stream, subjects, extra) in [
@@ -3401,13 +3536,11 @@ mod tests {
             let answer = nats(port, publish(&format!("$JS.API.STREAM.CREATE.{stream}"), &body)).await;
             assert!(!answer.contains("\"error\""), "{answer}");
         }
-        for (stream, durable, segment, policy) in [
-            ("OPAL_WAL", &wal, "wal", "all"),
-            ("KV_POLICY_DATA", &data, "data", kv_policy),
-        ] {
+        let ack_wait = if ack_policy == "explicit" { r#","ack_wait":600000000000"# } else { "" };
+        for (stream, durable, segment) in [("OPAL_WAL", &wal, "wal"), ("KV_POLICY_DATA", &data, "data")] {
             let filter = if segment == "wal" { "opal.wal.>".to_string() } else { format!("$KV.POLICY_DATA.{ENV}.>") };
             let body = format!(
-                r#"{{"stream_name":"{stream}","config":{{"durable_name":"{durable}","deliver_subject":"deliver.{ENV}.{segment}.edge0001","deliver_policy":"{policy}","filter_subject":"{filter}","ack_policy":"explicit","ack_wait":600000000000,"max_ack_pending":1024,"flow_control":true,"idle_heartbeat":500000000}}}}"#
+                r#"{{"stream_name":"{stream}","config":{{"durable_name":"{durable}","deliver_subject":"deliver.{ENV}.{segment}.edge0001","deliver_policy":"all","filter_subject":"{filter}","ack_policy":"{ack_policy}"{ack_wait},"max_ack_pending":1000,"flow_control":true,"idle_heartbeat":1000000000}}}}"#
             );
             let answer = nats(port, publish(&format!("$JS.API.CONSUMER.DURABLE.CREATE.{stream}.{durable}"), &body)).await;
             assert!(!answer.contains("\"error\""), "{answer}");
@@ -3427,7 +3560,7 @@ mod tests {
         };
         let (_, mut grant) = issued_bundle(ENV, proxy, &issued_jwt(ENV).0);
         grant.consumers.push(data.clone());
-        let mut hub = Supervised::start_with(&format!("real-{kv_policy}"), proxy, Some(grant), timing);
+        let mut hub = Supervised::start_with(&format!("real-{ack_policy}"), proxy, Some(grant), timing);
         let view = KvSourceView::new(Arc::clone(&hub.feed.source));
         hub.expect_state(FeedState::Up).await;
         assert_eq!(fetch_exactly(&hub.feed.source, 1, 1).await, vec![1]);
@@ -3441,16 +3574,38 @@ mod tests {
         hub.expect_state(FeedState::Down).await;
         hub.expect_state(FeedState::Up).await;
         nats(port, change(3)).await;
-        assert_eq!(fetch_exactly(&hub.feed.source, 2, 2).await, vec![2, 3], "{kv_policy}");
+        assert_eq!(fetch_exactly(&hub.feed.source, 2, 2).await, vec![2, 3], "{ack_policy}");
         let revoked = view.fetch(1, 10).await.unwrap();
-        assert_eq!(revoked.len(), 1, "{kv_policy}: the revoke arrives with the reconnect");
+        assert_eq!(revoked.len(), 1, "{ack_policy}: the revoke arrives with the reconnect");
         assert_ne!(value(&revoked), value(&granted));
         // Heartbeats and flow control do not disturb the count.
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(*hub.feed.state.borrow(), FeedState::Up);
+        // More than twice what the hub sends without an ack.
+        for chunk in (4..2504u64).collect::<Vec<_>>().chunks(500) {
+            nats(port, chunk.iter().map(|position| change(*position)).collect()).await;
+        }
+        let deadline = Instant::now() + STEP;
+        let mut from = 4;
+        while from < 2504 {
+            assert!(Instant::now() < deadline, "{ack_policy}: the feed stopped at {from}");
+            let window = hub.feed.source.fetch(from, 256).await.unwrap();
+            if let Some(last) = window.last() {
+                assert_eq!(window[0].position, from);
+                from = last.position + 1;
+            } else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         for (stream, durable) in [("OPAL_WAL", &wal), ("KV_POLICY_DATA", &data)] {
-            let info = nats(port, publish(&format!("$JS.API.CONSUMER.INFO.{stream}.{durable}"), "")).await;
-            assert!(info.contains("\"num_ack_pending\":0"), "{info}");
+            let deadline = Instant::now() + STEP;
+            loop {
+                let info = nats(port, publish(&format!("$JS.API.CONSUMER.INFO.{stream}.{durable}"), "")).await;
+                if info.contains("\"num_ack_pending\":0") {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "{ack_policy}: {info}");
+            }
         }
     }
 
