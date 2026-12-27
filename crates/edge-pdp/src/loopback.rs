@@ -7,17 +7,14 @@
 //! `query_loopback` and `bundle_server` gate readiness beside the rest
 //! (CONTRACT §6).
 
-use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Bytes;
 use edge_config::Config;
 use edge_health::{Component, ComponentStatus, HealthState};
 use edge_query::store::StoreSource;
-use edge_query::{bundle_router, query_router, BundleSource};
+use edge_query::{bundle_router, query_router_with_timeout, BundleHolder, BundleSource};
 use edge_store::EdgeStore;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -27,30 +24,6 @@ use tokio::task::JoinHandle;
 /// answers on the close path, matching the health server's close budget.
 const CLOSE_BUDGET: Duration = Duration::from_secs(5);
 
-/// The bundle source the binary serves while the policy plane has
-/// delivered no bundle: the loopback answers 404 "no bundle assembled"
-/// and OPA keeps the policy it already holds. The bundle is a static
-/// asset from the wiring's point of view (ARCH-BLUEPRINT §3: OPA fetches
-/// the bundle the loopback serves); when the sync path lands, its cold
-/// start carries the Rego bundle (CONTRACT §8) and this wiring becomes
-/// the holder the assembled bytes are published into.
-struct BundlePending;
-
-impl BundleSource for BundlePending {
-    /// The desugared form the `#[async_trait]` macro emits — kept in
-    /// expanded shape so the macro's crate stays out of the binary's
-    /// dependency set for this one constant method.
-    fn current_bundle<'life0, 'async_trait>(
-        &'life0 self,
-    ) -> Pin<Box<dyn Future<Output = Option<Bytes>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move { None })
-    }
-}
-
 /// The two loopback servers of the request path behind OPA, with the
 /// close signal and tasks the shutdown order drives.
 pub struct LoopbackHandles {
@@ -58,6 +31,11 @@ pub struct LoopbackHandles {
     /// that assert the loopback-only binding.
     pub query_addr: SocketAddr,
     pub bundle_addr: SocketAddr,
+    /// The holder the policy plane publishes the assembled bundle into:
+    /// `publish` makes it current and answers the waiting long polls of
+    /// OPA. Until the first publish the bundle loopback answers 404 "no
+    /// bundle assembled", and OPA keeps the policy it already holds.
+    pub bundles: Arc<BundleHolder>,
     close_tx: watch::Sender<bool>,
     query_task: JoinHandle<()>,
     bundle_task: JoinHandle<()>,
@@ -71,6 +49,8 @@ impl LoopbackHandles {
     /// through their sources and must not outlive it.
     pub async fn close(&mut self) {
         let _ = self.close_tx.send(true);
+        // A held long poll is an unfinished answer to the server.
+        self.bundles.close();
         for task in [&mut self.query_task, &mut self.bundle_task] {
             if tokio::time::timeout(CLOSE_BUDGET, &mut *task).await.is_err() {
                 task.abort();
@@ -105,10 +85,15 @@ pub async fn boot(
     let (close_tx, mut query_close_rx) = watch::channel(false);
     let mut bundle_close_rx = close_tx.subscribe();
 
-    let query_router = query_router(
+    // A request that names no deadline runs under the one of a data query
+    // (CONTRACT §5.3).
+    let query_router = query_router_with_timeout(
         config.inventory.query_loopback_token.clone(),
         Arc::new(StoreSource::new(store)),
+        config.behavior.query_timeout,
     );
+    let bundles = Arc::new(BundleHolder::default());
+    let bundle_router = bundle_router(Arc::clone(&bundles) as Arc<dyn BundleSource>);
     let query_health = Arc::clone(state);
     let query_task = tokio::spawn(async move {
         if let Err(err) = axum::serve(query_listener, query_router)
@@ -124,7 +109,7 @@ pub async fn boot(
 
     let bundle_health = Arc::clone(state);
     let bundle_task = tokio::spawn(async move {
-        if let Err(err) = axum::serve(bundle_listener, bundle_router(Arc::new(BundlePending)))
+        if let Err(err) = axum::serve(bundle_listener, bundle_router)
             .with_graceful_shutdown(async move {
                 let _ = bundle_close_rx.changed().await;
             })
@@ -140,6 +125,7 @@ pub async fn boot(
     Ok(LoopbackHandles {
         query_addr,
         bundle_addr,
+        bundles,
         close_tx,
         query_task,
         bundle_task,
@@ -214,8 +200,14 @@ mod tests {
     /// drawn ports; a bind collision with another process re-draws both
     /// ports instead of failing the test on shared-machine noise.
     async fn booted(vars: &[(&str, &str)]) -> (Arc<HealthState>, LoopbackHandles) {
+        booted_over(vars, Arc::new(EdgeStore::open_in_memory().await.unwrap())).await
+    }
+
+    async fn booted_over(
+        vars: &[(&str, &str)],
+        store: Arc<EdgeStore>,
+    ) -> (Arc<HealthState>, LoopbackHandles) {
         let state = Arc::new(HealthState::new(None));
-        let store = Arc::new(EdgeStore::open_in_memory().await.unwrap());
         for _ in 0..50 {
             let query_port = free_port().to_string();
             let bundle_port = free_port().to_string();
@@ -232,7 +224,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_pending_bundle_source_serves_nothing_yet() {
-        let source = BundlePending;
+        let source = BundleHolder::default();
         assert_eq!(source.current_bundle().await, None);
     }
 
@@ -279,6 +271,68 @@ mod tests {
         handles.close().await;
     }
 
+    /// A request without a deadline runs under the configured one: a
+    /// graph that takes much longer to read is given up in time, and is
+    /// read to the end once the configuration allows it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_configured_timeout_bounds_a_request_that_names_none() {
+        use edge_store::relations::{RelationEndpoint, RelationKind, RelationSettlement};
+        use edge_store::{FactKind, FactSettlement};
+        let _ports = PORT_LIFECYCLE.lock().await;
+        let store = Arc::new(EdgeStore::open_in_memory().await.unwrap());
+        let parts = |id: &[&str]| id.iter().map(|part| (*part).to_string()).collect::<Vec<_>>();
+        let tx = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let keys: Vec<String> = (0..12).map(|n| n.to_string()).collect();
+        let mut facts = vec![(FactKind::Actor, parts(&["a"]))];
+        let mut edges = Vec::new();
+        for (n, key) in keys.iter().enumerate() {
+            let target = RelationEndpoint::new("instance", &["doc", key]);
+            facts.push((FactKind::Instance, target.id.clone()));
+            let (kind, source) = match n.checked_sub(1) {
+                None => (RelationKind::Assigned, RelationEndpoint::new("actor", &["a"])),
+                Some(above) => (
+                    RelationKind::Related,
+                    RelationEndpoint::new("instance", &["doc", &keys[above]]),
+                ),
+            };
+            edges.push((kind, source, target));
+        }
+        for (kind, id) in facts {
+            let last_tx_ulid = tx.to_string();
+            let fact = FactSettlement { kind, id, last_changed_ns: 1, last_tx_ulid, attributes: None };
+            store.set_fact(&fact).await.unwrap();
+        }
+        for (kind, source, target) in edges {
+            let edge = RelationSettlement {
+                kind,
+                edge_id: [source.id.clone(), target.id.clone()].concat(),
+                key: "parent".to_string(),
+                source,
+                target,
+                last_changed_ns: 1,
+                last_tx_ulid: tx.to_string(),
+            };
+            store.set_relation(&edge).await.unwrap();
+        }
+        for (millis, want) in [("1", 504), ("30000", 200)] {
+            let vars = [
+                ("EDGE_QUERY_LOOPBACK_TOKEN", "loopback-token"),
+                ("QUERY_DEFAULT_TIMEOUT_MS", millis),
+            ];
+            let (_state, mut handles) = booted_over(&vars, Arc::clone(&store)).await;
+            let (status, body) = call(
+                handles.query_addr.port(),
+                "GET",
+                "/v1/actors/__user:a/triples?env_id=e",
+                Some("Bearer loopback-token"),
+                "",
+            )
+            .await;
+            assert_eq!(status, want, "{millis} ms: {body}");
+            handles.close().await;
+        }
+    }
+
     #[tokio::test]
     async fn the_bundle_loopback_answers_until_a_bundle_is_published() {
         let _ports = PORT_LIFECYCLE.lock().await;
@@ -286,7 +340,38 @@ mod tests {
         let (status, body) = call(handles.bundle_addr.port(), "GET", "/bundle", None, "").await;
         assert_eq!(status, 404);
         assert_eq!(body, "no bundle assembled");
+        handles.bundles.publish("bundle-bytes");
+        let (status, body) = call(handles.bundle_addr.port(), "GET", "/bundle", None, "").await;
+        assert_eq!((status, body.as_str()), (200, "bundle-bytes"));
         handles.close().await;
+    }
+
+    #[tokio::test]
+    async fn the_health_route_needs_no_bearer() {
+        let _ports = PORT_LIFECYCLE.lock().await;
+        let (_state, mut handles) = booted(&[("EDGE_QUERY_LOOPBACK_TOKEN", "loopback-token")]).await;
+        let (status, _) = call(handles.query_addr.port(), "GET", "/health", None, "").await;
+        assert_eq!(status, 200);
+        handles.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_open_long_poll_does_not_hold_up_the_close() {
+        let _ports = PORT_LIFECYCLE.lock().await;
+        let (_state, mut handles) = booted(&[]).await;
+        let etag = handles.bundles.publish("bundle-bytes");
+        let mut poll = tokio::net::TcpStream::connect(handles.bundle_addr).await.unwrap();
+        let request = format!(
+            "GET /bundle HTTP/1.1\r\nHost: x\r\nIf-None-Match: {etag}\r\nPrefer: wait=60\r\n\r\n"
+        );
+        poll.write_all(request.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        handles.close().await;
+        assert!(started.elapsed() < CLOSE_BUDGET / 2);
+        let mut answer = String::new();
+        poll.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.starts_with("HTTP/1.1 304"), "{answer}");
     }
 
     #[tokio::test]

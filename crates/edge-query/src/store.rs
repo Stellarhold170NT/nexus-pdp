@@ -12,32 +12,36 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
-use edge_store::relations::RelationEndpoint;
 use edge_store::{EdgeStore, FactKind};
+use serde_json::Value;
 
-use crate::QuerySource;
+use crate::triples::{self, GraphReads, ReadError, TENANT_TYPE, USER_TYPE};
+use crate::wire::{PathId, TriplesQuery};
+use crate::{ambiguous, timed_out, too_large, Limits, QuerySource, ABAC_TIMEOUT};
 
-/// The table prefix of the tenant instance rows: tenants are instances
-/// whose record id starts with this part, the shape the reference's
-/// traversal queries resolve tenant membership against.
-const TENANT_TYPE: &str = "__tenant";
-
-/// The depth the related-instance walk reaches before it stops: the
-/// bound the reference's graph queries declare for the same walk.
-const RELATED_WALK_DEPTH: usize = 256;
+const TWO_RECORDS: &str = "the id matches two records once it is in a URL";
 
 /// The query source that reads the embedded database. Clone-cheap: the
 /// store sits behind one `Arc`.
 #[derive(Clone)]
 pub struct StoreSource {
     store: Arc<EdgeStore>,
+    /// The same store as the triples read it.
+    graph: Arc<dyn GraphReads>,
 }
 
 impl StoreSource {
     /// One source over one store.
     #[must_use]
     pub fn new(store: Arc<EdgeStore>) -> Self {
-        Self { store }
+        let graph = Arc::clone(&store) as Arc<dyn GraphReads>;
+        Self { store, graph }
+    }
+
+    /// A source whose triples come from another graph than the store.
+    #[cfg(test)]
+    pub(crate) fn over(store: Arc<EdgeStore>, graph: Arc<dyn GraphReads>) -> Self {
+        Self { store, graph }
     }
 
     /// The ABAC evaluation: attribute facts read straight from the store.
@@ -48,7 +52,7 @@ impl StoreSource {
     /// loopback settles its path with the differential run; the
     /// manifest-driven statements of the reference join when the bundle
     /// plane lands.
-    async fn evaluate(&self, body: Bytes) -> Response {
+    async fn evaluate(&self, body: Bytes, limits: Limits) -> Response {
         let Ok(request) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return bad_request("the request body is not valid JSON");
         };
@@ -73,6 +77,9 @@ impl StoreSource {
             }
             if resource_type.is_none() && filter.is_none() {
                 return bad_request("a request carries no type and no attribute filter");
+            }
+            if limits.check().is_err() {
+                return timed_out(ABAC_TIMEOUT);
             }
             let rows = match self.store.live_facts(FactKind::Instance).await {
                 Ok(rows) => rows,
@@ -101,168 +108,73 @@ impl StoreSource {
         Json(serde_json::json!({ "answers": answers })).into_response()
     }
 
-    /// The related-instance walk from one instance endpoint: the live
-    /// instances reachable through outgoing related edges, the start
-    /// included, breadth-first with a sorted expansion. Errors surface
-    /// as their text; the caller answers them as store failures.
-    async fn walk_related(&self, start: &[String]) -> Result<Vec<String>, String> {
-        let mut path = vec![colon_joined(start)];
-        let mut seen: Vec<Vec<String>> = vec![start.to_vec()];
-        let mut frontier: Vec<Vec<String>> = vec![start.to_vec()];
-        for _ in 0..RELATED_WALK_DEPTH {
-            let mut next: Vec<Vec<String>> = Vec::new();
-            for parts in &frontier {
-                let endpoint = RelationEndpoint {
-                    kind: "instance".to_string(),
-                    id: parts.clone(),
-                };
-                let edges = self
-                    .store
-                    .related_touching(&endpoint)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                for triple in edges {
-                    if triple.source != *parts {
-                        continue;
-                    }
-                    if !seen.contains(&triple.target) {
-                        seen.push(triple.target.clone());
-                        next.push(triple.target);
-                    }
-                }
-            }
-            next.sort();
-            path.extend(next.iter().map(|parts| colon_joined(parts)));
-            if next.is_empty() {
-                break;
-            }
-            frontier = next;
+    /// Whether the request line may mean a stored record other than the
+    /// one it decodes to: the plug-in writes an id that contains a percent
+    /// sequence and the id with the character itself the same way. With a
+    /// record under the first, live or deleted, the request is refused.
+    /// The ids that contain only a part of the sequences are not looked
+    /// for, see [`crate::wire`].
+    async fn ambiguous(
+        &self,
+        kind: FactKind,
+        literal: Option<Vec<String>>,
+    ) -> Result<bool, ReadError> {
+        match literal {
+            Some(id) => self
+                .graph
+                .alive(kind, &id)
+                .await
+                .map(|row| row.is_some())
+                .map_err(ReadError::Store),
+            None => Ok(false),
         }
-        Ok(path)
     }
 }
 
 #[async_trait]
 impl QuerySource for StoreSource {
-    async fn abac_evaluate(&self, body: Bytes) -> Response {
-        self.evaluate(body).await
+    async fn abac_evaluate(&self, body: Bytes, limits: Limits) -> Response {
+        self.evaluate(body, limits).await
     }
 
-    async fn abac_evaluate_bulk(&self, body: Bytes) -> Response {
-        self.evaluate(body).await
+    async fn abac_evaluate_bulk(&self, body: Bytes, limits: Limits) -> Response {
+        self.evaluate(body, limits).await
     }
 
-    async fn actor_triples(&self, actor_id: String) -> Response {
-        let actor_id = actor_id.trim().to_string();
-        if actor_id.is_empty() {
-            return bad_request("actor id cannot be empty");
-        }
-        let actor_alive = match self
-            .store
-            .fact(FactKind::Actor, std::slice::from_ref(&actor_id))
-            .await
-        {
-            Ok(Some(row)) => !row.is_deleted,
-            Ok(None) => false,
-            Err(e) => return store_failed(&e.to_string()),
+    async fn actor_triples(&self, id: PathId, query: TriplesQuery, limits: Limits) -> Response {
+        let Some(actor) = actor_key(&id.id) else {
+            return bad_request("the actor id is not of the form __user:KEY");
         };
-        if !actor_alive {
-            return not_found("actor not found");
+        let literal = id.literal.as_deref().and_then(actor_key);
+        let literal = literal.map(|key| vec![key.to_string()]);
+        match self.ambiguous(FactKind::Actor, literal).await {
+            Ok(false) => {}
+            Ok(true) => return ambiguous(TWO_RECORDS),
+            Err(e) => return read_failed(e, limits),
         }
-        let assigned = match self.store.assigned_from(&actor_endpoint(&actor_id)).await {
-            Ok(assigned) => assigned,
-            Err(e) => return store_failed(&e.to_string()),
-        };
-        let mut assigned_ids: Vec<String> = Vec::new();
-        let mut instance_paths: Vec<Vec<String>> = Vec::new();
-        for triple in &assigned {
-            let target = colon_joined(&triple.target);
-            if assigned_ids.contains(&target) {
-                continue;
-            }
-            assigned_ids.push(target);
-            // The tenant assignments ride the same assigned table, but a
-            // tenant instance starts no related walk: the shape the
-            // reference's actor query declares.
-            if triple.target.first().map(String::as_str) == Some(TENANT_TYPE) {
-                continue;
-            }
-            match self.walk_related(&triple.target).await {
-                Ok(path) => instance_paths.push(path),
-                Err(e) => return store_failed(&e),
-            }
-        }
-        assigned_ids.sort();
-        instance_paths.sort();
-        Json(serde_json::json!({
-            "user_key": actor_id,
-            "assigned": assigned_ids,
-            "instances": instance_paths,
-        }))
-        .into_response()
+        answer(
+            triples::actor_triples(self.graph.as_ref(), actor, &query, limits).await,
+            limits,
+        )
     }
 
-    async fn instance_triples(&self, instance_id: String) -> Response {
-        let Some(parts) = instance_parts(&instance_id) else {
+    async fn instance_triples(&self, id: PathId, query: TriplesQuery, limits: Limits) -> Response {
+        let Some(parts) = instance_parts(&id.id) else {
             return bad_request("instance id cannot be parsed");
         };
-        let endpoint = RelationEndpoint {
-            kind: "instance".to_string(),
-            id: parts,
-        };
-        let instance_alive = match self.store.fact(FactKind::Instance, &endpoint.id).await {
-            Ok(Some(row)) => !row.is_deleted,
-            Ok(None) => false,
-            Err(e) => return store_failed(&e.to_string()),
-        };
-        if !instance_alive {
-            return not_found("instance not found");
+        let literal = id.literal.as_deref().and_then(instance_parts);
+        match self.ambiguous(FactKind::Instance, literal).await {
+            Ok(false) => {}
+            Ok(true) => return ambiguous(TWO_RECORDS),
+            Err(e) => return read_failed(e, limits),
         }
-        let assignments = match self.store.assigned_to(&endpoint).await {
-            Ok(assignments) => assignments,
-            Err(e) => return store_failed(&e.to_string()),
-        };
-        let related = match self.store.related_touching(&endpoint).await {
-            Ok(related) => related,
-            Err(e) => return store_failed(&e.to_string()),
-        };
-        let mut actor_ids: Vec<String> = Vec::new();
-        for triple in &assignments {
-            match self.store.fact(FactKind::Actor, &triple.source).await {
-                Ok(Some(row)) if !row.is_deleted => {
-                    actor_ids.push(colon_joined(&triple.source));
-                }
-                Ok(_) => {}
-                Err(e) => return store_failed(&e.to_string()),
-            }
-        }
-        actor_ids.sort();
-        actor_ids.dedup();
-        let mut relationships: Vec<serde_json::Value> = related
-            .iter()
-            .map(|triple| {
-                serde_json::json!({
-                    "key": triple.key,
-                    "source": colon_joined(&triple.source),
-                    "target": colon_joined(&triple.target),
-                })
-            })
-            .collect();
-        relationships.sort_by_key(serde_json::Value::to_string);
-        let path = match self.walk_related(&endpoint.id).await {
-            Ok(path) => path,
-            Err(e) => return store_failed(&e),
-        };
-        Json(serde_json::json!({
-            "instance_key": instance_id,
-            "paths": [path],
-            "assignments": actor_ids,
-            "relationships": relationships,
-        }))
-        .into_response()
+        answer(
+            triples::instance_triples(self.graph.as_ref(), &parts, &query, limits).await,
+            limits,
+        )
     }
 
-    async fn tenant_attributes(&self, body: Bytes) -> Response {
+    async fn tenant_attributes(&self, body: Bytes, limits: Limits) -> Response {
         let Ok(request) = serde_json::from_slice::<serde_json::Value>(&body) else {
             return bad_request("the request body is not valid JSON");
         };
@@ -280,6 +192,9 @@ impl QuerySource for StoreSource {
         }
         let mut pairs: Vec<serde_json::Value> = Vec::new();
         for key in &keys {
+            if limits.check().is_err() {
+                return timed_out(crate::TIMEOUT);
+            }
             match self
                 .store
                 .fact(FactKind::Instance, &[TENANT_TYPE.to_string(), key.clone()])
@@ -300,19 +215,16 @@ impl QuerySource for StoreSource {
     }
 }
 
-/// The endpoint of one actor fact: the path id is the one id part of the
-/// actor record, the identity the fact settlements carry.
-fn actor_endpoint(actor_id: &str) -> RelationEndpoint {
-    RelationEndpoint {
-        kind: "actor".to_string(),
-        id: vec![actor_id.to_string()],
-    }
+/// The actor key of a typed actor id, `__user:KEY`.
+fn actor_key(id: &str) -> Option<&str> {
+    let (kind, key) = id.split_once(':')?;
+    (kind == USER_TYPE && !key.is_empty()).then_some(key)
 }
 
-/// The id parts of one instance path id: colon-separated, every part
-/// non-empty. `None` when the id carries an empty part.
+/// The record id of one instance path id, `TYPE:KEY`. A type carries no
+/// colon, a key may. `None` when a part is empty.
 fn instance_parts(instance_id: &str) -> Option<Vec<String>> {
-    let parts: Vec<String> = instance_id.split(':').map(str::to_string).collect();
+    let parts: Vec<String> = instance_id.splitn(2, ':').map(str::to_string).collect();
     if parts.iter().any(String::is_empty) {
         return None;
     }
@@ -353,12 +265,19 @@ fn bad_request(message: &str) -> Response {
         .into_response()
 }
 
-fn not_found(message: &str) -> Response {
-    (
-        StatusCode::NOT_FOUND,
-        Json(serde_json::json!({ "message": message })),
-    )
-        .into_response()
+fn answer(triples: Result<Value, ReadError>, limits: Limits) -> Response {
+    match triples {
+        Ok(body) => Json(body).into_response(),
+        Err(e) => read_failed(e, limits),
+    }
+}
+
+fn read_failed(error: ReadError, limits: Limits) -> Response {
+    match error {
+        ReadError::Store(error) => store_failed(&error),
+        ReadError::Deadline => timed_out(crate::TIMEOUT),
+        ReadError::TooLarge => too_large(crate::TOO_LARGE, limits),
+    }
 }
 
 fn store_failed(error: &str) -> Response {
@@ -389,6 +308,19 @@ mod tests {
         assert_eq!(instance_parts("document:"), None);
         assert_eq!(instance_parts(":123"), None);
         assert_eq!(instance_parts(":"), None);
+        assert_eq!(
+            instance_parts("document:a:b"),
+            Some(vec!["document".to_string(), "a:b".to_string()])
+        );
+    }
+
+    #[test]
+    fn only_a_typed_actor_id_names_an_actor() {
+        assert_eq!(actor_key("__user:u1"), Some("u1"));
+        assert_eq!(actor_key("__user:user:u1"), Some("user:u1"));
+        assert_eq!(actor_key("u1"), None);
+        assert_eq!(actor_key("doc:u1"), None);
+        assert_eq!(actor_key("__user:"), None);
     }
 
     #[test]
