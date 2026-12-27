@@ -106,9 +106,15 @@ const PROTOCOL_UNAVAILABLE_STATUS: u16 = 503;
 /// they permit, as opposed to only ending the connection.
 pub(crate) fn rejects_credentials(detail: &str) -> bool {
     let detail = detail.to_ascii_lowercase();
-    ["authenti", "authoriz", "permissions violation", "expired", "revoked"]
-        .iter()
-        .any(|word| detail.contains(word))
+    [
+        "authenti",
+        "authoriz",
+        "permissions violation",
+        "expired",
+        "revoked",
+    ]
+    .iter()
+    .any(|word| detail.contains(word))
 }
 
 /// The refusal an `-ERR` with this detail ends the signup in.
@@ -2135,7 +2141,10 @@ mod tests {
         for (detail, expected) in [
             ("'Authorization Violation'", 401),
             ("'User Authentication Expired'", 401),
-            ("'Permissions Violation for Publish to \"opal.signup.x\"'", 401),
+            (
+                "'Permissions Violation for Publish to \"opal.signup.x\"'",
+                401,
+            ),
             ("'maximum connections exceeded'", 503),
             ("'Stale Connection'", 503),
         ] {

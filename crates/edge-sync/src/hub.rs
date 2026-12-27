@@ -583,7 +583,9 @@ async fn drive_pipeline(
                 .await
                 .unwrap_or(LeafLink::MonitorDown);
             // Without a feed the sources follow the link.
-            let sources = feed.as_ref().map_or_else(|| link_as_feed(&link), feed_state);
+            let sources = feed
+                .as_ref()
+                .map_or_else(|| link_as_feed(&link), feed_state);
             if matches!(phase, SignupPhase::Online) && sources != FeedState::Starting {
                 serving_volume = false;
             }
@@ -1163,7 +1165,9 @@ mod tests {
                     r#"{"leafnodes":0,"leafs":[]}"#
                 };
                 let _ = stream
-                    .write_all(format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}").as_bytes())
+                    .write_all(
+                        format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}").as_bytes(),
+                    )
                     .await;
             }
         });
@@ -1176,7 +1180,10 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let mut reader = tokio::io::BufReader::new(stream);
-                let _ = reader.get_mut().write_all(b"INFO {\"server_id\":\"NTEST\"}\r\n").await;
+                let _ = reader
+                    .get_mut()
+                    .write_all(b"INFO {\"server_id\":\"NTEST\"}\r\n")
+                    .await;
                 let mut line = String::new();
                 while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
                     if line.ends_with("PING\r\n") {
@@ -1199,7 +1206,11 @@ mod tests {
             HUB_COMPONENTS
                 .iter()
                 .map(|component| {
-                    reports.iter().rev().find(|(c, _)| c == component).map(|(_, status)| *status)
+                    reports
+                        .iter()
+                        .rev()
+                        .find(|(c, _)| c == component)
+                        .map(|(_, status)| *status)
                 })
                 .collect()
         }
@@ -1345,7 +1356,11 @@ mod tests {
             run_pipeline_with_feed(&linked, task_reporter.as_ref(), feed_rx).await
         });
         reporter.expect(Up, Up, Up).await;
-        serve_signups(tokio::net::TcpListener::bind(("127.0.0.1", hub_port)).await.unwrap());
+        serve_signups(
+            tokio::net::TcpListener::bind(("127.0.0.1", hub_port))
+                .await
+                .unwrap(),
+        );
         tokio::time::timeout(Duration::from_secs(8), grants.wait_for(Option::is_some))
             .await
             .expect("the offline serve signs up again")
@@ -1358,7 +1373,10 @@ mod tests {
         feed.send(FeedState::Up).unwrap();
         reporter.expect(Up, Up, Up).await;
         tokio::time::sleep(Duration::from_millis(60)).await;
-        assert_eq!(reporter.gates.lock().unwrap().last(), Some(&GateSet::Online));
+        assert_eq!(
+            reporter.gates.lock().unwrap().last(),
+            Some(&GateSet::Online)
+        );
         assert!(reporter.stops.lock().unwrap().is_empty());
         online.abort();
         let _ = online.await;
@@ -1383,21 +1401,21 @@ mod tests {
         }
     }
 
-    /// Waits until readiness reads `state`, then checks the verdict and
+    /// Waits until readiness reads `expected`, then checks the verdict and
     /// whether a stale episode runs.
     async fn expect_readiness(
         health: &edge_health::HealthState,
-        state: edge_health::HealthStateValue,
+        expected: edge_health::HealthStateValue,
         ready: bool,
         stale: bool,
     ) {
         let deadline = std::time::Instant::now() + Duration::from_secs(8);
-        while health.readiness().state != state
+        while health.readiness().state != expected
             || health.snapshot_stale_seconds().is_some() != stale
         {
             assert!(
                 std::time::Instant::now() < deadline,
-                "expected {state:?} (stale: {stale}), got {:?}",
+                "expected {expected:?} (stale: {stale}), got {:?}",
                 health.detail_report()
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1500,7 +1518,14 @@ mod tests {
             report_sources(feed, &mut held, &reporter);
         }
         let reports = reporter.reports.lock().unwrap();
-        let last = |component| reports.iter().rev().find(|(c, _)| *c == component).unwrap().1;
+        let last = |component| {
+            reports
+                .iter()
+                .rev()
+                .find(|(c, _)| *c == component)
+                .unwrap()
+                .1
+        };
         assert_eq!(last(Component::WalMirror), ComponentStatus::Up);
         assert_eq!(last(Component::PolicyDataSource), ComponentStatus::Up);
         assert_eq!(last(Component::PolicyFilesSource), ComponentStatus::Down);
