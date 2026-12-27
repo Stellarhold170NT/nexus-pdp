@@ -200,8 +200,14 @@ mod tests {
     /// drawn ports; a bind collision with another process re-draws both
     /// ports instead of failing the test on shared-machine noise.
     async fn booted(vars: &[(&str, &str)]) -> (Arc<HealthState>, LoopbackHandles) {
+        booted_over(vars, Arc::new(EdgeStore::open_in_memory().await.unwrap())).await
+    }
+
+    async fn booted_over(
+        vars: &[(&str, &str)],
+        store: Arc<EdgeStore>,
+    ) -> (Arc<HealthState>, LoopbackHandles) {
         let state = Arc::new(HealthState::new(None));
-        let store = Arc::new(EdgeStore::open_in_memory().await.unwrap());
         for _ in 0..50 {
             let query_port = free_port().to_string();
             let bundle_port = free_port().to_string();
@@ -263,6 +269,68 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body, "[]");
         handles.close().await;
+    }
+
+    /// A request without a deadline runs under the configured one: a
+    /// graph that takes much longer to read is given up in time, and is
+    /// read to the end once the configuration allows it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_configured_timeout_bounds_a_request_that_names_none() {
+        use edge_store::relations::{RelationEndpoint, RelationKind, RelationSettlement};
+        use edge_store::{FactKind, FactSettlement};
+        let _ports = PORT_LIFECYCLE.lock().await;
+        let store = Arc::new(EdgeStore::open_in_memory().await.unwrap());
+        let parts = |id: &[&str]| id.iter().map(|part| (*part).to_string()).collect::<Vec<_>>();
+        let tx = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let keys: Vec<String> = (0..12).map(|n| n.to_string()).collect();
+        let mut facts = vec![(FactKind::Actor, parts(&["a"]))];
+        let mut edges = Vec::new();
+        for (n, key) in keys.iter().enumerate() {
+            let target = RelationEndpoint::new("instance", &["doc", key]);
+            facts.push((FactKind::Instance, target.id.clone()));
+            let (kind, source) = match n.checked_sub(1) {
+                None => (RelationKind::Assigned, RelationEndpoint::new("actor", &["a"])),
+                Some(above) => (
+                    RelationKind::Related,
+                    RelationEndpoint::new("instance", &["doc", &keys[above]]),
+                ),
+            };
+            edges.push((kind, source, target));
+        }
+        for (kind, id) in facts {
+            let last_tx_ulid = tx.to_string();
+            let fact = FactSettlement { kind, id, last_changed_ns: 1, last_tx_ulid, attributes: None };
+            store.set_fact(&fact).await.unwrap();
+        }
+        for (kind, source, target) in edges {
+            let edge = RelationSettlement {
+                kind,
+                edge_id: [source.id.clone(), target.id.clone()].concat(),
+                key: "parent".to_string(),
+                source,
+                target,
+                last_changed_ns: 1,
+                last_tx_ulid: tx.to_string(),
+            };
+            store.set_relation(&edge).await.unwrap();
+        }
+        for (millis, want) in [("1", 504), ("30000", 200)] {
+            let vars = [
+                ("EDGE_QUERY_LOOPBACK_TOKEN", "loopback-token"),
+                ("QUERY_DEFAULT_TIMEOUT_MS", millis),
+            ];
+            let (_state, mut handles) = booted_over(&vars, Arc::clone(&store)).await;
+            let (status, body) = call(
+                handles.query_addr.port(),
+                "GET",
+                "/v1/actors/__user:a/triples?env_id=e",
+                Some("Bearer loopback-token"),
+                "",
+            )
+            .await;
+            assert_eq!(status, want, "{millis} ms: {body}");
+            handles.close().await;
+        }
     }
 
     #[tokio::test]

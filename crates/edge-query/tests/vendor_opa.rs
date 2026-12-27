@@ -34,7 +34,9 @@ default allow := false
 types := {
     "doc": {"derived_roles": {"viewer": {"conditions": "any_of", "rules": [
         {"related_resource": "folder", "related_role": "editor", "relation": "parent"}]}}},
-    "folder": {"derived_roles": {}},
+    "folder": {"derived_roles": {"editor": {"conditions": "any_of", "rules": [
+        {"related_resource": "__tenant", "related_role": "owner", "relation": "holds"}]}}},
+    "__tenant": {"derived_roles": {}},
 }
 opts := {"timeout": 20000}
 actor := concat("", ["__user:", input.user])
@@ -445,11 +447,14 @@ async fn an_id_reads_its_own_record_through_the_real_opa() {
         "a#b",
         "x/triples?y",
         "x/triples?tenants=t1",
+        "x/triples?tenants=t1#y",
+        "x/triples?env_id=e#y",
+        "x/triples?&#y",
         "a%zz",
         "p%20q",
         "a b%23c",
     ];
-    let victims = ["a", "x", "aA", "a#b c"];
+    let victims = ["a", "x", "aA", "a#b c", "big boss", "a b c"];
     for id in reached.iter().chain(&refused).chain(&victims) {
         facts.fact(FactKind::Actor, &[id]).await;
         facts.assign(id, id, &["__tenant", "t1"]).await;
@@ -468,13 +473,107 @@ async fn an_id_reads_its_own_record_through_the_real_opa() {
     }
     // `p q` arrives exactly like the stored `p%20q`: neither is answered.
     assert!(opa.all("p q", &[], &[], &[]).await.is_err());
-    // The one form no server can tell apart from another id, kept here so
-    // that a plug-in that fixes it is noticed. Keys that contain a `#`
-    // have to be refused before they reach the policy.
+    // The limit: these arrive byte for byte like the request for another
+    // id, and get its answer. A key that contains a `#` or a `%` has to be
+    // refused before it reaches the policy; a plug-in that escapes its ids
+    // fails this test and lifts the limit.
+    for (asked, answered) in [
+        ("x/triples#y", "x"),
+        ("x/triples?#y", "x"),
+        ("%62ig boss", "big boss"),
+        ("a%20b c", "a b c"),
+    ] {
+        let roles = opa.all(asked, &[], &[], &[]).await;
+        assert_eq!(
+            roles,
+            Ok(Some(json!({"__tenant:t1": [answered]}))),
+            "{asked}"
+        );
+    }
+    // With a record under the whole second reading of the same line, the
+    // request is refused.
+    facts.fact(FactKind::Actor, &["big%20boss"]).await;
+    assert!(opa.all("%62ig boss", &[], &[], &[]).await.is_err());
+    assert!(opa.all("big boss", &[], &[], &[]).await.is_err());
+}
+
+/// The users with a role on one instance, and the roles.
+async fn linked(opa: &Opa, kind: &str, key: &str) -> Value {
+    let users = opa.eval("linked", json!({"type": kind, "key": key})).await;
+    let users = users.unwrap().unwrap();
+    users
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(user, found)| {
+            let roles = found["roles"].as_object().unwrap().keys().cloned();
+            (user.clone(), roles.collect::<Value>())
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_in_the_tenant_leads_to_its_instances_through_the_real_opa() {
+    let Some(binary) = opa_binary() else { return };
+    let facts = Facts::open().await;
+    seed(&facts).await;
+    // `own` owns t1; the folder f1 above doc:1 takes its editors from the
+    // owners, and so do f2 (t2) and what is below it.
+    facts.fact(FactKind::Actor, &["own"]).await;
+    facts.assign("own", "owner", &["__tenant", "t1"]).await;
+    facts.fact(FactKind::Instance, &["folder", "f2"]).await;
+    facts
+        .relate(&["__tenant", "t2"], "holds", &["folder", "f2"])
+        .await;
+    facts
+        .relate(&["folder", "f2"], "parent", &["doc", "2"])
+        .await;
+    // Edges out of t1: to a document of t2, to one without a tenant that
+    // leads on to t2, and to t2 itself.
+    facts.fact(FactKind::Instance, &["doc", "3"]).await;
+    facts
+        .relate(&["folder", "f1"], "parent", &["doc", "2"])
+        .await;
+    facts
+        .relate(&["folder", "f1"], "parent", &["doc", "3"])
+        .await;
+    facts
+        .relate(&["doc", "3"], "parent", &["folder", "f2"])
+        .await;
+    facts
+        .relate(&["__tenant", "t1"], "holds", &["__tenant", "t2"])
+        .await;
+    let opa = started(&binary, &facts).await;
+
+    // user_roles.
+    assert!(opa.allow("own", "t1", "doc:1").await);
+    for elsewhere in ["doc:2", "doc:3", "folder:f2"] {
+        assert!(!opa.allow("own", "t2", elsewhere).await, "{elsewhere}");
+    }
+    // all_user_roles.
     assert_eq!(
-        opa.all("x/triples#y", &[], &[], &[]).await,
-        opa.all("x", &[], &[], &[]).await
+        opa.all("own", &[], &[], &[]).await,
+        Ok(Some(json!({
+            "__tenant:t1": ["owner"], "doc:1@t1": ["viewer"], "folder:f1@t1": ["editor"]
+        })))
     );
+    assert_eq!(
+        opa.all("own", &["t1"], &["doc"], &["doc:1"]).await,
+        Ok(Some(json!({"doc:1@t1": ["viewer"]})))
+    );
+    assert_eq!(opa.all("own", &["t2"], &[], &[]).await, Ok(Some(json!({}))));
+    // linked_users.
+    let users = linked(&opa, "doc", "1").await;
+    assert!(users["__user:own"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("viewer")));
+    assert!(!linked(&opa, "doc", "2").await.to_string().contains("own"));
+    assert_eq!(linked(&opa, "doc", "3").await, json!({}));
+
+    facts.revoke("own", "owner", &["__tenant", "t1"]).await;
+    assert!(!opa.allow("own", "t1", "doc:1").await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

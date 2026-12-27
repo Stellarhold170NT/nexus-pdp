@@ -17,20 +17,31 @@ use serde_json::Value;
 
 use crate::triples::{self, GraphReads, ReadError, TENANT_TYPE, USER_TYPE};
 use crate::wire::{PathId, TriplesQuery};
-use crate::{timed_out, too_large, Limits, QuerySource, ABAC_TIMEOUT};
+use crate::{ambiguous, timed_out, too_large, Limits, QuerySource, ABAC_TIMEOUT};
+
+const TWO_RECORDS: &str = "the id matches two records once it is in a URL";
 
 /// The query source that reads the embedded database. Clone-cheap: the
 /// store sits behind one `Arc`.
 #[derive(Clone)]
 pub struct StoreSource {
     store: Arc<EdgeStore>,
+    /// The same store as the triples read it.
+    graph: Arc<dyn GraphReads>,
 }
 
 impl StoreSource {
     /// One source over one store.
     #[must_use]
     pub fn new(store: Arc<EdgeStore>) -> Self {
-        Self { store }
+        let graph = Arc::clone(&store) as Arc<dyn GraphReads>;
+        Self { store, graph }
+    }
+
+    /// A source whose triples come from another graph than the store.
+    #[cfg(test)]
+    pub(crate) fn over(store: Arc<EdgeStore>, graph: Arc<dyn GraphReads>) -> Self {
+        Self { store, graph }
     }
 
     /// The ABAC evaluation: attribute facts read straight from the store.
@@ -101,13 +112,17 @@ impl StoreSource {
     /// one it decodes to: the plug-in writes an id that contains a percent
     /// sequence and the id with the character itself the same way. With a
     /// record under the first, live or deleted, the request is refused.
+    /// The ids that contain only a part of the sequences are not looked
+    /// for, see [`crate::wire`].
     async fn ambiguous(
         &self,
         kind: FactKind,
         literal: Option<Vec<String>>,
     ) -> Result<bool, ReadError> {
         match literal {
-            Some(id) => GraphReads::alive(self.store.as_ref(), kind, &id)
+            Some(id) => self
+                .graph
+                .alive(kind, &id)
                 .await
                 .map(|row| row.is_some())
                 .map_err(ReadError::Store),
@@ -134,11 +149,11 @@ impl QuerySource for StoreSource {
         let literal = literal.map(|key| vec![key.to_string()]);
         match self.ambiguous(FactKind::Actor, literal).await {
             Ok(false) => {}
-            Ok(true) => return ambiguous_id(),
+            Ok(true) => return ambiguous(TWO_RECORDS),
             Err(e) => return read_failed(e, limits),
         }
         answer(
-            triples::actor_triples(self.store.as_ref(), actor, &query, limits).await,
+            triples::actor_triples(self.graph.as_ref(), actor, &query, limits).await,
             limits,
         )
     }
@@ -150,11 +165,11 @@ impl QuerySource for StoreSource {
         let literal = id.literal.as_deref().and_then(instance_parts);
         match self.ambiguous(FactKind::Instance, literal).await {
             Ok(false) => {}
-            Ok(true) => return ambiguous_id(),
+            Ok(true) => return ambiguous(TWO_RECORDS),
             Err(e) => return read_failed(e, limits),
         }
         answer(
-            triples::instance_triples(self.store.as_ref(), &parts, &query, limits).await,
+            triples::instance_triples(self.graph.as_ref(), &parts, &query, limits).await,
             limits,
         )
     }
@@ -263,14 +278,6 @@ fn read_failed(error: ReadError, limits: Limits) -> Response {
         ReadError::Deadline => timed_out(crate::TIMEOUT),
         ReadError::TooLarge => too_large(crate::TOO_LARGE, limits),
     }
-}
-
-fn ambiguous_id() -> Response {
-    (
-        StatusCode::CONFLICT,
-        Json(serde_json::json!({ "message": "the id matches two records once it is in a URL" })),
-    )
-        .into_response()
 }
 
 fn store_failed(error: &str) -> Response {

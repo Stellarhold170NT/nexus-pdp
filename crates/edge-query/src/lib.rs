@@ -240,14 +240,18 @@ async fn instance_triples(
     .await
 }
 
-/// Reads one triples request line, or the refusal it gets.
+/// Reads one triples request line, or the refusal it gets: 400 for a line
+/// the plug-in does not write, 409 for one that more than one id leads to.
 fn triples_request(uri: &Uri, prefix: &str) -> Result<(PathId, TriplesQuery), Box<Response>> {
     let Some(raw) = wire::triples_id(uri.path(), prefix) else {
         return Err(Box::new(StatusCode::NOT_FOUND.into_response()));
     };
-    wire::path_id(raw)
-        .and_then(|id| Ok((id, wire::triples_query(uri.query())?)))
-        .map_err(|reason| Box::new(refused(reason)))
+    let id = wire::path_id(raw).map_err(|refusal| match refusal {
+        wire::Refusal::Malformed(reason) => Box::new(refused(reason)),
+        wire::Refusal::Ambiguous(reason) => Box::new(ambiguous(reason)),
+    })?;
+    let query = wire::triples_query(uri.query()).map_err(|reason| Box::new(refused(reason)))?;
+    Ok((id, query))
 }
 
 /// The error codes of one route family for a passed deadline and for an
@@ -259,7 +263,9 @@ const QUERY_CODES: Codes = (TIMEOUT, TOO_LARGE);
 /// Runs one source call within the limits of its request: 504 once the
 /// deadline passed, 422 for an answer over the size limit. The store
 /// blocks the thread it is read on, so the call gets a thread of its own
-/// and the deadline holds even while a read is stuck.
+/// and the deadline holds even while a read is stuck. The call itself ends
+/// at the deadline too: one that still waits for its turn at the store
+/// must not take it once the answer is out.
 async fn bounded<F>(
     state: &QueryState,
     headers: &HeaderMap,
@@ -278,7 +284,12 @@ where
     let task = tokio::task::spawn_blocking(move || {
         // A call that waited for a free thread past its deadline is not
         // started any more.
-        limits.check().ok().map(|()| runtime.block_on(work))
+        limits.check().ok()?;
+        runtime.block_on(async {
+            tokio::time::timeout_at(limits.deadline.into(), work)
+                .await
+                .ok()
+        })
     });
     let mut response = match tokio::time::timeout_at(limits.deadline.into(), task).await {
         Ok(Ok(Some(response))) => within_size(response, codes.1, limits).await,
@@ -321,6 +332,14 @@ pub(crate) fn too_large(code: &str, limits: Limits) -> Response {
 fn refused(reason: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "message": reason })),
+    )
+        .into_response()
+}
+
+pub(crate) fn ambiguous(reason: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
         Json(serde_json::json!({ "message": reason })),
     )
         .into_response()
@@ -736,6 +755,8 @@ mod tests {
                 "/v1/actors/user:x/triples?resources=doc/triples&env_id=e",
                 400,
             ),
+            // What is left of `user:x/triples?tenants=t1#y`.
+            ("/v1/actors/user:x/triples?tenants=t1&env_id=e", 400),
         ] {
             assert_eq!(
                 get_with(&router, path, &[BEARER]).await.status().as_u16(),
@@ -786,6 +807,92 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{value}");
         }
+    }
+
+    #[test]
+    fn a_deadline_is_the_asked_one_the_default_or_the_longest() {
+        let within = |asked: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(asked) = asked {
+                headers.insert("x-timeout", asked.parse().unwrap());
+            }
+            let before = Instant::now();
+            let limits = Limits::from_headers(&headers, Duration::from_secs(7)).unwrap();
+            limits.deadline.duration_since(before)
+        };
+        let near = |got: Duration, want: u64| {
+            got >= Duration::from_secs(want) && got < Duration::from_secs(want + 2)
+        };
+        assert!(near(within(None), 7));
+        assert!(near(within(Some("20000")), 20));
+        for long in ["30001", "3600000", "18446744073709551615"] {
+            assert!(near(within(Some(long)), 30), "{long}");
+        }
+    }
+
+    /// A store with one lock and a read that blocks its thread.
+    #[derive(Default)]
+    struct OneAtATime {
+        lock: tokio::sync::Mutex<()>,
+        started: std::sync::atomic::AtomicUsize,
+    }
+
+    impl OneAtATime {
+        async fn read(&self) -> Response {
+            let _turn = self.lock.lock().await;
+            self.started
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+            StatusCode::OK.into_response()
+        }
+    }
+
+    #[async_trait]
+    impl QuerySource for OneAtATime {
+        async fn abac_evaluate(&self, _body: Bytes, _limits: Limits) -> Response {
+            self.read().await
+        }
+        async fn abac_evaluate_bulk(&self, _body: Bytes, _limits: Limits) -> Response {
+            self.read().await
+        }
+        async fn actor_triples(&self, _: PathId, _: TriplesQuery, _: Limits) -> Response {
+            self.read().await
+        }
+        async fn instance_triples(&self, _: PathId, _: TriplesQuery, _: Limits) -> Response {
+            self.read().await
+        }
+        async fn tenant_attributes(&self, _body: Bytes, _limits: Limits) -> Response {
+            self.read().await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_burst_that_timed_out_leaves_the_store_free() {
+        let store = Arc::new(OneAtATime::default());
+        let router = query_router(Some(token()), Arc::clone(&store) as Arc<dyn QuerySource>);
+        let calls: Vec<_> = (0..200)
+            .map(|_| {
+                let router = router.clone();
+                tokio::spawn(async move {
+                    let headers = [BEARER, ("X-Timeout", "300")];
+                    get_with(&router, "/v1/actors/user:a/triples", &headers)
+                        .await
+                        .status()
+                })
+            })
+            .collect();
+        let mut late = 0;
+        for call in calls {
+            late += usize::from(call.await.unwrap() == StatusCode::GATEWAY_TIMEOUT);
+        }
+        assert!(late > 150, "{late} calls timed out");
+        // One read may still run; nothing else waits for the store.
+        let freed = Instant::now();
+        drop(store.lock.lock().await);
+        assert!(freed.elapsed() < Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = store.started.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(started < 50, "{started} calls read the store");
     }
 
     #[tokio::test]
@@ -839,14 +946,18 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiting.is_finished(), "the same content is no new bundle");
         holder.publish("two");
-        assert_eq!(text(waiting.await.unwrap().0).await, "two");
+        let (response, waited) = waiting.await.unwrap();
+        assert_eq!(text(response).await, "two");
+        assert!(waited < Duration::from_secs(30), "woken, not timed out");
 
         let etag = Bundle::new("two").etag().to_string();
         let headers = [("If-None-Match", etag.as_str()), ("Prefer", "wait=60")];
+        let started = Instant::now();
         let (response, ()) = tokio::join!(get_with(&router, "/bundle", &headers), async {
             tokio::time::sleep(Duration::from_millis(50)).await;
             holder.close();
         });
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
     }
 }

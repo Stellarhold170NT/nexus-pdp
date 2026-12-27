@@ -8,27 +8,37 @@
 //! - `/` arrives as it is, so an id may span path segments. The id is the
 //!   whole text between the route prefix and the final `/triples`.
 //! - `?` moves the rest of the id and the `/triples` suffix into the query
-//!   string. Such a request matches no route, or carries a raw `/` in its
-//!   query string, which the plug-in never writes for a filter value; both
-//!   are refused.
+//!   string. Such a request matches no route, or its query string is not
+//!   one the plug-in writes for an id without a `?`; both are refused.
 //! - `#` cuts the rest of the id and the suffix off, so the request
-//!   matches no route. An id that itself contains `/triples#` arrives
-//!   exactly like the shorter id in front of it; nothing on the request
-//!   tells the two apart, so such keys must be refused before they reach
-//!   the policy.
+//!   matches no route, unless the id carries its own `/triples` in front.
 //! - `%XX` inside an id is sent as it is, while the library also writes
-//!   `%XX` for characters such as a space or `|`. [`path_id`] resolves
-//!   every case the text decides, and hands out the second reading where
-//!   it does not.
+//!   `%XX` for characters such as a space or `|`. [`path_id`] decides the
+//!   cases the text decides, and hands out the id that contains the
+//!   sequences where there are two whole readings.
+//!
+//! What no server can detect, because the request line of another id
+//! arrives byte for byte:
+//!
+//! - `x/triples#y` and `x/triples?#y` arrive as `x`.
+//! - An id that contains a percent sequence and, elsewhere, a character
+//!   the library escapes: the library decodes the sequence and escapes the
+//!   result, so `%62ig boss` arrives as `big boss`, and `a%20b c` as
+//!   `a b c`. When the line has a second whole reading (`a%20b%20c`) and
+//!   that is a stored id, the request is refused, but the id that was
+//!   meant shows nowhere.
+//!
+//! An id that contains `%` or `#` is therefore safe only when it is
+//! refused before it reaches the policy.
 
 /// The id one request path names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathId {
     /// The id the request is answered for.
     pub id: String,
-    /// The second id that produces the same request line, if there is one:
-    /// the id that literally contains the percent sequences. A record
-    /// stored under it makes the request ambiguous.
+    /// The id that literally contains the percent sequences of the line,
+    /// when it produces the same line as `id`. A record stored under it
+    /// makes the request ambiguous.
     pub literal: Option<String>,
 }
 
@@ -54,11 +64,24 @@ pub(crate) fn triples_id<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     path.strip_prefix(prefix)?.strip_suffix("/triples")
 }
 
-/// Reads the raw path text of one id.
+/// Why an id text is not answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// The library writes no such text.
+    Malformed(&'static str),
+    /// The text alone shows that more than one id leads to it.
+    Ambiguous(&'static str),
+}
+
+const MIXED: Refusal =
+    Refusal::Ambiguous("the id mixes literal percent sequences with escaped characters");
+
+/// Reads the raw path text of one id. The module documentation names the
+/// ids whose text is that of another id; they are not noticed here.
 ///
 /// # Errors
-/// Returns the reason when the text cannot be tied to one id.
-pub(crate) fn path_id(raw: &str) -> Result<PathId, &'static str> {
+/// Returns the refusal when the text is broken or visibly ambiguous.
+pub(crate) fn path_id(raw: &str) -> Result<PathId, Refusal> {
     let exact = |id: &str| {
         Ok(PathId {
             id: id.to_string(),
@@ -68,10 +91,12 @@ pub(crate) fn path_id(raw: &str) -> Result<PathId, &'static str> {
     if !raw.contains('%') {
         return exact(raw);
     }
-    let bytes = percent_decode(raw.as_bytes()).ok_or("the id carries a broken percent sequence")?;
+    let bytes = percent_decode(raw.as_bytes()).ok_or(Refusal::Malformed(
+        "the id carries a broken percent sequence",
+    ))?;
     if escape(&bytes) != raw {
-        // The library never writes this form itself, so the percent
-        // sequences are part of the id.
+        // The library never writes this form itself: it was sent as it
+        // is, and the percent sequences are part of the id.
         return exact(raw);
     }
     // `?` and `#` cut the URL, `%` is decoded and a control character is
@@ -86,16 +111,15 @@ pub(crate) fn path_id(raw: &str) -> Result<PathId, &'static str> {
         return exact(raw);
     }
     if escapes.iter().any(|&b| only_escaped(b)) {
-        return Err("the id mixes literal percent sequences with escaped characters");
+        return Err(MIXED);
     }
-    match String::from_utf8(bytes) {
-        Ok(id) => Ok(PathId {
-            id,
-            literal: Some(raw.to_string()),
-        }),
-        // Ids are UTF-8 text, so the sequences were in the id.
-        Err(_) => exact(raw),
-    }
+    // Ids are UTF-8 text, so a sequence that is none was in the id already,
+    // next to others that may stand for characters.
+    let id = String::from_utf8(bytes).map_err(|_| MIXED)?;
+    Ok(PathId {
+        id,
+        literal: Some(raw.to_string()),
+    })
 }
 
 /// The bytes the percent sequences of an already validated text stand for.
@@ -146,18 +170,20 @@ fn hex(b: u8) -> Option<u8> {
 
 /// Reads the query string of a triples request. Everything the plug-in
 /// does not write is refused: an unexpected query string is what an id
-/// with a `?` leaves behind, and answering it would answer another id.
+/// with a `?` leaves behind, and answering it would answer another id. The
+/// plug-in writes `env_id` first, so whatever stands in front of it came
+/// out of the id.
 ///
 /// # Errors
 /// Returns the reason when the query string is not one the plug-in writes.
 pub(crate) fn triples_query(raw: Option<&str>) -> Result<TriplesQuery, &'static str> {
     let mut query = TriplesQuery::default();
     let raw = raw.unwrap_or_default();
-    if raw.contains('/') {
-        return Err("the query string carries a part of the path");
+    if !raw.is_empty() && !raw.starts_with("env_id=") {
+        return Err("the query string does not start with env_id");
     }
     let mut details = None;
-    for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+    for pair in raw.split('&').filter(|_| !raw.is_empty()) {
         let (key, value) = pair
             .split_once('=')
             .ok_or("a query parameter has no value")?;
@@ -251,9 +277,25 @@ mod tests {
 
     #[test]
     fn an_undecidable_or_broken_id_is_refused() {
-        assert!(path_id("user:a%20b%23c").is_err());
-        assert!(path_id("user:a%zz").is_err());
-        assert!(path_id("user:a%2").is_err());
+        for raw in ["user:a%20b%23c", "user:%60%FF", "user:%FF"] {
+            assert_eq!(path_id(raw), Err(MIXED), "{raw}");
+        }
+        for raw in ["user:a%zz", "user:a%2"] {
+            assert!(matches!(path_id(raw), Err(Refusal::Malformed(_))), "{raw}");
+        }
+    }
+
+    /// The limit of this module, as the module documentation states it.
+    #[test]
+    fn an_id_that_arrives_as_another_one_is_not_noticed() {
+        // The line of `%62ig boss` is the one of `big boss`.
+        let read = path_id("user:big%20boss").unwrap();
+        assert_eq!(read.id, "user:big boss");
+        assert_eq!(read.literal.as_deref(), Some("user:big%20boss"));
+        // `a%20b c` is neither reading of its line.
+        let read = path_id("user:a%20b%20c").unwrap();
+        assert_eq!(read.id, "user:a b c");
+        assert_eq!(read.literal.as_deref(), Some("user:a%20b%20c"));
     }
 
     #[test]
@@ -281,6 +323,12 @@ mod tests {
             "y&env_id=env",
             "y=1&env_id=env",
             "env_id=a&env_id=b",
+            "env_id=a/triples&env_id=env",
+            "tenants=t1&env_id=env",
+            "&env_id=env",
+            "&&env_id=env",
+            "env_id=env&",
+            "tenants=t1",
             "include_tenant_details=yes",
         ] {
             assert!(triples_query(Some(raw)).is_err(), "{raw}");
