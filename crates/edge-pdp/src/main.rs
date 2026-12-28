@@ -1195,7 +1195,10 @@ async fn boot_hub(
         Arc::clone(&kv_store),
         holders,
         Arc::clone(&staleness),
-        policy::Upstream { feed: feed.state.clone(), gate: gate_rx.clone() },
+        policy::Upstream {
+            gate: gate_rx.clone(),
+            kv_caught_up: feed.source.kv_caught_up(),
+        },
     )?;
 
     let specs = vec![engine_spec, nats_spec];
@@ -1206,7 +1209,7 @@ async fn boot_hub(
     // the stop signal (the serve cap, CONTRACT §7.4).
     let reporter = HubHealthReporter {
         state: Arc::clone(state),
-        staleness,
+        staleness: Arc::clone(&staleness),
         gate_tx,
         stop_tx,
         fresh_anchor: fresh_at_millis,
@@ -1221,19 +1224,16 @@ async fn boot_hub(
         }
     });
 
-    // The two ingest legs on the one feed (CONTRACT §1, §8): the changes
-    // onto the store the decision path reads, and the policy onto the KV
-    // snapshot. Both run whether or not the edge serves yet.
-    let kv_source = Arc::new(edge_sync::hub_source::KvSourceView::new(Arc::clone(&feed.source)));
-    let parallelism = config.behavior.parallelism;
-    let policy_leg = edge_sync::Ingestor::new(kv_store, kv_source, parallelism, INGEST_POLL);
-    let change_leg = edge_sync::Ingestor::new(store, feed.source, parallelism, INGEST_POLL);
-    let tasks = vec![
-        tokio::spawn(Arc::new(policy_leg).run(closing_rx.clone())),
-        tokio::spawn(Arc::new(change_leg).run(closing_rx.clone())),
-        tokio::spawn(plane.run(closing_rx)),
-        feed.task,
-    ];
+    let mut tasks = spawn_ingest_legs(
+        store,
+        kv_store,
+        feed.source,
+        config.behavior.parallelism,
+        staleness,
+        &closing_rx,
+    );
+    tasks.push(tokio::spawn(plane.run(closing_rx)));
+    tasks.push(feed.task);
 
     Ok(HubSide {
         supervisor: Some(supervisor),
@@ -1244,6 +1244,29 @@ async fn boot_hub(
         stop_rx,
         identity: Some(identity),
     })
+}
+
+
+fn spawn_ingest_legs(
+    store: Arc<edge_store::EdgeStore>,
+    kv_store: Arc<edge_sync::kv_snapshot::KvSnapshotStore>,
+    source: Arc<edge_sync::hub_source::HubChangeSource>,
+    parallelism: usize,
+    staleness: Arc<policy::Staleness>,
+    closing_rx: &watch::Receiver<bool>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let kv_source = Arc::new(edge_sync::hub_source::KvSourceView::new(Arc::clone(&source)));
+    let policy_leg = edge_sync::Ingestor::new(kv_store, kv_source, parallelism, INGEST_POLL)
+        .with_on_pass({
+            let staleness = Arc::clone(&staleness);
+            Arc::new(move |ok| staleness.kv_write_failed(!ok))
+        });
+    let change_leg = edge_sync::Ingestor::new(store, source, parallelism, INGEST_POLL)
+        .with_on_pass(Arc::new(move |ok| staleness.db_write_failed(!ok)));
+    vec![
+        tokio::spawn(Arc::new(policy_leg).run(closing_rx.clone())),
+        tokio::spawn(Arc::new(change_leg).run(closing_rx.clone())),
+    ]
 }
 
 /// The WARN line of a start the unreachable hub fails (CONTRACT §7.3).

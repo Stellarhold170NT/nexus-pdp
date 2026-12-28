@@ -47,6 +47,7 @@ pub struct Lane {
     refused: Option<String>,
     held: bool,
     behind: bool,
+    persist_failed: bool,
 }
 
 impl Lane {
@@ -69,6 +70,7 @@ impl Lane {
             refused: None,
             held: false,
             behind: false,
+            persist_failed: false,
         }
     }
 
@@ -80,7 +82,7 @@ impl Lane {
     /// Whether what the engine holds is older than what the control plane
     /// published, because the newer one is unusable.
     pub fn is_behind(&self) -> bool {
-        self.behind
+        self.behind || self.persist_failed
     }
 
     /// Whether the engine still has to answer to the current offer.
@@ -185,8 +187,11 @@ impl Lane {
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| write_private(&self.file, &offer.bytes));
         if let Err(e) = written {
+            self.persist_failed = true;
             tracing::warn!(bundle = self.name, "the last good bundle was not stored: {e}");
+            return;
         }
+        self.persist_failed = false;
         self.good = Some(Arc::clone(&offer.bytes));
     }
 }
