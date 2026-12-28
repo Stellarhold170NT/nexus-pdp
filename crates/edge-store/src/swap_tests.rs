@@ -78,10 +78,25 @@ impl ChangeSource for SwappingSource {
     }
 }
 
+/// A generation that covers less than the serving one has applied is
+/// refused: the hub was already told those changes settled and will not
+/// send them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swap_refuses_a_generation_below_the_applied_position() {
+    let (_, store) = open("swap-below-applied").await;
+    for position in 1..=3 {
+        store.apply(&tx(position)).await.unwrap();
+    }
+    let generation = store.build(&empty_snapshot(1)).await.unwrap();
+    let err = store.swap(&generation).await.unwrap_err();
+    assert!(err.to_string().contains("newer snapshot"), "{err}");
+    assert_eq!(ChangeApplier::applied_position(&store).await.unwrap(), Some(3));
+}
+
 /// The old generation settled positions 1 to 3, so the pass asks for 4 and
-/// up; the generation swapped in meanwhile covers only position 1. The
-/// pass must not settle 4 and 5 there, which would cover the missing 2 and
-/// 3 for good: the next pass starts over from the new generation.
+/// up; a new generation covering position 3 swaps in meanwhile. The pass of
+/// the old generation must not settle 4 and 5 into the new generation: the
+/// next pass starts over on the new generation and settles them there.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_swap_inside_a_pass_loses_no_change() {
     let (_, store) = open("swap-in-pass").await;
@@ -93,7 +108,7 @@ async fn a_swap_inside_a_pass_loses_no_change() {
             store.apply(&tx(position)).await.unwrap();
         }
     }
-    let generation = store.build(&empty_snapshot(1)).await.unwrap();
+    let generation = store.build(&empty_snapshot(3)).await.unwrap();
     let source = Arc::new(SwappingSource {
         stream,
         store: Arc::clone(&store),
@@ -105,12 +120,12 @@ async fn a_swap_inside_a_pass_loses_no_change() {
     let interrupted = pipeline.catch_up_once().await;
     assert_eq!(
         ChangeApplier::applied_position(&*store).await.unwrap(),
-        Some(1),
+        Some(3),
         "a pass of the old generation moved the position of the new one"
     );
     assert!(interrupted.is_err(), "the pass reported {interrupted:?}");
     pipeline.catch_up_once().await.unwrap();
-    for position in 2..=5 {
+    for position in 4..=5 {
         assert!(
             store.get(&format!("actor:{position}")).await.unwrap().is_some(),
             "the change at {position} is lost"

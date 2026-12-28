@@ -10,6 +10,29 @@ use async_trait::async_trait;
 
 use crate::types::{ChangeTransaction, SyncError};
 
+/// What became of one transaction the pipeline fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Settlement {
+    /// Durably applied to the generation that serves, or settled there
+    /// without an effect (stale, replayed, covered by its snapshot). No
+    /// crash from here on can lose it. For a KV entry the snapshot
+    /// document that holds it is on the disk.
+    Settled,
+    /// Not applied, and the entry is not known to be the reason: the store
+    /// is failing, or the serving generation changed. A retry may succeed.
+    Failed(String),
+    /// Not applied, and no retry can change that: a healthy store refuses
+    /// this entry as well.
+    Refused(String),
+}
+
+/// The settlement of one transaction of a fetched window.
+#[derive(Debug, Clone)]
+pub struct EntryReport<'a> {
+    pub transaction: &'a ChangeTransaction,
+    pub settlement: Settlement,
+}
+
 /// A pull-based view of the durable local change stream.
 ///
 /// Positions are contiguous from 1. The implementor owns the durable
@@ -29,6 +52,14 @@ pub trait ChangeSource: Send + Sync {
     /// The newest position the stream holds, or `None` while it holds no
     /// change at all.
     async fn newest(&self) -> Result<Option<u64>, SyncError>;
+
+    /// Reports what became of a window [`fetch`](Self::fetch) returned, one
+    /// entry per transaction and never a position: an entry can fail while
+    /// later ones settle. A source whose upstream forgets what is
+    /// acknowledged keeps every entry until it reads
+    /// [`Settlement::Settled`] here, and acknowledges it only then. A
+    /// source that keeps its changes anyway needs none of this.
+    fn report(&self, _entries: &[EntryReport<'_>]) {}
 
     /// Records that the link delivered data just now; the online heal
     /// trigger of CONTRACT §7.4 watches this clock.

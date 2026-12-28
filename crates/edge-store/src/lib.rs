@@ -23,6 +23,7 @@ pub mod triples;
 #[cfg(test)]
 mod test_support;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::sync::atomic::AtomicU64;
@@ -92,10 +93,44 @@ struct Active {
     /// How many swaps this store has made: the generation an ingest pass
     /// names (see [`ChangeApplier::begin_pass`]).
     swaps: u64,
+    /// The positions this generation tried to settle and has not. They may
+    /// lie below the last settled one.
+    unsettled: Mutex<BTreeSet<u64>>,
 }
 
 impl Active {
-    /// The last settled position, floored by the position the generation
+    fn serving(
+        cache: RecordCache,
+        generation: Option<String>,
+        covered_through: Option<u64>,
+        swaps: u64,
+    ) -> Self {
+        Active {
+            cache,
+            generation,
+            covered_through,
+            swaps,
+            unsettled: Mutex::default(),
+        }
+    }
+
+    fn unsettled(&self) -> std::sync::MutexGuard<'_, BTreeSet<u64>> {
+        self.unsettled.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The position everything through which is settled, as far as this
+    /// process tried: below [`position`](Self::position) while an earlier
+    /// change still fails. A change that failed before a restart is not
+    /// known here; the hub, which never saw its ack, delivers it again.
+    fn settled_through(&self) -> Result<Option<u64>, SyncError> {
+        let position = self.position()?;
+        Ok(match self.unsettled().first() {
+            Some(first) => position.map(|position| position.min(first.saturating_sub(1))),
+            None => position,
+        })
+    }
+
+    /// The highest settled position, floored by the position the generation
     /// covers: a snapshot-borne generation settles everything at or below
     /// its position, so ingest resumes after it even before the first
     /// live transaction settles (CONTRACT §8).
@@ -111,10 +146,28 @@ impl Active {
     /// (the ingestion mapping of CONTRACT §1), then the verbatim record
     /// rows. The caller holds the active lock over both, so a decision
     /// never reads half of a multi-part change (CONTRACT §8). A rejected
-    /// operation settles nothing: the mapping runs before any write.
+    /// operation settles nothing: the mapping runs before any write. A
+    /// change the snapshot of the generation covers is settled already.
     async fn settle(&self, transaction: &ChangeTransaction) -> Result<ApplyOutcome, SyncError> {
-        ingest_map::settle(&self.cache, transaction)?;
-        self.cache.apply(transaction).await
+        let covered = self
+            .covered_through
+            .is_some_and(|covered| transaction.position <= covered);
+        self.unsettled().insert(transaction.position);
+        let result = match ingest_map::settle(&self.cache, transaction) {
+            Ok(()) => self.cache.apply(transaction).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(outcome) => {
+                self.unsettled().remove(&transaction.position);
+                Ok(outcome)
+            }
+            Err(_) if covered => {
+                self.unsettled().remove(&transaction.position);
+                Ok(ApplyOutcome::Replayed)
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -130,12 +183,7 @@ impl EdgeStore {
         Ok(EdgeStore {
             db_path: None,
             identity: None,
-            active: tokio::sync::Mutex::new(Active {
-                cache,
-                generation: None,
-                covered_through: None,
-                swaps: 0,
-            }),
+            active: tokio::sync::Mutex::new(Active::serving(cache, None, None, 0)),
             heartbeat: HeartbeatClient::default(),
             generation_counter: AtomicU64::new(0),
             generations: tokio::sync::Mutex::default(),
@@ -209,12 +257,12 @@ impl EdgeStore {
         Ok(EdgeStore {
             db_path: Some(db_path),
             identity: Some(identity),
-            active: tokio::sync::Mutex::new(Active {
+            active: tokio::sync::Mutex::new(Active::serving(
                 cache,
                 generation,
                 covered_through,
-                swaps: 0,
-            }),
+                0,
+            )),
             heartbeat: HeartbeatClient::default(),
             generation_counter: AtomicU64::new(0),
             generations: tokio::sync::Mutex::default(),
@@ -461,13 +509,13 @@ impl ChangeApplier for EdgeStore {
     }
 
     async fn applied_position(&self) -> Result<Option<u64>, SyncError> {
-        self.active.lock().await.position()
+        self.active.lock().await.settled_through()
     }
 
     async fn begin_pass(&self) -> Result<PassStart, SyncError> {
         let active = self.active.lock().await;
         Ok(PassStart {
-            resume: ResumePoint::After(active.position()?.unwrap_or(0)),
+            resume: ResumePoint::After(active.settled_through()?.unwrap_or(0)),
             generation: active.swaps,
         })
     }
@@ -486,6 +534,13 @@ impl ChangeApplier for EdgeStore {
             ));
         }
         active.settle(transaction).await
+    }
+
+    /// Tries the transaction on an empty database in memory: what fails
+    /// there fails for its content, not for the state of the volume.
+    async fn refuses(&self, transaction: &ChangeTransaction) -> Option<String> {
+        let trial = Active::serving(RecordCache::open_in_memory().await.ok()?, None, None, 0);
+        trial.settle(transaction).await.err().map(|error| error.to_string())
     }
 }
 
@@ -552,9 +607,12 @@ impl GenerationSwapper for EdgeStore {
     /// has succeeded: a superseded engine that does not close is logged,
     /// and its directory stays for a later cleanup.
     ///
-    /// The new generation holds only what its snapshot covers. Changes the
-    /// old one had applied beyond that position reach it again through the
-    /// change source, which must still hold them.
+    /// The new generation holds only what its snapshot covers. A generation
+    /// that covers less than the serving one has applied is refused: the
+    /// hub was told that those changes are applied and never sends them
+    /// again, so the swap would lose them. The rebuild asks for a newer
+    /// snapshot then, with the ingest stopped if the stream keeps passing
+    /// it.
     async fn swap(&self, generation: &str) -> Result<(), SyncError> {
         let Some(db_path) = &self.db_path else {
             return Err(SyncError::Snapshot(
@@ -576,6 +634,12 @@ impl GenerationSwapper for EdgeStore {
         // waiting never leaves the two apart.
         let mut active = self.active.lock().await;
         let prepared = prepared.and_then(|heartbeat| {
+            if let Some(applied) = active.position()?.filter(|applied| *applied > position) {
+                return Err(SyncError::Snapshot(format!(
+                    "the generation {generation} covers the changes through {position}, and the \
+                     serving one has applied them through {applied}: the swap needs a newer snapshot"
+                )));
+            }
             write_active(
                 db_path,
                 &generations::marker_of(identity, generation, position),
@@ -593,7 +657,9 @@ impl GenerationSwapper for EdgeStore {
                 return Err(refused);
             }
         };
-        let superseded = std::mem::replace(&mut active.cache, cache);
+        let swaps = active.swaps + 1;
+        let serving = Active::serving(cache, Some(generation.to_string()), Some(position), swaps);
+        let superseded = std::mem::replace(&mut *active, serving).cache;
         if self
             .heartbeat
             .lock()
@@ -602,9 +668,6 @@ impl GenerationSwapper for EdgeStore {
         {
             set_client(&self.heartbeat, heartbeat);
         }
-        active.generation = Some(generation.to_string());
-        active.covered_through = Some(position);
-        active.swaps += 1;
         drop(active);
         if let Err(error) = superseded.close_within(self.close_budget).await {
             tracing::error!(%error, "the superseded database did not close; its directory stays");
