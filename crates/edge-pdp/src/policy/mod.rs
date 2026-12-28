@@ -11,18 +11,17 @@ mod archive;
 mod data;
 
 pub(crate) fn has_complete_schema(entries: &[edge_sync::kv_snapshot::PolicyDataEntry], environment: &str) -> bool {
-    data::PolicyDocument::of(entries, environment).is_ok_and(|doc| doc.is_complete())
+    data::PolicyDocument::of(entries, environment).is_complete()
 }
 mod lane;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use edge_config::Config;
 use edge_health::{Component, ComponentStatus, HealthState};
 use edge_query::BundleHolder;
-use edge_sync::hub_source::FeedState;
 use edge_sync::kv_snapshot::KvSnapshotStore;
 use edge_sync::GateSet;
 use tokio::sync::watch;
@@ -35,10 +34,7 @@ use lane::{Lane, Seen};
 const POLL: Duration = Duration::from_millis(200);
 /// How long one question to the engine may take.
 const ENGINE_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a connected feed must bring no new policy before the first
-/// policy counts as current. The feed does not say when its backlog is
-/// through, and it connects shortly before the first entry arrives.
-const QUIET: Duration = Duration::from_secs(1);
+
 
 /// The one owner of the stale episode (CONTRACT §7.1), which has two
 /// causes here: the control plane is away, or it published a policy this
@@ -48,42 +44,78 @@ pub struct Staleness {
     causes: Mutex<Causes>,
 }
 
+const CAUSE_OFFLINE: u8 = 1 << 0;
+const CAUSE_POLICY: u8 = 1 << 1;
+const CAUSE_DB_WRITE: u8 = 1 << 2;
+const CAUSE_KV_WRITE: u8 = 1 << 3;
+
+#[derive(Default)]
 struct Causes {
-    offline: bool,
-    policy: bool,
+    bits: u8,
+}
+
+impl Causes {
+    fn has(&self, mask: u8) -> bool {
+        (self.bits & mask) != 0
+    }
+
+    fn set(&mut self, mask: u8, active: bool) {
+        if active {
+            self.bits |= mask;
+        } else {
+            self.bits &= !mask;
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.bits != 0
+    }
 }
 
 impl Staleness {
     pub fn new(state: Arc<HealthState>) -> Self {
-        let causes = Mutex::new(Causes { offline: false, policy: false });
-        Self { state, causes }
+        Self { state, causes: Mutex::new(Causes::default()) }
     }
 
     /// The edge serves its volume, current as of `since`.
     pub fn offline_since(&self, since: SystemTime) {
-        self.causes().offline = true;
+        self.causes().set(CAUSE_OFFLINE, true);
         self.state.begin_stale_episode_at(since);
     }
 
     /// The control plane is reached and every source is current.
     pub fn online(&self) {
         let mut causes = self.causes();
-        causes.offline = false;
-        if !causes.policy {
+        causes.set(CAUSE_OFFLINE, false);
+        if !causes.any() {
             self.state.end_stale_episode();
         }
     }
 
     /// Whether the engine runs an older policy than the one published.
     fn policy_behind(&self, behind: bool) {
+        self.set_cause(CAUSE_POLICY, behind);
+    }
+
+    /// Whether embedded database ingest writes are currently failing.
+    pub fn db_write_failed(&self, failed: bool) {
+        self.set_cause(CAUSE_DB_WRITE, failed);
+    }
+
+    /// Whether KV snapshot persistence writes are currently failing.
+    pub fn kv_write_failed(&self, failed: bool) {
+        self.set_cause(CAUSE_KV_WRITE, failed);
+    }
+
+    fn set_cause(&self, mask: u8, active: bool) {
         let mut causes = self.causes();
-        if causes.policy == behind {
+        if causes.has(mask) == active {
             return;
         }
-        causes.policy = behind;
-        if behind {
+        causes.set(mask, active);
+        if active {
             self.state.begin_stale_episode();
-        } else if !causes.offline && self.sources_up() {
+        } else if !causes.any() && self.sources_up() {
             // A source that is still lost keeps the episode going; its
             // return ends it.
             self.state.end_stale_episode();
@@ -121,8 +153,8 @@ pub struct PolicyPlane {
 
 /// What tells whether the snapshot is current.
 pub struct Upstream {
-    pub feed: watch::Receiver<FeedState>,
     pub gate: watch::Receiver<GateSet>,
+    pub kv_caught_up: watch::Receiver<bool>,
 }
 
 /// The two holders of the bundle loopback.
@@ -164,7 +196,6 @@ impl PolicyPlane {
     pub async fn run(mut self, mut closing: watch::Receiver<bool>) {
         let mut revision = self.store.subscribe();
         let mut unread = true;
-        let mut quiet_since = Instant::now();
         let mut current = false;
         loop {
             if *closing.borrow_and_update() {
@@ -187,11 +218,9 @@ impl PolicyPlane {
                 self.offer_policy(&policy);
                 self.offer_data(&data);
             }
-            if *self.upstream.feed.borrow() != FeedState::Up {
-                quiet_since = Instant::now();
-            }
             let offline = *self.upstream.gate.borrow() == GateSet::Offline;
-            current |= offline || quiet_since.elapsed() >= QUIET;
+            let caught_up = *self.upstream.kv_caught_up.borrow();
+            current |= offline || caught_up;
             self.report(current);
 
             let settled = current && !self.policy.is_pending() && !self.data.is_pending();
@@ -201,7 +230,16 @@ impl PolicyPlane {
                         return;
                     }
                     unread = true;
-                    quiet_since = Instant::now();
+                }
+                changed = self.upstream.kv_caught_up.changed(), if !current => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                changed = self.upstream.gate.changed(), if !current => {
+                    if changed.is_err() {
+                        return;
+                    }
                 }
                 () = tokio::time::sleep(POLL), if !settled => {}
                 changed = closing.changed() => {
@@ -225,11 +263,11 @@ impl PolicyPlane {
     }
 
     fn offer_data(&mut self, seen: &Seen) {
-        let built = PolicyDocument::of(&self.store.policy_data(), &self.environment)
-            .and_then(|document| {
-                let bundle = document.bundle().map_err(|e| e.to_string())?;
-                Ok((document.is_complete(), bundle))
-            });
+        let document = PolicyDocument::of(&self.store.policy_data(), &self.environment);
+        let built = document
+            .bundle()
+            .map(|bundle| (document.is_complete(), bundle))
+            .map_err(|e| e.to_string());
         match built {
             Ok((complete, bundle)) => {
                 // Until it is complete the first time, the data is still
@@ -359,5 +397,38 @@ mod tests {
         assert!(stale(&state));
         staleness.online();
         assert!(!stale(&state));
+    }
+
+    #[test]
+    fn failing_db_or_kv_writes_mark_stale_and_block_fresh_until_recovered() {
+        let state = Arc::new(HealthState::new(None));
+        for component in edge_sync::GATING_COMPONENTS {
+            state.set_component(component, ComponentStatus::Up);
+        }
+        state.mark_served();
+        let staleness = Staleness::new(Arc::clone(&state));
+        assert_eq!(state.readiness().state, edge_health::HealthStateValue::Ready);
+
+        // Failing DB write online immediately leaves Ready (blocks FRESH).
+        staleness.db_write_failed(true);
+        assert!(stale(&state));
+        assert_eq!(
+            state.readiness().state,
+            edge_health::HealthStateValue::ServingStale
+        );
+
+        // Failing KV write keeps stale even after DB recovers.
+        staleness.kv_write_failed(true);
+        staleness.db_write_failed(false);
+        assert!(stale(&state));
+        assert_eq!(
+            state.readiness().state,
+            edge_health::HealthStateValue::ServingStale
+        );
+
+        // Once both recover, Ready resumes.
+        staleness.kv_write_failed(false);
+        assert!(!stale(&state));
+        assert_eq!(state.readiness().state, edge_health::HealthStateValue::Ready);
     }
 }

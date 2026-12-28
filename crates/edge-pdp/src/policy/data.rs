@@ -21,10 +21,12 @@ impl PolicyDocument {
     /// `<environment>.data.<path>`; the environment is stripped and every
     /// further token is one level.
     ///
-    /// # Errors
-    /// Returns why the entries are no usable document. The message names
-    /// the key and never the value.
-    pub fn of(entries: &[PolicyDataEntry], environment: &str) -> Result<Self, String> {
+    /// One unreadable key (non-JSON bytes or a key below a scalar value) is
+    /// skipped with a warning naming only the key so it never freezes later
+    /// policy data updates or revokes. A JSON `null` value removes the leaf
+    /// instead of keeping an explicit `null`.
+    #[must_use]
+    pub fn of(entries: &[PolicyDataEntry], environment: &str) -> Self {
         let mut root = Map::new();
         for entry in entries {
             let path = entry
@@ -36,15 +38,23 @@ impl PolicyDocument {
                 tracing::warn!(key = %entry.key, "a policy-data key outside this environment's data was left out");
                 continue;
             };
-            let value = serde_json::from_slice(&entry.value)
-                .map_err(|_| format!("the policy-data entry {} is not JSON", entry.key))?;
-            insert(&mut root, path, value)
-                .ok_or_else(|| format!("the policy-data entry {} has a value above it", entry.key))?;
+            let Ok(value) = serde_json::from_slice::<Value>(&entry.value) else {
+                tracing::warn!(key = %entry.key, "skipping non-JSON policy-data entry");
+                continue;
+            };
+            if value.is_null() {
+                remove(&mut root, path);
+                continue;
+            }
+            if insert(&mut root, path, value).is_none() {
+                tracing::warn!(key = %entry.key, "skipping policy-data entry below a non-object value");
+            }
         }
-        Ok(Self { root })
+        Self { root }
     }
 
     /// Whether every required schema document is there.
+    #[must_use]
     pub fn is_complete(&self) -> bool {
         let schema = self.root.get("data").and_then(|data| data.get("schema"));
         REQUIRED
@@ -82,6 +92,20 @@ fn insert(root: &mut Map<String, Value>, path: &str, value: Value) -> Option<()>
     Some(())
 }
 
+/// Removes the leaf at the dotted `path` if every ancestor exists as an
+/// object. Leaves the tree unchanged when any ancestor is absent or non-object.
+fn remove(root: &mut Map<String, Value>, path: &str) {
+    let (above, leaf) = path.rsplit_once('.').unwrap_or(("", path));
+    let mut level = root;
+    for token in above.split('.').filter(|token| !token.is_empty()) {
+        let Some(next) = level.get_mut(token).and_then(Value::as_object_mut) else {
+            return;
+        };
+        level = next;
+    }
+    level.remove(leaf);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,8 +131,7 @@ mod tests {
                 ("e1.permit.x", "1"),
             ]),
             "e1",
-        )
-        .unwrap();
+        );
         assert!(document.is_complete());
         assert_eq!(
             Value::Object(document.root),
@@ -126,18 +149,61 @@ mod tests {
                 ("e1.data.schema.role_permissions", "{}"),
             ],
         ] {
-            assert!(!PolicyDocument::of(&entries(list), "e1").unwrap().is_complete());
+            assert!(!PolicyDocument::of(&entries(list), "e1").is_complete());
         }
     }
 
     #[test]
-    fn an_unusable_entry_is_an_error_that_does_not_show_the_value() {
-        for list in [
-            &[("e1.data.schema.x", "{hidden")][..],
-            &[("e1.data.a", "7"), ("e1.data.a.b", "8")],
-        ] {
-            let error = PolicyDocument::of(&entries(list), "e1").unwrap_err();
-            assert!(error.contains("e1.data.") && !error.contains("hidden"), "{error}");
-        }
+    fn bad_keys_are_skipped_without_freezing_later_updates_or_revokes() {
+        let document = PolicyDocument::of(
+            &entries(&[
+                ("e1.data.a", "7"),
+                ("e1.data.a.b", "8"),
+                ("e1.data.broken", "{not-json"),
+                ("e1.data.schema.resource_types", r#"{"doc":{}}"#),
+                ("e1.data.schema.role_permissions", r#"{"viewer":["read"]}"#),
+            ]),
+            "e1",
+        );
+        assert!(document.is_complete());
+        assert_eq!(
+            Value::Object(document.root),
+            json!({
+                "data": {
+                    "a": 7,
+                    "schema": {
+                        "resource_types": {"doc": {}},
+                        "role_permissions": {"viewer": ["read"]}
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn json_null_removes_the_key_instead_of_keeping_null() {
+        let document = PolicyDocument::of(
+            &entries(&[
+                ("e1.data.schema.resource_types", r#"{"doc":{}}"#),
+                ("e1.data.schema.role_permissions", r#"{"admin":["write"]}"#),
+                ("e1.data.users.alice", r#"{"role":"admin"}"#),
+                ("e1.data.users.alice", "null"),
+                ("e1.data.users.ghost", "null"),
+            ]),
+            "e1",
+        );
+        assert!(document.is_complete());
+        assert_eq!(
+            Value::Object(document.root),
+            json!({
+                "data": {
+                    "schema": {
+                        "resource_types": {"doc": {}},
+                        "role_permissions": {"admin": ["write"]}
+                    },
+                    "users": {}
+                }
+            })
+        );
     }
 }

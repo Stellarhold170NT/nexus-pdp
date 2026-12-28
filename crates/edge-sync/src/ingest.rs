@@ -135,6 +135,9 @@ pub struct Ingestor<A: ChangeApplier + ?Sized, S: ChangeSource + ?Sized> {
     /// What [`ChangeApplier::refuses`] said about the transactions that
     /// failed and have not settled since.
     refusals: Mutex<HashMap<TransactionId, Option<String>>>,
+    /// Optional pass-result observer: called with `true` when a pass succeeds
+    /// and `false` when a pass fails (e.g. a database or snapshot write error).
+    on_pass: Option<Arc<dyn Fn(bool) + Send + Sync>>,
 }
 
 impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> Ingestor<A, S> {
@@ -154,7 +157,16 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
             poll_interval,
             batch_limit: 256,
             refusals: Mutex::default(),
+            on_pass: None,
         }
+    }
+
+    /// Installs an observer notified with `true` after each succeeding pass
+    /// and `false` after each failing pass.
+    #[must_use]
+    pub fn with_on_pass(mut self, observer: Arc<dyn Fn(bool) + Send + Sync>) -> Self {
+        self.on_pass = Some(observer);
+        self
     }
 
     /// One bounded pass: apply as many settled transactions as the batch
@@ -342,6 +354,9 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
             }
             match self.catch_up_once().await {
                 Ok(summary) if summary.position.is_some() => {
+                    if let Some(observer) = &self.on_pass {
+                        observer(true);
+                    }
                     if is_snapshot_pass(snapshot_logged, &summary) {
                         tracing::info!(
                             applied = summary.applied,
@@ -361,8 +376,15 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
                         );
                     }
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    if let Some(observer) = &self.on_pass {
+                        observer(true);
+                    }
+                }
                 Err(e) => {
+                    if let Some(observer) = &self.on_pass {
+                        observer(false);
+                    }
                     tracing::warn!(error = %e, "ingest pass failed; retrying");
                 }
             }
@@ -676,5 +698,55 @@ mod tests {
         let mut settled = store.settled.lock().unwrap().1.clone();
         settled.sort_unstable();
         assert_eq!(settled, [1, 2, 3, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn on_pass_observer_reports_write_failures_and_recovery() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlakyApplier {
+            fail: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl ChangeApplier for FlakyApplier {
+            async fn applied_position(&self) -> Result<Option<u64>, SyncError> {
+                Ok(None)
+            }
+            async fn apply(&self, _tx: &ChangeTransaction) -> Result<ApplyOutcome, SyncError> {
+                if self.fail.load(Ordering::SeqCst) {
+                    Err(SyncError::Apply("disk full".into()))
+                } else {
+                    Ok(ApplyOutcome::Applied)
+                }
+            }
+        }
+
+        let fail = Arc::new(AtomicBool::new(true));
+        let applier = Arc::new(FlakyApplier { fail: Arc::clone(&fail) });
+        let source = Arc::new(MemorySource::new());
+        source.publish(tx(1, 1, "actor:alice"));
+        let observed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let obs_clone = Arc::clone(&observed);
+        let ingestor = Arc::new(
+            Ingestor::new(applier, source, 1, Duration::from_millis(10))
+                .with_on_pass(Arc::new(move |ok| {
+                    obs_clone.lock().unwrap().push(ok);
+                })),
+        );
+        let (tx_stop, rx_stop) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(Arc::clone(&ingestor).run(rx_stop));
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert!(
+            observed.lock().unwrap().contains(&false),
+            "failing write must report false to on_pass"
+        );
+        fail.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let _ = tx_stop.send(true);
+        let _ = task.await;
+        assert!(
+            *observed.lock().unwrap().last().unwrap(),
+            "recovery must report true to on_pass"
+        );
     }
 }

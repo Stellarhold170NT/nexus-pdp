@@ -238,6 +238,7 @@ pub struct HubChangeSource {
     inner: Mutex<FeedBuffer>,
     state: watch::Sender<FeedState>,
     unapplicable: watch::Sender<Option<UnapplicableEntry>>,
+    kv_caught_up: watch::Sender<bool>,
     ack_notify: Notify,
 }
 
@@ -376,6 +377,7 @@ impl HubChangeSource {
             }),
             state: watch::Sender::new(FeedState::Starting),
             unapplicable: watch::Sender::new(None),
+            kv_caught_up: watch::Sender::new(false),
             ack_notify: Notify::new(),
         }
     }
@@ -490,6 +492,46 @@ impl HubChangeSource {
     #[must_use]
     pub fn unapplicable(&self) -> watch::Receiver<Option<UnapplicableEntry>> {
         self.unapplicable.subscribe()
+    }
+
+    /// Signals `true` once both KV planes (`policy-data` and `policy-files`)
+    /// have completed their initial backlog (`pending == 0` in the `JetStream`
+    /// ack subject, or an empty consumer on bind) and every buffered KV entry
+    /// has settled onto the snapshot store.
+    #[must_use]
+    pub fn kv_caught_up(&self) -> watch::Receiver<bool> {
+        self.kv_caught_up.subscribe()
+    }
+
+    fn mark_empty_kv_planes(&self, empty: [bool; 2]) {
+        if empty[0] {
+            self.mark_kv_plane_empty(KvPlane::PolicyData);
+        }
+        if empty[1] {
+            self.mark_kv_plane_empty(KvPlane::PolicyFiles);
+        }
+    }
+
+    fn mark_kv_plane_empty(&self, plane: KvPlane) {
+        let plane_idx = match plane {
+            KvPlane::PolicyData => 0,
+            KvPlane::PolicyFiles => 1,
+        };
+        let caught_up = {
+            let mut buffer = self.lock();
+            buffer.kv_pass_active[plane_idx] = false;
+            Self::is_kv_caught_up(&buffer)
+        };
+        if caught_up {
+            let _ = self.kv_caught_up.send(true);
+        }
+    }
+
+    fn is_kv_caught_up(buffer: &FeedBuffer) -> bool {
+        !buffer.kv_pass_active[0]
+            && !buffer.kv_pass_active[1]
+            && buffer.kv_entries.is_empty()
+            && buffer.kv_reconciles.is_empty()
     }
 
     fn start_link(&self, link_id: u64, kv_deliver_subjects: Vec<String>) {
@@ -1030,6 +1072,8 @@ struct FeedLink {
     /// A consumer stalled on an earlier connection: the feed stays down
     /// until this one has outlived the time a stall takes to show.
     up_hold: Option<UpHold>,
+    /// KV planes whose bind answer reported zero delivered and zero pending.
+    empty_kv_planes: [bool; 2],
 }
 
 impl FeedLink {
@@ -1555,6 +1599,7 @@ impl FeedSupervisor {
                 kv_deliver_subjects,
                 early: Vec::new(),
                 progress: Vec::new(),
+                empty_kv_planes: [false, false],
                 acks_unproven: self.acks == AckAccess::Denied,
                 ack_probed: false,
                 stall_budget: self.timing.stall_budget,
@@ -1581,9 +1626,9 @@ impl FeedSupervisor {
         mut link: FeedLink,
         source: &Weak<HubChangeSource>,
     ) -> Option<FeedFailure> {
-        source
-            .upgrade()?
-            .start_link(link.id, std::mem::take(&mut link.kv_deliver_subjects));
+        let src = source.upgrade()?;
+        src.start_link(link.id, std::mem::take(&mut link.kv_deliver_subjects));
+        src.mark_empty_kv_planes(link.empty_kv_planes);
         let connected_at = Instant::now();
         let mut quiet_reported = false;
         let mut stuck_down = false;
@@ -1863,6 +1908,13 @@ async fn subscribe(
     for binding in bindings {
         let answer = bind_consumer(link, binding, &inbox).await?;
         settle_bind(link, binding, &answer);
+        if answer.num_pending == Some(0) && answer.delivered == 0 {
+            if binding.stream == "KV_POLICY_DATA" {
+                link.empty_kv_planes[0] = true;
+            } else if binding.stream == "KV_POLICY_FILES" {
+                link.empty_kv_planes[1] = true;
+            }
+        }
     }
     link.pongs_owed = link.pongs_owed.saturating_add(1);
     reply(&mut link.wire, b"PING\r\n").await
@@ -2091,6 +2143,8 @@ struct BindAnswer {
     delivered: u64,
     /// The ack policy is `flow_control`.
     acks_by_flow_control: bool,
+    /// Remaining pending messages reported by `JetStream` on bind.
+    num_pending: Option<u64>,
 }
 
 /// The bind verdict: a `JetStream` response with an `error` member is the
@@ -2130,6 +2184,7 @@ fn consumer_bind_verdict(response: &[u8]) -> Result<BindAnswer, String> {
             .filter(|_| restarted)
             .unwrap_or(0),
         acks_by_flow_control: value["config"]["ack_policy"] == "flow_control",
+        num_pending: value["num_pending"].as_u64(),
     })
 }
 
@@ -2453,7 +2508,7 @@ impl ChangeSource for KvSourceView {
         if entries.is_empty() {
             return;
         }
-        let (unapplicable, wake) = {
+        let (unapplicable, wake, caught_up) = {
             let mut buffer = self.source.lock();
             let had_failing = !buffer.failing.is_empty();
             for entry in entries {
@@ -2481,10 +2536,14 @@ impl ChangeSource for KvSourceView {
                     }
                 }
             }
+            let caught_up = HubChangeSource::is_kv_caught_up(&buffer);
             let wake =
                 !buffer.ready_frames.is_empty() || !buffer.failing.is_empty() || had_failing;
-            (buffer.first_refused(), wake)
+            (buffer.first_refused(), wake, caught_up)
         };
+        if caught_up {
+            let _ = self.source.kv_caught_up.send(true);
+        }
         self.source.publish_unapplicable(unapplicable);
         if wake {
             self.source.ack_notify.notify_one();
