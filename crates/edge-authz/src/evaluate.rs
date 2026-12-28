@@ -125,7 +125,7 @@ async fn read_document(
     timeout: Duration,
 ) -> Result<Option<Value>, ApiError> {
     let mut body = state
-        .opa()
+        .opa_for(document)
         .send(&format!("v1/data/{document}"), input, timeout)
         .await?;
     let result = body.get_mut("result").map(Value::take);

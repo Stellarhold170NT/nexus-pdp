@@ -592,7 +592,7 @@ mod forward_plane {
                 edge_config::Config::load(&mut env, || Some(8 * 1024 * 1024 * 1024)).unwrap();
             let state = Arc::new(edge_health::HealthState::new(None));
             let forward = ForwardState::from_config(&config).unwrap();
-            let router = crate::wiring::public_router(Arc::clone(&state), &config, None)
+            let router = crate::wiring::public_router(Arc::clone(&state), &config, None, None)
                 .merge(forward_router(Arc::new(forward)));
             let pdp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let pdp_addr = pdp.local_addr().unwrap();
@@ -1002,6 +1002,7 @@ struct HubSide {
     stop_rx: watch::Receiver<bool>,
     /// The environment and account served, as the bundle names them.
     identity: Option<edge_store::Identity>,
+    isolated_opa_port: Option<u16>,
 }
 
 /// How long the tasks of the hub side get to end on the close path.
@@ -1174,6 +1175,9 @@ async fn boot_hub(
 
     let nats_spec = leaf_child(config, &pipeline_config.bundle)?;
     let engine_spec = engine::child_spec(config).map_err(|e| format!("the policy engine: {e}"))?;
+    let isolated_opa_port = engine::pick_loopback_port().map_err(|e| format!("isolated OPA port: {e}"))?;
+    let isolated_spec = engine::isolated_child_spec(config, isolated_opa_port)
+        .map_err(|e| format!("isolated policy engine: {e}"))?;
 
     // The feed waits for the signup's grant and keeps itself alive from
     // then on. It fails only on a hub address no retry can mend, so it is
@@ -1226,6 +1230,7 @@ async fn boot_hub(
     });
 
     let mut tasks = spawn_sync_tasks(config, store, kv_store, &feed.source, Arc::clone(state), staleness, &closing_rx);
+    tasks.push(tokio::spawn(engine::supervise_isolated_opa(isolated_spec, closing_rx.clone())));
     tasks.push(tokio::spawn(plane.run(closing_rx)));
     tasks.push(feed.task);
 
@@ -1237,6 +1242,7 @@ async fn boot_hub(
         gate_rx,
         stop_rx,
         identity: Some(identity),
+        isolated_opa_port: Some(isolated_opa_port),
     })
 }
 
@@ -1349,6 +1355,7 @@ async fn boot_hub_side(
             gate_rx: watch::channel(GateSet::Offline).1,
             stop_rx: watch::channel(false).1,
             identity: None,
+            isolated_opa_port: None,
         })
     } else {
         boot_hub(config, state, store, holders).await
@@ -1504,7 +1511,12 @@ async fn serve_public(
     let forward = forward_plane::ForwardState::from_config(config);
     let environment = handles.hub.identity.as_ref().map(|id| id.environment.clone());
     let public_router = match forward {
-        Ok(forward) => wiring::public_router(Arc::clone(&state), config, environment)
+        Ok(forward) => wiring::public_router(
+            Arc::clone(&state),
+            config,
+            environment,
+            handles.hub.isolated_opa_port,
+        )
             .merge(forward_plane::forward_router(Arc::new(forward))),
         Err(err) => {
             tracing::error!("failed to build the forwarding plane: {err}");

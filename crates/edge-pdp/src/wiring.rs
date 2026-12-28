@@ -50,8 +50,14 @@ pub fn public_router(
     state: Arc<HealthState>,
     config: &Config,
     environment: Option<String>,
+    isolated_opa_port: Option<u16>,
 ) -> Router {
-    let authz = edge_authz::AuthzState::from_config(config, Arc::clone(&state));
+    let isolated_url = isolated_opa_port.map(|p| format!("http://127.0.0.1:{p}"));
+    let authz = edge_authz::AuthzState::from_config_with_isolated_opa(
+        config,
+        Arc::clone(&state),
+        isolated_url,
+    );
     authz.set_env_id(environment);
     public_health_router(state).merge(edge_authz::public_router(authz))
 }
@@ -100,7 +106,7 @@ mod tests {
     #[tokio::test]
     async fn the_public_router_serves_the_health_and_decision_surfaces() {
         let state = Arc::new(HealthState::new(None));
-        let router = public_router(Arc::clone(&state), &config(Some("key-1")), None);
+        let router = public_router(Arc::clone(&state), &config(Some("key-1")), None, None);
 
         // The port-7000 health routes are mounted (CONTRACT §6): /health
         // answers 200 from the moment the port opens, /ready mirrors the
@@ -175,7 +181,7 @@ mod tests {
         // A route owned by each side of the merge must answer, so a silent
         // merge failure cannot drop one surface while the other still works.
         let state = Arc::new(HealthState::new(None));
-        let router = public_router(Arc::clone(&state), &config(Some("key-1")), None);
+        let router = public_router(Arc::clone(&state), &config(Some("key-1")), None, None);
         for (method, path) in [
             ("GET", "/health"),
             ("GET", "/healthy"),

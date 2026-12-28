@@ -90,6 +90,10 @@ pub const DEFAULT_ABAC_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// and the two deadlines of CONTRACT §5.3.
 pub struct AuthzState {
     opa: opa::OpaClient,
+    /// Isolated OPA client for `permit/user_permissions` (which invokes
+    /// `permitio.query_engine.all_user_roles`, ADR-011). Defaults to the
+    /// primary OPA client when no isolated URL is configured.
+    user_permissions_opa: opa::OpaClient,
     /// The Nexus PDP API key presented as `Bearer <key>` (CONTRACT §2). The
     /// lock lets the identity work adopt a derived key while serving.
     api_key: RwLock<Option<Secret>>,
@@ -113,9 +117,20 @@ impl AuthzState {
     /// key through [`AuthzState::set_api_key`] once established — every
     /// request answers 401 until then.
     pub fn from_config(config: &Config, health: Arc<HealthState>) -> Arc<AuthzState> {
+        Self::from_config_with_isolated_opa(config, health, None)
+    }
+
+    /// Builds the state from configuration, routing `permit/user_permissions`
+    /// to `user_permissions_opa_base_url` when provided (ADR-011).
+    pub fn from_config_with_isolated_opa(
+        config: &Config,
+        health: Arc<HealthState>,
+        user_permissions_opa_base_url: Option<String>,
+    ) -> Arc<AuthzState> {
         Self::new(
             AuthzConfig {
                 opa_base_url: format!("http://127.0.0.1:{}", config.storage.opa_port),
+                user_permissions_opa_base_url,
                 opa_bearer: config.inventory.opa_listener_token.clone(),
                 api_key: config.credentials.api_key.clone(),
                 debug: config.behavior.debug,
@@ -136,8 +151,13 @@ impl AuthzState {
 
     /// Builds the state from explicit wiring values.
     pub fn new(config: AuthzConfig, health: Arc<HealthState>) -> Arc<AuthzState> {
+        let up_url = config
+            .user_permissions_opa_base_url
+            .unwrap_or_else(|| config.opa_base_url.clone());
+        let user_permissions_opa = opa::OpaClient::new(up_url, config.opa_bearer.clone());
         Arc::new(AuthzState {
             opa: opa::OpaClient::new(config.opa_base_url, config.opa_bearer),
+            user_permissions_opa,
             api_key: RwLock::new(config.api_key),
             env_id: RwLock::new(None),
             policy_missing: AtomicBool::new(false),
@@ -197,9 +217,15 @@ impl AuthzState {
         self.health.set_policy_missing(missing);
     }
 
-    /// The OPA client every decision flows through.
-    pub(crate) fn opa(&self) -> &opa::OpaClient {
-        &self.opa
+    /// The OPA client for a given query path: `permit/user_permissions`
+    /// routes to the isolated OPA client (ADR-011); all other paths use the
+    /// primary OPA client.
+    pub(crate) fn opa_for(&self, path: &str) -> &opa::OpaClient {
+        if path == "permit/user_permissions" {
+            &self.user_permissions_opa
+        } else {
+            &self.opa
+        }
     }
 
     /// The decision cache, when wiring enabled it.
@@ -213,6 +239,9 @@ pub struct AuthzConfig {
     /// The loopback base URL of OPA, `http://127.0.0.1:{EDGE_OPA_PORT}`
     /// (IMAGE-FOOTPRINT §5: the reference dials `http://127.0.0.1:8181`).
     pub opa_base_url: String,
+    /// Optional isolated OPA base URL for `permit/user_permissions` (ADR-011).
+    /// When `None`, falls back to `opa_base_url`.
+    pub user_permissions_opa_base_url: Option<String>,
     /// `EDGE_OPA_LISTENER_TOKEN`, presented as the OPA request bearer when
     /// set.
     pub opa_bearer: Option<Secret>,
@@ -591,5 +620,50 @@ mod tests {
         let calls = opa.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1["checks"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn user_permissions_isolates_from_primary_opa_so_checks_survive_isolated_failure() {
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+
+        let (state, primary) = test_support::fixture_with_isolated_opa(
+            Some("right"),
+            Some(format!("http://127.0.0.1:{dead_port}")),
+        )
+        .await;
+        primary.reply_with(serde_json::json!({"result": {"allow": true}}));
+        let router = public_router(state);
+
+        // 1. /user-permissions hits the dead isolated OPA and fails without touching primary.
+        let up_resp = call(
+            router.clone(),
+            "/user-permissions",
+            Some(auth_header("right").as_str()),
+            Some("application/json"),
+            r#"{"user":{"key":"alice"}}"#,
+        )
+        .await;
+        assert!(
+            up_resp.status().is_server_error(),
+            "expected 5xx when isolated OPA is down, got {}",
+            up_resp.status()
+        );
+        primary.expect_no_calls();
+
+        // 2. /allowed still hits primary OPA and answers 200 OK.
+        let check_resp = call(
+            router,
+            "/allowed",
+            Some(auth_header("right").as_str()),
+            Some("application/json"),
+            CHECK,
+        )
+        .await;
+        assert_eq!(check_resp.status(), StatusCode::OK);
+        let calls = primary.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "/v1/data/permit/check");
     }
 }

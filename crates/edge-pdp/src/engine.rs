@@ -83,6 +83,77 @@ pub fn child_spec(config: &Config) -> std::io::Result<ChildSpec> {
     Ok(spec)
 }
 
+/// Picks an available loopback port for the isolated `user_permissions` OPA.
+///
+/// # Errors
+/// Returns the bind error if no loopback port can be reserved.
+pub fn pick_loopback_port() -> std::io::Result<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    Ok(listener.local_addr()?.port())
+}
+
+/// Builds the isolated OPA child spec on `port` sharing the primary engine's
+/// config and authz guard (ADR-011).
+///
+/// # Errors
+/// Returns the error of [`child_spec`].
+pub fn isolated_child_spec(config: &Config, port: u16) -> std::io::Result<ChildSpec> {
+    let mut spec = child_spec(config)?;
+    if let Some(pos) = spec.args.iter().position(|a| a == "--addr") {
+        if let Some(slot) = spec.args.get_mut(pos + 1) {
+            *slot = format!("127.0.0.1:{port}");
+        }
+    }
+    spec.probe = None;
+    spec.ready = None;
+    Ok(spec)
+}
+
+/// Runs the isolated `user_permissions` OPA child independently of the primary
+/// supervisor (ADR-011). A crash in `permitio.query_engine.all_user_roles`
+/// restarts only this child and never affects the primary OPA or readiness.
+pub async fn supervise_isolated_opa(
+    spec: ChildSpec,
+    mut closing: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        if *closing.borrow_and_update() {
+            return;
+        }
+        let mut cmd = tokio::process::Command::new(&spec.program);
+        cmd.args(&spec.args)
+            .envs(spec.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                tracing::warn!(error = %err, "isolated OPA failed to spawn; retrying");
+                let _ = tokio::time::timeout(Duration::from_millis(500), closing.changed()).await;
+                continue;
+            }
+        };
+        tokio::select! {
+            status = child.wait() => {
+                if *closing.borrow_and_update() {
+                    return;
+                }
+                tracing::warn!(?status, "isolated user_permissions OPA exited; restarting");
+                let _ = tokio::time::timeout(Duration::from_millis(200), closing.changed()).await;
+            }
+            _ = closing.changed() => {
+                if *closing.borrow_and_update() {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 fn engine_config(config: &Config, query_token: &Secret) -> serde_json::Value {
     let whole_secs = |delay: Option<Duration>, default: u64| {
         delay.map_or(default, |delay| delay.as_secs().max(1))

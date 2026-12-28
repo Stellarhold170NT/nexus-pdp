@@ -53,6 +53,13 @@ impl FixtureOpa {
 /// with the given bearer as the Nexus PDP API key, the environment `env`,
 /// and the cache enabled.
 pub(crate) async fn fixture(api_key: Option<&str>) -> (Arc<AuthzState>, FixtureOpa) {
+    fixture_with_isolated_opa(api_key, None).await
+}
+
+pub(crate) async fn fixture_with_isolated_opa(
+    api_key: Option<&str>,
+    user_permissions_opa_base_url: Option<String>,
+) -> (Arc<AuthzState>, FixtureOpa) {
     let inner = Arc::new(FixtureInner {
         reply: Mutex::new(json!({"result": {"allow": true, "result": true}})),
         calls: Mutex::new(Vec::new()),
@@ -83,7 +90,8 @@ pub(crate) async fn fixture(api_key: Option<&str>) -> (Arc<AuthzState>, FixtureO
 
     let state = AuthzState::new(
         AuthzConfig {
-            opa_base_url: format!("http://{addr}"),
+            user_permissions_opa_base_url,
+                opa_base_url: format!("http://{addr}"),
             opa_bearer: None,
             api_key: api_key.map(|key| key.to_string().into()),
             debug: false,

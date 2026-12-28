@@ -219,6 +219,7 @@ impl Pdp {
 
         let state = AuthzState::new(
             AuthzConfig {
+                user_permissions_opa_base_url: None,
                 opa_base_url: format!("http://127.0.0.1:{port}"),
                 opa_bearer: None,
                 api_key: Some(KEY.to_string().into()),
