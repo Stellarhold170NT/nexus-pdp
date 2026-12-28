@@ -23,6 +23,7 @@ use crate::evaluate::{
     build_opa_input, run_authorized_users, run_user_permissions, TENANT_TYPE,
 };
 use crate::extract::PlainJson;
+use crate::ids;
 use crate::queries::{AuthorizedUsersQuery, UserPermissionsQuery};
 use crate::{finish_decision, AuthzState, StaleSnapshot};
 
@@ -291,6 +292,24 @@ pub(crate) async fn action_handler(
 ) -> Response {
     if let Err(response) = require_bearer(&state, &headers) {
         return response;
+    }
+    let resource_ok = match &request.resource.id {
+        Some(id) => ids::is_own_instance(&request.resource.r#type, id),
+        None => ids::is_own(&request.resource.r#type),
+    };
+    if !resource_ok {
+        return finish_decision(
+            (
+                StatusCode::OK,
+                Json(ActionSearchResponse {
+                    results: Vec::new(),
+                    page: Some(empty_page()),
+                    context: None,
+                }),
+            )
+                .into_response(),
+            snapshot,
+        );
     }
     let resource_type = request.resource.r#type.clone();
     let query = UserPermissionsQuery::from(request);

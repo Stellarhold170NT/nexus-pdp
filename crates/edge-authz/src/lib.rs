@@ -59,6 +59,7 @@ mod cache;
 mod error;
 mod evaluate;
 mod extract;
+mod ids;
 mod lists;
 mod opa;
 mod queries;
@@ -442,5 +443,152 @@ mod tests {
         assert_eq!(state.decision_timeout, Duration::from_millis(1500));
         assert_eq!(state.list_timeout, DEFAULT_ABAC_LIST_TIMEOUT);
         assert!(state.cache().is_none()); // The rebuild starts with the cache disabled (CONTRACT §3.7).
+    }
+
+    /// Table-driven per-endpoint tests for ambiguous ids (`#`, `%XX`, `:` in
+    /// resource type with key) versus non-confusing ids (`?`, control chars,
+    /// dot segments, emails, slashes, colons, unicode). Ambiguous ids are
+    /// refused before OPA in the normal deny / empty-listing shape.
+    #[tokio::test]
+    async fn ambiguous_ids_are_refused_before_opa_on_every_endpoint() {
+        use axum::body::to_bytes;
+        use serde_json::json;
+
+        let bad_ids = ["x/triples#y", "alice#admin", "a%20b", "%62ig boss", "50%"];
+        for bad in bad_ids {
+            let (state, opa) = fixture(Some("right")).await;
+            let router = public_router(state);
+            let auth = auth_header("right");
+
+            // 1. POST /allowed
+            let body = json!({"user": {"key": bad}, "action": "read", "resource": {"type": "doc", "tenant": "t1"}}).to_string();
+            let resp = call(router.clone(), "/allowed", Some(&auth), Some("application/json"), &body).await;
+            assert_eq!(resp.status(), StatusCode::OK, "/allowed {bad}");
+            let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v["allow"], json!(false), "/allowed {bad}");
+
+            // 2. POST /allowed/bulk (all bad -> zero OPA calls)
+            let body = json!([
+                {"user": {"key": bad}, "action": "read", "resource": {"type": "doc", "tenant": "t1"}},
+                {"user": {"key": "ann"}, "action": "read", "resource": {"type": "doc", "key": bad, "tenant": "t1"}}
+            ]).to_string();
+            let resp = call(router.clone(), "/allowed/bulk", Some(&auth), Some("application/json"), &body).await;
+            assert_eq!(resp.status(), StatusCode::OK, "/allowed/bulk {bad}");
+            let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v["allow"][0]["allow"], json!(false));
+            assert_eq!(v["allow"][1]["allow"], json!(false));
+
+            // 3. POST /user-permissions
+            let body = json!({"user": {"key": bad}}).to_string();
+            let resp = call(router.clone(), "/user-permissions", Some(&auth), Some("application/json"), &body).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v, json!({}));
+
+            // 4. POST /user-permissions with filter emptied by ambiguous id
+            let body = json!({"user": {"key": "ann"}, "tenants": [bad]}).to_string();
+            let resp = call(router.clone(), "/user-permissions", Some(&auth), Some("application/json"), &body).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v, json!({}));
+
+            // 5. POST /user-tenants
+            let body = json!({"user": {"key": bad}}).to_string();
+            let resp = call(router.clone(), "/user-tenants", Some(&auth), Some("application/json"), &body).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v, json!([]));
+
+            // 6. POST /authorized_users
+            let body = json!({"action": "read", "resource": {"type": "doc", "key": bad, "tenant": "t1"}}).to_string();
+            let resp = call(router.clone(), "/authorized_users", Some(&auth), Some("application/json"), &body).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v["users"], json!({}));
+
+            // 7. POST /access/v1/evaluation
+            let body = json!({
+                "subject": {"type": "user", "id": bad},
+                "action": {"name": "read"},
+                "resource": {"type": "doc", "id": "1"}
+            }).to_string();
+            let resp = call(router.clone(), "/access/v1/evaluation", Some(&auth), Some("application/json"), &body).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v["decision"], json!(false));
+
+            // 8. POST /access/v1/evaluations
+            let body = json!({
+                "evaluations": [
+                    {"subject": {"type": "user", "id": bad}, "action": {"name": "read"}, "resource": {"type": "doc", "id": "1"}}
+                ]
+            }).to_string();
+            let resp = call(router.clone(), "/access/v1/evaluations", Some(&auth), Some("application/json"), &body).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v["evaluations"][0]["decision"], json!(false));
+
+            // 9. POST /access/v1/search/subject
+            let body = json!({
+                "subject": {"type": "user"},
+                "action": {"name": "read"},
+                "resource": {"type": "doc", "id": bad, "properties": {"tenant": "t1"}}
+            }).to_string();
+            let resp = call(router.clone(), "/access/v1/search/subject", Some(&auth), Some("application/json"), &body).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v["results"], json!([]));
+
+            // 10. POST /access/v1/search/resource
+            let body = json!({
+                "subject": {"type": "user", "id": bad},
+                "action": {"name": "read"},
+                "resource": {"type": "doc"}
+            }).to_string();
+            let resp = call(router.clone(), "/access/v1/search/resource", Some(&auth), Some("application/json"), &body).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v["results"], json!([]));
+
+            // 11. POST /access/v1/search/action (ambiguous resource type with valid tenant)
+            let body = json!({
+                "subject": {"type": "user", "id": "ann"},
+                "action": {"name": "read"},
+                "resource": {"type": bad, "id": "1", "properties": {"tenant": "t1"}}
+            }).to_string();
+            let resp = call(router.clone(), "/access/v1/search/action", Some(&auth), Some("application/json"), &body).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v["results"], json!([]));
+
+            opa.expect_no_calls();
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_refuses_only_ambiguous_items_and_preserves_valid_ones() {
+        use axum::body::to_bytes;
+        use serde_json::json;
+
+        let (state, opa) = fixture(Some("right")).await;
+        opa.reply_with(json!({"result": {"allow": [{"allow": true}, {"allow": true}]}}));
+        let router = public_router(state);
+        let auth = auth_header("right");
+        let body = json!([
+            {"user": {"key": "alice@example.com"}, "action": "read", "resource": {"type": "doc", "key": "a/b:1", "tenant": "t1"}},
+            {"user": {"key": "x/triples#admin"}, "action": "read", "resource": {"type": "doc", "key": "1", "tenant": "t1"}},
+            {"user": {"key": "ann"}, "action": "read", "resource": {"type": "doc:x", "key": "1", "tenant": "t1"}},
+            {"user": {"key": "người dùng"}, "action": "read", "resource": {"type": "doc", "key": "../same?v=1\n", "tenant": "t1"}}
+        ]).to_string();
+        let resp = call(router, "/allowed/bulk", Some(&auth), Some("application/json"), &body).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(v["allow"][0]["allow"], json!(true));
+        assert_eq!(v["allow"][1]["allow"], json!(false));
+        assert_eq!(v["allow"][2]["allow"], json!(false));
+        assert_eq!(v["allow"][3]["allow"], json!(true));
+        let calls = opa.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1["checks"].as_array().unwrap().len(), 2);
     }
 }
