@@ -340,6 +340,8 @@ struct Edge {
     public_port: u16,
     health_port: u16,
     opa_port: u16,
+    /// `PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME`.
+    offline: bool,
 }
 
 /// A test that fails must not leave the children of the edge behind, so
@@ -375,6 +377,7 @@ impl Edge {
             public_port: free_port(),
             health_port: free_port(),
             opa_port: free_port(),
+            offline: false,
         }
     }
 
@@ -386,6 +389,9 @@ impl Edge {
             ["EDGE_QUERY_PORT", "EDGE_BUNDLE_PORT", "EDGE_NATS_CLIENT_PORT", "EDGE_NATS_MONITOR_PORT"]
         {
             command.env(port, free_port().to_string());
+        }
+        if self.offline {
+            command.env("PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME", "true");
         }
         let process = command
             .arg("run")
@@ -667,9 +673,30 @@ async fn the_edge_decides_by_the_policy_the_hub_delivers() {
     }
     assert!(edge.refuses_strangers().await);
 
-    // A restart without the hub serves the volume.
+    // Without the hub and without the opt-in, a restart is refused: the
+    // process fails and nothing is ever allowed (CONTRACT section 7.3).
     edge.stop().await;
     hub.down();
+    edge.start();
+    let started = Instant::now();
+    let status = loop {
+        assert!(!edge.is_open().await, "the refused start opened the public port");
+        assert_eq!(edge.allowed("cid").await, None);
+        assert_eq!(edge.decide("cid").await, None);
+        if let Some(status) = edge.process.as_mut().unwrap().0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "the refused start did not exit");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(status.code(), Some(1));
+    edge.process = None;
+    let log = edge.log();
+    assert!(log.contains("the hub is unreachable, and offline serving is off"));
+    assert!(log.contains("establish identity: the hub is unreachable"));
+
+    // With the opt-in, a restart without the hub serves the volume.
+    edge.offline = true;
     edge.start();
     edge.until("the edge serves its volume", || edge.is_open()).await;
     edge.until_state("serving_stale").await;

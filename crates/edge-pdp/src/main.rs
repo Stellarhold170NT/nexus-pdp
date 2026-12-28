@@ -1106,6 +1106,10 @@ async fn boot_hub(
         hub = %bundle.nats_url,
         "the bootstrap bundle establishes the served identity"
     );
+    let offline_allowed = config.offline.allow_unprotected_volume;
+    if !offline_allowed {
+        refuse_unreachable_hub(&bundle).await?;
+    }
 
     let served = served_state(config, &store).await;
     let identity = edge_store::Identity::new(environment.clone(), bundle.account_pub.clone());
@@ -1176,6 +1180,7 @@ async fn boot_hub(
         gate_tx,
         stop_tx,
         fresh_anchor: fresh_at_millis,
+        offline_allowed,
     };
     let feed_state = feed.state;
     let pipeline = tokio::spawn(async move {
@@ -1209,6 +1214,25 @@ async fn boot_hub(
         stop_rx,
         identity: Some(identity),
     })
+}
+
+/// The WARN line of a start the unreachable hub fails (CONTRACT §7.3).
+const OFFLINE_SERVING_OFF: &str = "the hub is unreachable, and offline serving is off";
+
+/// Fails the start on an unreachable hub, before any child runs or any
+/// data of the volume is served (CONTRACT §7.3).
+///
+/// # Errors
+/// Returns `the hub is unreachable`, or the parse error of the hub address.
+async fn refuse_unreachable_hub(bundle: &edge_sync::BootstrapCredsBundle) -> Result<(), String> {
+    let address = edge_sync::HubAddress::of(bundle).map_err(|e| e.to_string())?;
+    match edge_sync::probe_hub(&address).await {
+        edge_sync::HubReachability::Reachable => Ok(()),
+        edge_sync::HubReachability::Unreachable { reason } => {
+            tracing::warn!(hub = %address.host, %reason, "{OFFLINE_SERVING_OFF}");
+            Err("the hub is unreachable".to_string())
+        }
+    }
 }
 
 /// The cadence of the ingest leg's pull passes over the buffered feed.
@@ -1272,6 +1296,9 @@ struct HubHealthReporter {
     /// The `FRESH` time of the served data (CONTRACT §7.3): an offline
     /// start's stale episode begins there, not at the boot moment.
     fresh_anchor: Option<i64>,
+    /// `PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME`: without it no offline
+    /// gate opens (CONTRACT §7.3).
+    offline_allowed: bool,
 }
 
 /// The wall-clock moment `millis` since the Unix epoch names.
@@ -1293,6 +1320,13 @@ impl edge_sync::HubReporter for HubHealthReporter {
     }
 
     fn gate(&self, gate: GateSet) {
+        // The hub can drop between the start's own probe and the signup:
+        // the offline gate stays shut and the process stops.
+        if gate == GateSet::Offline && !self.offline_allowed {
+            tracing::warn!("{OFFLINE_SERVING_OFF}");
+            let _ = self.stop_tx.send(true);
+            return;
+        }
         match gate {
             GateSet::Offline => {
                 // The offline serve is stale from the `FRESH` time of the
@@ -1931,6 +1965,7 @@ mod tests {
             .and_then(|d| i64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
         let reporter = HubHealthReporter {
+            offline_allowed: true,
             state: Arc::clone(&state),
             staleness: Arc::new(policy::Staleness::new(Arc::clone(&state))),
             gate_tx,
@@ -2572,6 +2607,11 @@ mod tests {
                 root.join("runtime").display().to_string(),
             ),
             ("EDGE_DB_PATH".to_string(), root.join("db").display().to_string()),
+            // Without the opt-in the start fails at once (CONTRACT §7.3).
+            (
+                "PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME".to_string(),
+                "true".to_string(),
+            ),
         ]);
         let state = Arc::new(HealthState::new(None));
         let store = Arc::new(edge_store::EdgeStore::open_in_memory().await.unwrap());
