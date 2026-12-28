@@ -3,14 +3,15 @@
 //! `EDGE_PARALLELISM` (CONTRACT §5.3). The PDP never applies a write of its
 //! own; everything it serves arrives through this path (ADR-006).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::Semaphore;
 
-use crate::source::ChangeSource;
-use crate::types::{ApplyOutcome, ChangeTransaction, SyncError};
+use crate::source::{ChangeSource, EntryReport, Settlement};
+use crate::types::{ApplyOutcome, ChangeTransaction, SyncError, TransactionId};
 
 /// Where an ingest pass starts to ask the source for changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +96,24 @@ pub trait ChangeApplier: Send + Sync {
     ) -> Result<Option<Vec<ApplyOutcome>>, SyncError> {
         Ok(None)
     }
+
+    /// Asked about a transaction that failed: why this applier could never
+    /// apply it, whatever the state of its storage, or `None` when a retry
+    /// may succeed. The answer tells an operator whether to look at the
+    /// entry or at the store.
+    async fn refuses(&self, _tx: &ChangeTransaction) -> Option<String> {
+        None
+    }
 }
+
+/// How many windows shorter than the limit one pass reads on behind: a
+/// source may hand out a backlog in small windows. Bounded, so a steady
+/// stream does not keep one pass going for ever.
+const SHORT_WINDOWS: usize = 64;
+
+/// How many failed transactions of one window [`ChangeApplier::refuses`]
+/// is asked about; the others wait for a later window.
+const REFUSAL_CHECKS: usize = 2;
 
 /// How much work one pass of [`Ingestor::catch_up_once`] settled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -114,6 +132,9 @@ pub struct Ingestor<A: ChangeApplier + ?Sized, S: ChangeSource + ?Sized> {
     parallelism: usize,
     poll_interval: Duration,
     batch_limit: u32,
+    /// What [`ChangeApplier::refuses`] said about the transactions that
+    /// failed and have not settled since.
+    refusals: Mutex<HashMap<TransactionId, Option<String>>>,
 }
 
 impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> Ingestor<A, S> {
@@ -132,22 +153,25 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
             parallelism: parallelism.max(1),
             poll_interval,
             batch_limit: 256,
+            refusals: Mutex::default(),
         }
     }
 
     /// One bounded pass: apply as many settled transactions as the batch
-    /// window allows. A hard failure stops the pass at the failed batch;
-    /// positions never advance past a transaction that did not settle.
+    /// window allows, and report each one to the source. A transaction that
+    /// fails holds up neither the rest of its window nor the windows after
+    /// it; it stays with the source, which offers it again. Only a window
+    /// of which nothing settled ends the pass, for then the store itself is
+    /// in trouble, or serves another generation.
     ///
     /// With [`ResumePoint::Everything`] every window asks from the start
-    /// again: a source that hands each change out once drops what lies
-    /// below the asked position, and that may be an entry that arrived
-    /// after the previous window. Only a source that returns the same
-    /// window twice, and so keeps what it handed out, is read forward.
+    /// again: what settled has left the source, and an entry may arrive
+    /// below any position. Only a source that returns the same window
+    /// twice, and so keeps what it handed out, is read forward.
     ///
     /// # Errors
     /// Returns the error of the applied-position view, of the change
-    /// source, or of a transaction application that did not settle. A
+    /// source, or the first one of a transaction that did not settle. A
     /// generation swapped in during the pass ends it this way too; the
     /// next pass resumes from the position of the new generation.
     pub async fn catch_up_once(&self) -> Result<IngestSummary, SyncError> {
@@ -158,28 +182,51 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
             ResumePoint::Everything => 1,
         };
         let mut previous: Vec<ChangeTransaction> = Vec::new();
+        let mut failure = None;
+        let mut short_windows = 0;
         loop {
             let batch = self.source.fetch(from, self.batch_limit).await?;
-            let Some(last) = batch.last().map(|tx| tx.position) else {
+            let Some(last) = batch.iter().map(|tx| tx.position).max() else {
                 break;
             };
-            let outcomes = match self.applier.apply_window(&batch).await? {
-                Some(outcomes) => outcomes,
-                None => self.apply_batch(generation, &batch).await?,
+            let results = match self.applier.apply_window(&batch).await {
+                Ok(None) => self.apply_batch(generation, &batch).await,
+                Ok(Some(outcomes)) if outcomes.len() == batch.len() => {
+                    outcomes.into_iter().map(Ok).collect()
+                }
+                Ok(Some(_)) => vec![
+                    Err(SyncError::Apply(
+                        "the window settled without an outcome for each transaction".into()
+                    ));
+                    batch.len()
+                ],
+                Err(error) => vec![Err(error); batch.len()],
             };
-            for outcome in &outcomes {
-                match outcome {
-                    ApplyOutcome::Applied => summary.applied += 1,
-                    ApplyOutcome::Stale => summary.stale += 1,
-                    ApplyOutcome::Replayed => summary.replayed += 1,
+            self.report(&batch, &results).await;
+            let mut settled = false;
+            for (tx, result) in batch.iter().zip(results) {
+                match result {
+                    Ok(outcome) => {
+                        settled = true;
+                        summary.position = summary.position.max(Some(tx.position));
+                        match outcome {
+                            ApplyOutcome::Applied => summary.applied += 1,
+                            ApplyOutcome::Stale => summary.stale += 1,
+                            ApplyOutcome::Replayed => summary.replayed += 1,
+                        }
+                    }
+                    Err(error) => failure = failure.or(Some(error)),
                 }
             }
-            summary.position = summary.position.max(Some(last));
-            if batch.len() < self.batch_limit as usize {
+            if !settled {
                 break;
             }
+            let short = batch.len() < self.batch_limit as usize;
+            short_windows += usize::from(short);
             let read_forward = match resume {
+                ResumePoint::After(_) if short_windows > SHORT_WINDOWS => break,
                 ResumePoint::After(_) => true,
+                ResumePoint::Everything if short => break,
                 ResumePoint::Everything => {
                     from > 1
                         || batch
@@ -189,46 +236,94 @@ impl<A: ChangeApplier + ?Sized + 'static, S: ChangeSource + ?Sized + 'static> In
                 }
             };
             if read_forward {
-                from = last + 1;
+                from = from.max(last + 1);
             }
             previous = batch;
         }
-        Ok(summary)
+        failure.map_or(Ok(summary), Err)
+    }
+
+    /// Tells the source what became of each transaction of one window.
+    async fn report(
+        &self,
+        batch: &[ChangeTransaction],
+        results: &[Result<ApplyOutcome, SyncError>],
+    ) {
+        let mut checks = 0;
+        let mut entries = Vec::with_capacity(batch.len());
+        for (transaction, result) in batch.iter().zip(results) {
+            let settlement = match result {
+                Ok(_) => {
+                    self.refusals().remove(&transaction.transaction_id);
+                    Settlement::Settled
+                }
+                Err(error) => {
+                    let known = self.refusals().get(&transaction.transaction_id).cloned();
+                    let refusal = match known {
+                        Some(refusal) => refusal,
+                        None if checks < REFUSAL_CHECKS => {
+                            checks += 1;
+                            let refusal = self.applier.refuses(transaction).await;
+                            self.refusals()
+                                .insert(transaction.transaction_id.clone(), refusal.clone());
+                            refusal
+                        }
+                        None => None,
+                    };
+                    refusal.map_or_else(
+                        || Settlement::Failed(error.to_string()),
+                        Settlement::Refused,
+                    )
+                }
+            };
+            entries.push(EntryReport {
+                transaction,
+                settlement,
+            });
+        }
+        self.source.report(&entries);
+    }
+
+    fn refusals(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<TransactionId, Option<String>>> {
+        self.refusals.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Applies one batch concurrently; the semaphore bounds in-flight
     /// transactions. The convergent merge makes the application
     /// order-independent (CONTRACT §8), so out-of-order completion inside
-    /// a batch is safe; a hard error aborts the whole batch.
+    /// a batch is safe. One result per transaction, in order: a failure
+    /// says nothing about the others.
     async fn apply_batch(
         &self,
         generation: u64,
         batch: &[ChangeTransaction],
-    ) -> Result<Vec<ApplyOutcome>, SyncError> {
+    ) -> Vec<Result<ApplyOutcome, SyncError>> {
         let semaphore = Arc::new(Semaphore::new(self.parallelism));
         let mut handles = Vec::with_capacity(batch.len());
         for tx in batch {
-            let permit =
-                semaphore.clone().acquire_owned().await.map_err(|_| {
-                    SyncError::Apply("ingest semaphore closed while applying".into())
-                })?;
+            // Nothing closes the semaphore; without a permit the
+            // transaction would only run beside the others.
+            let permit = semaphore.clone().acquire_owned().await.ok();
             let applier = self.applier.clone();
             let tx = tx.clone();
             handles.push(tokio::spawn(async move {
                 let outcome = applier.apply_in(generation, &tx).await;
                 drop(permit);
-                (tx.position, outcome)
+                outcome
             }));
         }
-        let mut outcomes = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let (position, outcome) = handle
+        let mut results = Vec::with_capacity(handles.len());
+        for (handle, tx) in handles.into_iter().zip(batch) {
+            let result = handle
                 .await
-                .map_err(|join| SyncError::Apply(format!("ingest task failed: {join}")))?;
-            outcomes
-                .push(outcome.map_err(|e| SyncError::Apply(format!("position {position}: {e}")))?);
+                .unwrap_or_else(|join| Err(SyncError::Apply(format!("ingest task failed: {join}"))));
+            results.push(result.map_err(|e| {
+                SyncError::Apply(format!("position {}: {e}", tx.position))
+            }));
         }
-        Ok(outcomes)
+        results
     }
 
     /// Runs until `shutdown` closes, catching up once per poll interval.
