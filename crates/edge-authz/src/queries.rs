@@ -258,8 +258,13 @@ pub struct UserPermissionsQuery {
     /// List of tenant identifiers to check
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenants: Option<Vec<String>>,
-    /// List of resource identifiers to check
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// List of resource identifiers to check; the policy reads them as
+    /// `resource_instances`
+    #[serde(
+        default,
+        rename(serialize = "resource_instances"),
+        skip_serializing_if = "Option::is_none"
+    )]
     pub resources: Option<Vec<String>>,
     /// List of resource types to check
     #[serde(default, skip_serializing_if = "Option::is_none")]

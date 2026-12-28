@@ -1129,6 +1129,8 @@ dependencies = [
  "axum",
  "edge-config",
  "edge-health",
+ "edge-query",
+ "edge-store",
  "http-body-util",
  "hyper",
  "hyper-util",

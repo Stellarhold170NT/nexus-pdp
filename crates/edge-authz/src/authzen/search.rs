@@ -15,11 +15,13 @@ use serde_json::Value;
 
 use crate::authzen::common::{AuthZenError, PageRequest, PageResponse};
 use crate::authzen::schema::{
-    AuthZenAction, AuthZenResource, AuthZenSubject, SubjectSearchSubject,
+    take_tenant, AuthZenAction, AuthZenResource, AuthZenSubject, SubjectSearchSubject,
 };
 use crate::bearer::require_bearer;
 use crate::error::ApiError;
-use crate::evaluate::{build_opa_input, run_authorized_users, run_user_permissions};
+use crate::evaluate::{
+    build_opa_input, run_authorized_users, run_user_permissions, TENANT_TYPE,
+};
 use crate::extract::PlainJson;
 use crate::queries::{AuthorizedUsersQuery, UserPermissionsQuery};
 use crate::{finish_decision, AuthzState, StaleSnapshot};
@@ -154,11 +156,7 @@ pub struct ResourceSearchResponse {
 
 impl From<ResourceSearchRequest> for UserPermissionsQuery {
     fn from(request: ResourceSearchRequest) -> Self {
-        // The replaced code base stringifies the tenant with
-        // `Value::to_string()`, so a JSON string arrives at OPA still
-        // quoted ("\"acme\""); replicated verbatim for wire parity.
-        let mut properties = request.resource.properties.unwrap_or_default();
-        let tenant = properties.remove("tenant").map(|value| value.to_string());
+        let tenant = take_tenant(&mut request.resource.properties.unwrap_or_default());
         UserPermissionsQuery {
             user: request.subject.into(),
             tenants: tenant.map(|tenant| vec![tenant]),
@@ -193,6 +191,10 @@ pub(crate) async fn resource_handler(
     // One entry per unique instance the permissions name.
     let mut unique_resources: HashMap<Option<String>, AuthZenResource> = HashMap::new();
     for entry in permissions.values() {
+        // A role without any permission lists its resource too.
+        if entry.permissions.is_empty() {
+            continue;
+        }
         if let Some(details) = &entry.resource {
             let properties = if details.attributes.is_empty() {
                 None
@@ -257,19 +259,25 @@ pub struct ActionSearchResponse {
 
 impl From<ActionSearchRequest> for UserPermissionsQuery {
     fn from(request: ActionSearchRequest) -> Self {
-        // The same `Value::to_string()` quirk as the resource search: a
-        // JSON-string tenant reaches OPA quoted ("\"acme\"").
-        let tenant = request
+        let tenant = take_tenant(&mut request.resource.properties.unwrap_or_default());
+        let mut types = vec![request.resource.r#type];
+        let mut instances = request
             .resource
-            .properties
-            .unwrap_or_default()
-            .get("tenant")
-            .map(ToString::to_string);
+            .id
+            .map(|id| vec![format!("{}:{id}", types[0])]);
+        // The roles in the tenant are listed on the tenant itself, which the
+        // filters have to let through.
+        if let Some(tenant) = &tenant {
+            types.push(TENANT_TYPE.to_string());
+            if let Some(instances) = &mut instances {
+                instances.push(format!("{TENANT_TYPE}:{tenant}"));
+            }
+        }
         UserPermissionsQuery {
             user: request.subject.into(),
             tenants: tenant.map(|tenant| vec![tenant]),
-            resources: request.resource.id.map(|id| vec![id]),
-            resource_types: Some(vec![request.resource.r#type]),
+            resources: instances,
+            resource_types: Some(types),
             context: request.context,
         }
     }
@@ -284,6 +292,7 @@ pub(crate) async fn action_handler(
     if let Err(response) = require_bearer(&state, &headers) {
         return response;
     }
+    let resource_type = request.resource.r#type.clone();
     let query = UserPermissionsQuery::from(request);
     let input = match serde_json::to_value(&query) {
         Ok(value) => build_opa_input(value, snapshot, state.debug),
@@ -296,10 +305,17 @@ pub(crate) async fn action_handler(
         Ok(permissions) => permissions,
         Err(err) => return AuthZenError::from(err).into_response(),
     };
-    // The union of every entry's permissions, deduplicated and ordered.
+    // The union of every entry's permissions, deduplicated and ordered. A
+    // role may grant permissions on other types too, each one written as
+    // `TYPE:ACTION`.
     let mut all_permissions: Vec<String> = permissions
         .values()
-        .flat_map(|entry| entry.permissions.iter().cloned())
+        .flat_map(|entry| entry.permissions.iter())
+        .filter(|name| {
+            name.split_once(':')
+                .is_none_or(|(kind, _)| kind == resource_type)
+        })
+        .cloned()
         .collect();
     all_permissions.sort();
     all_permissions.dedup();
@@ -359,7 +375,7 @@ mod tests {
     #[tokio::test]
     async fn the_subject_search_answers_the_users_with_grants() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": {"result": {
+        opa.reply_with(json!({"result": {"authorized_users": {
             "resource": "document:123", "tenant": "default",
             "users": {
                 "alice": [{"user": "alice", "tenant": "default", "resource": "document:123", "role": "reader"}],
@@ -381,10 +397,7 @@ mod tests {
         assert_eq!(answer["page"]["next_token"], Value::Null);
 
         let calls = opa.calls();
-        assert_eq!(
-            calls[0].0,
-            "/v1/data/permit/authorized_users/authorized_users"
-        );
+        assert_eq!(calls[0].0, "/v1/data/permit/authorized_users");
         assert_eq!(calls[0].1["action"], "read");
         assert_eq!(calls[0].1["sdk"], "authzen");
     }
@@ -420,7 +433,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_resource_search_carries_the_quoted_properties_tenant() {
+    async fn the_resource_search_scopes_to_the_properties_tenant() {
         let (state, opa) = fixture(Some("right")).await;
         opa.reply_with(json!({"result": {"permissions": {}}}));
 
@@ -432,10 +445,8 @@ mod tests {
         let response = post_json(router(state), "/access/v1/search/resource", body).await;
         assert_eq!(response.status(), StatusCode::OK);
 
-        // The replaced code base stringifies the tenant value with
-        // `Value::to_string()`, so the JSON string stays quoted on the wire.
         let calls = opa.calls();
-        assert_eq!(calls[0].1["tenants"], json!(["\"acme\""]));
+        assert_eq!(calls[0].1["tenants"], json!(["acme"]));
     }
 
     #[tokio::test]
@@ -460,11 +471,12 @@ mod tests {
 
         let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/user_permissions");
-        // The properties tenant is stringified with `Value::to_string()`,
-        // so the JSON string stays quoted (old-code quirk, wire parity).
-        assert_eq!(calls[0].1["tenants"], json!(["\"acme\""]));
-        assert_eq!(calls[0].1["resources"], json!(["1"]));
-        assert_eq!(calls[0].1["resource_types"], json!(["document"]));
+        assert_eq!(calls[0].1["tenants"], json!(["acme"]));
+        assert_eq!(
+            calls[0].1["resource_instances"],
+            json!(["document:1", "__tenant:acme"])
+        );
+        assert_eq!(calls[0].1["resource_types"], json!(["document", "__tenant"]));
     }
 
     #[tokio::test]
