@@ -87,10 +87,12 @@ pub trait RebuildReporter: Send + Sync {
     fn report(&self, detail: RebuildDetail);
 }
 
-/// No-op reporter for wiring that has no health state yet.
+/// No-op reporter for tests without a health state.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct NoopReporter;
+pub(crate) struct NoopReporter;
 
+#[cfg(test)]
 impl RebuildReporter for NoopReporter {
     fn report(&self, _detail: RebuildDetail) {}
 }
@@ -250,12 +252,14 @@ impl<B: GenerationBuilder + ?Sized, S: GenerationSwapper + ?Sized> RebuildOrches
 /// A [`GenerationBuilder`] over in-memory generations: the unit-test
 /// stand-in and the shape the store has to satisfy.
 #[derive(Default)]
-pub struct MemoryGenerations {
+#[cfg(test)]
+pub(crate) struct MemoryGenerations {
     pub built: std::sync::Mutex<Vec<(String, u64)>>,
     pub free: std::sync::atomic::AtomicU64,
     counter: std::sync::atomic::AtomicU64,
 }
 
+#[cfg(test)]
 #[async_trait]
 impl GenerationBuilder for MemoryGenerations {
     async fn build(&self, envelope: &SnapshotEnvelope) -> Result<String, SyncError> {
@@ -275,6 +279,7 @@ impl GenerationBuilder for MemoryGenerations {
     }
 }
 
+#[cfg(test)]
 #[async_trait]
 impl GenerationSwapper for MemoryGenerations {
     async fn swap(&self, generation: &str) -> Result<(), SyncError> {
@@ -293,9 +298,11 @@ impl GenerationSwapper for MemoryGenerations {
 
 /// A [`RebuildReporter`] that records the last detail: the unit-test
 /// stand-in for the health adapter.
+#[cfg(test)]
 #[derive(Default)]
-pub struct RecordingReporter(pub std::sync::Mutex<Option<RebuildDetail>>);
+pub(crate) struct RecordingReporter(pub std::sync::Mutex<Option<RebuildDetail>>);
 
+#[cfg(test)]
 impl RebuildReporter for RecordingReporter {
     fn report(&self, detail: RebuildDetail) {
         *self
