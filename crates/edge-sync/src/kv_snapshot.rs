@@ -37,7 +37,8 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 
 use crate::ingest::{ChangeApplier, ResumePoint};
-use crate::types::{ApplyOutcome, ChangeTransaction, SyncError};
+use base64::Engine as _;
+use crate::types::{ApplyOutcome, ChangeOperation, ChangeTransaction, OperationAction, SyncError, TransactionId};
 
 /// The hub stream that carries the policy-data entries.
 pub const KV_POLICY_DATA_STREAM: &str = "KV_POLICY_DATA";
@@ -135,6 +136,21 @@ pub enum KvOperation {
 }
 
 /// One decoded KV entry of the hub's cold-start data.
+/// A proven-complete redelivery pass of one KV plane (from sequence 1
+/// through `pending == 0` on one unbroken connection). Applying it
+/// reconciles the plane to hold the exact live keys the hub holds,
+/// removing keys purged without a marker and replacing keys whose
+/// sequences restarted lower after a bucket recreation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KvReconcilePass {
+    pub plane: KvPlane,
+    pub entries: Vec<KvEntry>,
+}
+
+/// Record-key prefix carrying a proven-complete [`KvReconcilePass`] through
+/// the ingest pipeline.
+const KV_RECONCILE_RECORD_PREFIX: &str = "kv-reconcile:";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvEntry {
     /// The plane the entry rode.
@@ -384,6 +400,45 @@ impl PlaneState {
         self.generation += 1;
         (ApplyOutcome::Applied, visible)
     }
+
+    /// Reconciles this plane against a proven-complete redelivery pass:
+    /// keys absent from the pass are removed, and keys whose sequence
+    /// restarted lower (recreated bucket) are replaced with the pass's
+    /// authoritative entry. Returns whether the live state changed.
+    fn reconcile(&mut self, entries: Vec<KvEntry>) -> bool {
+        let mut next_slots: BTreeMap<String, Slot> = BTreeMap::new();
+        let mut max_seq = 0u64;
+        for entry in entries {
+            max_seq = max_seq.max(entry.hub_seq);
+            let replace = next_slots
+                .get(&entry.key)
+                .is_none_or(|existing| entry.hub_seq >= existing.hub_seq);
+            if replace {
+                let value = match entry.operation {
+                    KvOperation::Put => Some(Arc::from(entry.value)),
+                    KvOperation::Delete => None,
+                };
+                next_slots.insert(
+                    entry.key,
+                    Slot {
+                        hub_seq: entry.hub_seq,
+                        value,
+                    },
+                );
+            }
+        }
+        let changed = self.slots.len() != next_slots.len()
+            || self.slots.iter().zip(next_slots.iter()).any(|((k1, s1), (k2, s2))| {
+                k1 != k2 || s1.hub_seq != s2.hub_seq || s1.value != s2.value
+            });
+        if !changed {
+            return false;
+        }
+        self.slots = next_slots;
+        self.through_seq = max_seq;
+        self.generation += 1;
+        true
+    }
 }
 
 /// The current Rego bundle of the policy-files plane.
@@ -531,6 +586,26 @@ impl KvSnapshotStore {
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<KvRevision> {
         self.shared.revision.subscribe()
+    }
+
+    /// Atomically reconciles `pass.plane` to the exact live keys of a
+    /// proven-complete hub redelivery pass and persists it to disk.
+    ///
+    /// # Errors
+    /// Returns [`SyncError::Io`] if persisting the reconciled snapshot fails.
+    pub async fn reconcile_plane(&self, pass: KvReconcilePass) -> Result<bool, SyncError> {
+        let changed = {
+            let mut planes = lock(&self.shared.planes);
+            planes[pass.plane.index()].reconcile(pass.entries)
+        };
+        if changed {
+            self.shared.revision.send_modify(|rev| match pass.plane {
+                KvPlane::PolicyData => rev.policy_data += 1,
+                KvPlane::PolicyFiles => rev.policy_files += 1,
+            });
+            self.settle(pass.plane).await?;
+        }
+        Ok(changed)
     }
 
     /// Returns once the document on disk covers everything merged into
@@ -710,26 +785,48 @@ impl ChangeApplier for KvSnapshotStore {
         &self,
         window: &[ChangeTransaction],
     ) -> Result<Option<Vec<ApplyOutcome>>, SyncError> {
-        let entries: Vec<KvEntry> = window
-            .iter()
-            .map(transaction_to_entry)
-            .collect::<Option<_>>()
-            .ok_or_else(|| {
-                SyncError::Apply(
+        enum KvWork {
+            Entry(KvEntry),
+            Reconcile(KvReconcilePass),
+        }
+        let mut work = Vec::with_capacity(window.len());
+        for transaction in window {
+            if let Some(pass) = transaction_to_reconcile(transaction) {
+                work.push(KvWork::Reconcile(pass));
+            } else if let Some(entry) = transaction_to_entry(transaction) {
+                work.push(KvWork::Entry(entry));
+            } else {
+                return Err(SyncError::Apply(
                     "the KV snapshot received a transaction outside the KV domain".into(),
-                )
-            })?;
+                ));
+            }
+        }
         let mut touched = [false; 2];
         let mut changed = [false; 2];
-        let mut outcomes = Vec::with_capacity(entries.len());
+        let mut outcomes = Vec::with_capacity(work.len());
         {
             let mut planes = lock(&self.shared.planes);
-            for entry in entries {
-                let index = entry.plane.index();
-                let (outcome, visible) = planes[index].merge(entry);
-                touched[index] = true;
-                changed[index] |= visible;
-                outcomes.push(outcome);
+            for item in work {
+                match item {
+                    KvWork::Entry(entry) => {
+                        let index = entry.plane.index();
+                        let (outcome, visible) = planes[index].merge(entry);
+                        touched[index] = true;
+                        changed[index] |= visible;
+                        outcomes.push(outcome);
+                    }
+                    KvWork::Reconcile(pass) => {
+                        let index = pass.plane.index();
+                        let reconciled = planes[index].reconcile(pass.entries);
+                        touched[index] = true;
+                        changed[index] |= reconciled;
+                        outcomes.push(if reconciled {
+                            ApplyOutcome::Applied
+                        } else {
+                            ApplyOutcome::Replayed
+                        });
+                    }
+                }
             }
             // Under the lock, so the revisions advance in merge order.
             if changed.contains(&true) {
@@ -830,6 +927,77 @@ pub fn transaction_to_entry(transaction: &ChangeTransaction) -> Option<KvEntry> 
 /// the operation's JSON as the base64 text of the wire bytes on both
 /// planes, so a value that is a JSON string, or no JSON at all, arrives
 /// byte for byte; the version is the hub stream sequence.
+/// Encodes a proven-complete [`KvReconcilePass`] as a [`ChangeTransaction`]
+/// in the KV position domain so the existing ingest pipeline reconciles the
+/// plane after applying the pass's deliveries.
+#[must_use]
+pub fn reconcile_to_transaction(pass: &KvReconcilePass, pass_id: u64) -> ChangeTransaction {
+    let base = KV_POSITION_BASE
+        + u64::try_from(pass.plane.index()).unwrap_or(0) * KV_PLANE_STRIDE
+        + KV_PLANE_STRIDE / 2;
+    let position = base.saturating_add(pass_id);
+    let encoded_entries: Vec<serde_json::Value> = pass
+        .entries
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "key": entry.key,
+                "hub_seq": entry.hub_seq,
+                "op": match entry.operation {
+                    KvOperation::Put => "PUT",
+                    KvOperation::Delete => "DEL",
+                },
+                "value": base64::engine::general_purpose::STANDARD.encode(&entry.value),
+            })
+        })
+        .collect();
+    ChangeTransaction {
+        transaction_id: TransactionId(format!("kv-reconcile:{}:{pass_id}", pass.plane.name())),
+        position,
+        timestamp_millis: 0,
+        operations: vec![ChangeOperation {
+            record: format!("{KV_RECONCILE_RECORD_PREFIX}{}", pass.plane.name()),
+            action: OperationAction::Set,
+            version: pass_id,
+            value: Some(serde_json::Value::Array(encoded_entries)),
+        }],
+    }
+}
+
+/// Decodes a [`KvReconcilePass`] from a [`ChangeTransaction`] produced by
+/// [`reconcile_to_transaction`].
+#[must_use]
+pub fn transaction_to_reconcile(transaction: &ChangeTransaction) -> Option<KvReconcilePass> {
+    let op = transaction.operations.first()?;
+    let plane_name = op.record.strip_prefix(KV_RECONCILE_RECORD_PREFIX)?;
+    let plane = match plane_name {
+        "policy-data" => KvPlane::PolicyData,
+        "policy-files" => KvPlane::PolicyFiles,
+        _ => return None,
+    };
+    let arr = op.value.as_ref()?.as_array()?;
+    let mut entries = Vec::with_capacity(arr.len());
+    for item in arr {
+        let key = item.get("key")?.as_str()?.to_string();
+        let hub_seq = item.get("hub_seq")?.as_u64()?;
+        let operation = match item.get("op")?.as_str()? {
+            "DEL" => KvOperation::Delete,
+            _ => KvOperation::Put,
+        };
+        let value = base64::engine::general_purpose::STANDARD
+            .decode(item.get("value")?.as_str()?)
+            .ok()?;
+        entries.push(KvEntry {
+            plane,
+            key,
+            operation,
+            value,
+            hub_seq,
+        });
+    }
+    Some(KvReconcilePass { plane, entries })
+}
+
 #[must_use]
 pub fn entry_to_transaction(entry: &KvEntry) -> ChangeTransaction {
     use crate::types::{ChangeOperation, OperationAction};
