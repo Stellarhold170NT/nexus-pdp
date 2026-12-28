@@ -62,9 +62,20 @@ fn policy(revision: u32) -> Vec<u8> {
     policy_bundle(&POLICY.replace("@REVISION@", &revision.to_string()))
 }
 
+fn free_ports<const N: usize>() -> [u16; N] {
+    let listeners: Vec<std::net::TcpListener> = (0..N)
+        .map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap())
+        .collect();
+    let mut ports = [0u16; N];
+    for (slot, listener) in ports.iter_mut().zip(&listeners) {
+        *slot = listener.local_addr().unwrap().port();
+    }
+    drop(listeners);
+    ports
+}
+
 fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    listener.local_addr().unwrap().port()
+    free_ports::<1>()[0]
 }
 
 /// A child of the test that does not outlive it.
@@ -189,7 +200,7 @@ impl Hub {
         ] {
             run_openssl(&dir, &args);
         }
-        let (port, wss_port) = (free_port(), free_port());
+        let [port, wss_port] = free_ports();
         let at = dir.display();
         let config = format!(
             r#"
