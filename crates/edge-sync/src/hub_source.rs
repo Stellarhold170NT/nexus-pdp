@@ -81,6 +81,7 @@ use crate::signup::{
 };
 use crate::types::{ChangeTransaction, SyncError, TransactionId};
 
+use crate::retention::WalPurge;
 use super::source::{ChangeSource, EntryReport, Settlement};
 
 /// The connect/read budget of the feed handshake: the signup's hub
@@ -501,6 +502,11 @@ impl HubChangeSource {
     #[must_use]
     pub fn kv_caught_up(&self) -> watch::Receiver<bool> {
         self.kv_caught_up.subscribe()
+    }
+
+    fn begin_link(&self, link_id: u64, kv_deliver_subjects: Vec<String>, empty: [bool; 2]) {
+        self.start_link(link_id, kv_deliver_subjects);
+        self.mark_empty_kv_planes(empty);
     }
 
     fn mark_empty_kv_planes(&self, empty: [bool; 2]) {
@@ -1626,9 +1632,8 @@ impl FeedSupervisor {
         mut link: FeedLink,
         source: &Weak<HubChangeSource>,
     ) -> Option<FeedFailure> {
-        let src = source.upgrade()?;
-        src.start_link(link.id, std::mem::take(&mut link.kv_deliver_subjects));
-        src.mark_empty_kv_planes(link.empty_kv_planes);
+        let subjects = std::mem::take(&mut link.kv_deliver_subjects);
+        source.upgrade()?.begin_link(link.id, subjects, link.empty_kv_planes);
         let connected_at = Instant::now();
         let mut quiet_reported = false;
         let mut stuck_down = false;
@@ -2426,6 +2431,26 @@ impl ChangeSource for HubChangeSource {
 
     fn last_live(&self) -> Option<Instant> {
         self.lock().last_live
+    }
+}
+
+#[async_trait::async_trait]
+impl WalPurge for HubChangeSource {
+    async fn purge_through(&self, through: u64) -> Result<u64, SyncError> {
+        let mut buffer = self.lock();
+        let FeedBuffer {
+            transactions,
+            failing,
+            ..
+        } = &mut *buffer;
+        let before = transactions.len();
+        transactions.retain(|item| {
+            item.transaction.position > through
+                || item.ack.is_some()
+                || failing.contains_key(&item.transaction.transaction_id)
+        });
+        let removed = before.saturating_sub(transactions.len());
+        Ok(u64::try_from(removed).unwrap_or(u64::MAX))
     }
 }
 

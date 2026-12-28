@@ -728,6 +728,7 @@ mod forward_plane {
 mod engine;
 mod loopback;
 mod policy;
+mod rebuild;
 mod storage;
 mod wiring;
 
@@ -1224,14 +1225,7 @@ async fn boot_hub(
         }
     });
 
-    let mut tasks = spawn_ingest_legs(
-        store,
-        kv_store,
-        feed.source,
-        config.behavior.parallelism,
-        staleness,
-        &closing_rx,
-    );
+    let mut tasks = spawn_sync_tasks(config, store, kv_store, &feed.source, Arc::clone(state), staleness, &closing_rx);
     tasks.push(tokio::spawn(plane.run(closing_rx)));
     tasks.push(feed.task);
 
@@ -1247,25 +1241,50 @@ async fn boot_hub(
 }
 
 
-fn spawn_ingest_legs(
+/// Default gap-detector cadence when `EDGE_GAP_POLL_SECS` is unset.
+const DEFAULT_GAP_POLL: Duration = Duration::from_secs(30);
+
+/// Spawns the ingest legs and CONTRACT §8 maintenance tasks (gap detector,
+/// rebuild coordinator, and WAL retention).
+fn spawn_sync_tasks(
+    config: &Config,
     store: Arc<edge_store::EdgeStore>,
     kv_store: Arc<edge_sync::kv_snapshot::KvSnapshotStore>,
-    source: Arc<edge_sync::hub_source::HubChangeSource>,
-    parallelism: usize,
+    source: &Arc<edge_sync::hub_source::HubChangeSource>,
+    state: Arc<HealthState>,
     staleness: Arc<policy::Staleness>,
     closing_rx: &watch::Receiver<bool>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let kv_source = Arc::new(edge_sync::hub_source::KvSourceView::new(Arc::clone(&source)));
+    let parallelism = config.behavior.parallelism;
+    let kv_source = Arc::new(edge_sync::hub_source::KvSourceView::new(Arc::clone(source)));
     let policy_leg = edge_sync::Ingestor::new(kv_store, kv_source, parallelism, INGEST_POLL)
         .with_on_pass({
             let staleness = Arc::clone(&staleness);
             Arc::new(move |ok| staleness.kv_write_failed(!ok))
         });
-    let change_leg = edge_sync::Ingestor::new(store, source, parallelism, INGEST_POLL)
-        .with_on_pass(Arc::new(move |ok| staleness.db_write_failed(!ok)));
+    let change_leg = edge_sync::Ingestor::new(Arc::clone(&store), Arc::clone(source), parallelism, INGEST_POLL)
+        .with_on_pass({
+            let staleness = Arc::clone(&staleness);
+            Arc::new(move |ok| staleness.db_write_failed(!ok))
+        });
+    let gap_poll = config.inventory.gap_poll.unwrap_or(DEFAULT_GAP_POLL);
+    let (gap_tx, gap_rx) = watch::channel(None);
+    let detector = edge_sync::GapDetector::new(Arc::clone(&store), Arc::clone(source), gap_poll);
+    let retention = edge_sync::Retention::new(
+        Arc::clone(&store),
+        Arc::clone(source),
+        Arc::clone(source) as Arc<dyn edge_sync::ChangeSource>,
+        config.behavior.wal_retention_interval,
+        config.behavior.wal_retention_min_age,
+    );
+    let coordinator = Arc::new(rebuild::RebuildCoordinator::new(store, state, staleness, false));
+    let (_snap_tx, snap_rx) = tokio::sync::mpsc::channel(1);
     vec![
         tokio::spawn(Arc::new(policy_leg).run(closing_rx.clone())),
         tokio::spawn(Arc::new(change_leg).run(closing_rx.clone())),
+        tokio::spawn(detector.run(gap_tx, closing_rx.clone())),
+        tokio::spawn(retention.run(closing_rx.clone())),
+        tokio::spawn(coordinator.run(gap_rx, source.unapplicable(), snap_rx, closing_rx.clone())),
     ]
 }
 

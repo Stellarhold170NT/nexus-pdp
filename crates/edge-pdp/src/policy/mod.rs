@@ -48,6 +48,7 @@ const CAUSE_OFFLINE: u8 = 1 << 0;
 const CAUSE_POLICY: u8 = 1 << 1;
 const CAUSE_DB_WRITE: u8 = 1 << 2;
 const CAUSE_KV_WRITE: u8 = 1 << 3;
+const CAUSE_REBUILD: u8 = 1 << 4;
 
 #[derive(Default)]
 struct Causes {
@@ -105,6 +106,11 @@ impl Staleness {
     /// Whether KV snapshot persistence writes are currently failing.
     pub fn kv_write_failed(&self, failed: bool) {
         self.set_cause(CAUSE_KV_WRITE, failed);
+    }
+
+    /// Whether a cold-start rebuild or unapplicable-entry block is active.
+    pub fn rebuilding(&self, active: bool) {
+        self.set_cause(CAUSE_REBUILD, active);
     }
 
     fn set_cause(&self, mask: u8, active: bool) {
