@@ -1,4 +1,7 @@
 use super::*;
+use crate::store::StoreSource;
+use edge_store::relations::{RelationEndpoint, RelationSettlement};
+use edge_store::FactSettlement;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -65,48 +68,82 @@ impl Graph {
 
 #[async_trait]
 impl GraphReads for Graph {
-    async fn alive(&self, kind: FactKind, id: &[String]) -> Result<Option<bool>, String> {
+    async fn liveness(
+        &self,
+        kind: FactKind,
+        ids: &[Vec<String>],
+    ) -> Result<Vec<(Vec<String>, bool)>, String> {
+        let live = |id: &Vec<String>| self.facts.get(&(kind == FactKind::Actor, id.clone()));
         self.read(
-            self.facts
-                .get(&(kind == FactKind::Actor, id.to_vec()))
-                .copied(),
-        )
-    }
-    async fn live(&self, kind: FactKind) -> Result<HashSet<Vec<String>>, String> {
-        self.read(
-            self.facts
-                .iter()
-                .filter(|((actor, _), live)| *actor == (kind == FactKind::Actor) && **live)
-                .map(|((_, id), _)| id.clone())
+            ids.iter()
+                .filter_map(|id| Some((id.clone(), *live(id)?)))
                 .collect(),
         )
     }
-    async fn assigned_from(&self, actor: &str) -> Result<Vec<RelationTriple>, String> {
+    async fn edges(
+        &self,
+        kind: RelationKind,
+        end: EdgeEnd,
+        ids: &[Vec<String>],
+        far_type: Option<&str>,
+    ) -> Result<Vec<RelationTriple>, String> {
+        let (edges, far) = match (kind, end) {
+            (RelationKind::Assigned, EdgeEnd::Source) => (&self.assigned, EdgeEnd::Target),
+            (RelationKind::Assigned, EdgeEnd::Target) => (&self.assigned, EdgeEnd::Source),
+            (RelationKind::Related, EdgeEnd::Source) => (&self.related, EdgeEnd::Target),
+            (RelationKind::Related, EdgeEnd::Target) => (&self.related, EdgeEnd::Source),
+        };
         self.read(
-            self.assigned
+            edges
                 .iter()
-                .filter(|e| e.source[0] == actor)
+                .filter(|e| ids.contains(at(e, end)))
+                .filter(|e| far_type.is_none_or(|kind| at(e, far)[0] == kind))
                 .cloned()
                 .collect(),
         )
     }
-    async fn assigned_to(&self, instance: &[String]) -> Result<Vec<RelationTriple>, String> {
-        self.read(
-            self.assigned
-                .iter()
-                .filter(|e| e.target == instance)
-                .cloned()
-                .collect(),
-        )
+}
+
+/// A source that hands out the one graph, and what it is asked.
+struct Fixed {
+    graph: std::sync::Arc<Graph>,
+    /// The generations it names, one per question; the last one stays.
+    generations: std::sync::Mutex<Vec<&'static str>>,
+}
+
+#[async_trait]
+impl GraphReads for std::sync::Arc<Graph> {
+    async fn liveness(
+        &self,
+        kind: FactKind,
+        ids: &[Vec<String>],
+    ) -> Result<Vec<(Vec<String>, bool)>, String> {
+        self.as_ref().liveness(kind, ids).await
     }
-    async fn related_touching(&self, instance: &[String]) -> Result<Vec<RelationTriple>, String> {
-        self.read(
-            self.related
-                .iter()
-                .filter(|e| e.source == instance || e.target == instance)
-                .cloned()
-                .collect(),
-        )
+    async fn edges(
+        &self,
+        kind: RelationKind,
+        end: EdgeEnd,
+        ids: &[Vec<String>],
+        far_type: Option<&str>,
+    ) -> Result<Vec<RelationTriple>, String> {
+        self.as_ref().edges(kind, end, ids, far_type).await
+    }
+}
+
+#[async_trait]
+impl GraphSource for Fixed {
+    async fn snapshot(&self) -> Result<Box<dyn GraphReads>, String> {
+        self.graph
+            .read(Box::new(std::sync::Arc::clone(&self.graph)) as Box<dyn GraphReads>)
+    }
+    async fn generation(&self) -> Option<String> {
+        let mut generations = self.generations.lock().unwrap();
+        let next = generations.first().map(ToString::to_string);
+        if generations.len() > 1 {
+            generations.remove(0);
+        }
+        next
     }
 }
 
@@ -476,7 +513,7 @@ async fn an_absent_or_deleted_record_of_a_small_graph_gives_no_role() {
 }
 
 #[tokio::test]
-async fn a_walk_makes_one_read_per_instance_and_a_few_more() {
+async fn a_walk_makes_a_few_reads_per_level() {
     let mut graph = Graph::default()
         .with(&["u1"], &["__tenant:t1", "folder:f1"])
         .assign("u1", "editor", "folder:f1")
@@ -489,15 +526,24 @@ async fn a_walk_makes_one_read_per_instance_and_a_few_more() {
             .relate("folder:f1", "parent", &doc);
     }
     assert_eq!(actor(&graph, &TriplesQuery::default()).await.1.len(), 100);
-    // The user, its roles, the live instances, the folder and its content.
-    assert_eq!(graph.reads.load(Ordering::Relaxed), 104);
+    // The user and its roles; the edges below, the tenants and the
+    // liveness of the folder and of its content, all of it known by then.
+    assert_eq!(graph.reads.load(Ordering::Relaxed), 7);
 }
 
 /// The answer of the loopback over the graph, as OPA gets it.
 async fn served(graph: Graph, path: &str) -> (u16, String) {
+    served_across(graph, vec!["one"], path).await
+}
+
+async fn served_across(graph: Graph, generations: Vec<&'static str>, path: &str) -> (u16, String) {
     use tower::ServiceExt as _;
     let store = std::sync::Arc::new(EdgeStore::open_in_memory().await.unwrap());
-    let source = crate::store::StoreSource::over(store, std::sync::Arc::new(graph));
+    let graph = Fixed {
+        graph: std::sync::Arc::new(graph),
+        generations: std::sync::Mutex::new(generations),
+    };
+    let source = StoreSource::over(store, std::sync::Arc::new(graph));
     let token = edge_config::Secret::from("loopback-token".to_string());
     let request = axum::http::Request::builder()
         .uri(path)
@@ -665,5 +711,167 @@ async fn the_work_stops_at_the_deadline_and_at_the_size_limit() {
     assert_eq!(
         actor_triples(&graph(), "u1", &query, small).await,
         Err(ReadError::TooLarge)
+    );
+}
+
+/// Reads that fail because another database took over start once more;
+/// any other failure is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generation_swap_under_the_reads_is_no_failure() {
+    let path = "/v1/actors/__user:u1/triples?env_id=e";
+    let whole = served(graph(), path).await;
+    assert_eq!(whole.0, 200);
+    for read in 1..5 {
+        let broken = || Graph {
+            broken_read: Some(read),
+            ..graph()
+        };
+        assert_eq!(
+            served_across(broken(), vec!["one", "two"], path).await,
+            whole
+        );
+        assert_eq!(served(broken(), path).await.0, 500);
+    }
+    let down = graph();
+    down.broken.store(true, Ordering::Relaxed);
+    let served = served_across(down, vec!["one", "two"], path).await;
+    assert_eq!(served.0, 500);
+}
+
+/// A small generator, so that a failure repeats.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(self.0 >> 33).unwrap() % sides
+    }
+}
+
+/// A random graph in memory and the same one in a store, with deleted and
+/// missing records, deleted edges, edges between tenants, instances in no
+/// or two tenants, cycles and self loops.
+async fn random_pair(dice: &mut Dice) -> (Graph, EdgeStore, Vec<String>) {
+    let store = EdgeStore::open_in_memory().await.unwrap();
+    let mut graph = Graph::default();
+    let mut names: Vec<String> = (0..3).map(|n| format!("__tenant:t{n}")).collect();
+    names.extend((0..12).map(|n| format!("{}:k{n}", ["doc", "folder"][n % 2])));
+    let actors: Vec<String> = (0..4).map(|n| format!("u{n}")).collect();
+    let actor_ids = actors.iter().map(|a| (FactKind::Actor, vec![a.clone()]));
+    let instance_ids = names.iter().map(|name| (FactKind::Instance, id(name)));
+    for (kind, id) in actor_ids.chain(instance_ids) {
+        let live = match dice.roll(10) {
+            0 => continue,
+            1 => false,
+            _ => true,
+        };
+        let fact = FactSettlement {
+            kind,
+            id: id.clone(),
+            last_changed_ns: 1,
+            last_tx_ulid: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            attributes: None,
+        };
+        if live {
+            store.set_fact(&fact).await.unwrap();
+        } else {
+            store.delete_fact(&fact).await.unwrap();
+        }
+        graph.facts.insert((kind == FactKind::Actor, id), live);
+    }
+    let mut settled = BTreeSet::new();
+    for n in 0..45 {
+        let assigned = n < 12;
+        let source = if assigned {
+            vec![actors[dice.roll(actors.len())].clone()]
+        } else {
+            id(&names[dice.roll(names.len())])
+        };
+        let edge = RelationTriple {
+            key: ["r1", "r2"][dice.roll(2)].to_string(),
+            source,
+            target: id(&names[dice.roll(names.len())]),
+        };
+        let (kind, from, edges) = if assigned {
+            (RelationKind::Assigned, "actor", &mut graph.assigned)
+        } else {
+            (RelationKind::Related, "instance", &mut graph.related)
+        };
+        // One settlement per edge: a second one would be stale.
+        if !settled.insert((kind.table(), format!("{edge:?}"))) {
+            continue;
+        }
+        let end = |kind: &str, id: &Vec<String>| RelationEndpoint {
+            kind: kind.to_string(),
+            id: id.clone(),
+        };
+        let settlement = RelationSettlement {
+            kind,
+            edge_id: [
+                edge.source.clone(),
+                edge.target.clone(),
+                vec![edge.key.clone()],
+            ]
+            .concat(),
+            key: edge.key.clone(),
+            source: end(from, &edge.source),
+            target: end("instance", &edge.target),
+            last_changed_ns: 1,
+            last_tx_ulid: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+        };
+        if dice.roll(8) == 0 {
+            store.delete_relation(&settlement).await.unwrap();
+        } else {
+            store.set_relation(&settlement).await.unwrap();
+            edges.push(edge);
+        }
+    }
+    names.push("doc:never".to_string());
+    (graph, store, names)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_store_answers_random_graphs_like_a_plain_scan() {
+    let mut dice = Dice(7);
+    let (mut with_roles, mut with_edges) = (0, 0);
+    for round in 0..5 {
+        let (graph, store, names) = random_pair(&mut dice).await;
+        let snapshot = store.graph_snapshot().await.unwrap();
+        for query in [
+            TriplesQuery::default(),
+            query(&["t0"], &[], &[]),
+            query(&["t0", "t1"], &["doc"], &["doc:k0", "doc:k2", "doc:k4"]),
+        ] {
+            for actor in ["u0", "u1", "u2", "u3", "never"] {
+                let want = actor_triples(&graph, actor, &query, limits())
+                    .await
+                    .unwrap();
+                let got = actor_triples(&snapshot, actor, &query, limits()).await;
+                assert_eq!(got.unwrap(), want, "round {round} {actor} {query:?}");
+                with_roles += usize::from(want["assignments"] != json!([]));
+                with_edges += usize::from(want["relationships"] != json!([]));
+            }
+            // The filters work on the finished answer, whichever way it went.
+            let asked = if query == TriplesQuery::default() {
+                &names[..]
+            } else {
+                &names[..5]
+            };
+            for name in asked {
+                let want = instance_triples(&graph, &id(name), &query, limits())
+                    .await
+                    .unwrap();
+                let got = instance_triples(&snapshot, &id(name), &query, limits()).await;
+                assert_eq!(got.unwrap(), want, "round {round} {name} {query:?}");
+            }
+        }
+    }
+    // The graphs are not empty ones that agree on nothing.
+    assert!(
+        with_roles > 15 && with_edges > 8,
+        "{with_roles} {with_edges}"
     );
 }

@@ -15,7 +15,7 @@ use axum::Json;
 use edge_store::{EdgeStore, FactKind};
 use serde_json::Value;
 
-use crate::triples::{self, GraphReads, ReadError, TENANT_TYPE, USER_TYPE};
+use crate::triples::{self, GraphReads, GraphSource, ReadError, TENANT_TYPE, USER_TYPE};
 use crate::wire::{PathId, TriplesQuery};
 use crate::{ambiguous, timed_out, too_large, Limits, QuerySource, ABAC_TIMEOUT};
 
@@ -27,20 +27,20 @@ const TWO_RECORDS: &str = "the id matches two records once it is in a URL";
 pub struct StoreSource {
     store: Arc<EdgeStore>,
     /// The same store as the triples read it.
-    graph: Arc<dyn GraphReads>,
+    graph: Arc<dyn GraphSource>,
 }
 
 impl StoreSource {
     /// One source over one store.
     #[must_use]
     pub fn new(store: Arc<EdgeStore>) -> Self {
-        let graph = Arc::clone(&store) as Arc<dyn GraphReads>;
+        let graph = Arc::clone(&store) as Arc<dyn GraphSource>;
         Self { store, graph }
     }
 
     /// A source whose triples come from another graph than the store.
     #[cfg(test)]
-    pub(crate) fn over(store: Arc<EdgeStore>, graph: Arc<dyn GraphReads>) -> Self {
+    pub(crate) fn over(store: Arc<EdgeStore>, graph: Arc<dyn GraphSource>) -> Self {
         Self { store, graph }
     }
 
@@ -108,27 +108,64 @@ impl StoreSource {
         Json(serde_json::json!({ "answers": answers })).into_response()
     }
 
-    /// Whether the request line may mean a stored record other than the
-    /// one it decodes to: the plug-in writes an id that contains a percent
-    /// sequence and the id with the character itself the same way. With a
-    /// record under the first, live or deleted, the request is refused.
-    /// The ids that contain only a part of the sequences are not looked
-    /// for, see [`crate::wire`].
-    async fn ambiguous(
-        &self,
-        kind: FactKind,
-        literal: Option<Vec<String>>,
-    ) -> Result<bool, ReadError> {
-        match literal {
-            Some(id) => self
-                .graph
-                .alive(kind, &id)
-                .await
-                .map(|row| row.is_some())
-                .map_err(ReadError::Store),
-            None => Ok(false),
+    /// Answers one triples request. A generation swap closes the database
+    /// under the reads that still run on it; those start once more, on the
+    /// database that took over.
+    async fn triples(&self, asked: &Asked<'_>, query: &TriplesQuery, limits: Limits) -> Response {
+        let generation = self.graph.generation().await;
+        let mut read = self.read(asked, query, limits).await;
+        if matches!(read, Err(ReadError::Store(_))) && self.graph.generation().await != generation {
+            read = self.read(asked, query, limits).await;
+        }
+        match read {
+            Ok(Some(body)) => Json(body).into_response(),
+            Ok(None) => ambiguous(TWO_RECORDS),
+            Err(ReadError::Store(error)) => store_failed(&error),
+            Err(ReadError::Deadline) => timed_out(crate::TIMEOUT),
+            Err(ReadError::TooLarge) => too_large(crate::TOO_LARGE, limits),
         }
     }
+
+    /// Reads one answer from one snapshot, or `None` for an ambiguous id.
+    async fn read(
+        &self,
+        asked: &Asked<'_>,
+        query: &TriplesQuery,
+        limits: Limits,
+    ) -> Result<Option<Value>, ReadError> {
+        let graph = self.graph.snapshot().await.map_err(ReadError::Store)?;
+        let graph = graph.as_ref();
+        if ambiguous_id(graph, asked).await? {
+            return Ok(None);
+        }
+        match asked {
+            Asked::Actor(actor, _) => triples::actor_triples(graph, actor, query, limits).await,
+            Asked::Instance(id, _) => triples::instance_triples(graph, id, query, limits).await,
+        }
+        .map(Some)
+    }
+}
+
+/// The record a triples request asks about, and the id that produces the
+/// same request line, if there is one.
+enum Asked<'a> {
+    Actor(&'a str, Option<&'a str>),
+    Instance(Vec<String>, Option<Vec<String>>),
+}
+
+/// Whether the request line may mean a stored record other than the one it
+/// decodes to: the plug-in writes an id that contains a percent sequence
+/// and the id with the character itself the same way. With a record under
+/// the first, live or deleted, the request is refused. The ids that contain
+/// only a part of the sequences are not looked for, see [`crate::wire`].
+async fn ambiguous_id(graph: &dyn GraphReads, asked: &Asked<'_>) -> Result<bool, ReadError> {
+    let (kind, id) = match asked {
+        Asked::Actor(_, Some(literal)) => (FactKind::Actor, vec![(*literal).to_string()]),
+        Asked::Instance(_, Some(literal)) => (FactKind::Instance, literal.clone()),
+        _ => return Ok(false),
+    };
+    let rows = graph.liveness(kind, &[id]).await;
+    Ok(!rows.map_err(ReadError::Store)?.is_empty())
 }
 
 #[async_trait]
@@ -145,33 +182,16 @@ impl QuerySource for StoreSource {
         let Some(actor) = actor_key(&id.id) else {
             return bad_request("the actor id is not of the form __user:KEY");
         };
-        let literal = id.literal.as_deref().and_then(actor_key);
-        let literal = literal.map(|key| vec![key.to_string()]);
-        match self.ambiguous(FactKind::Actor, literal).await {
-            Ok(false) => {}
-            Ok(true) => return ambiguous(TWO_RECORDS),
-            Err(e) => return read_failed(e, limits),
-        }
-        answer(
-            triples::actor_triples(self.graph.as_ref(), actor, &query, limits).await,
-            limits,
-        )
+        let asked = Asked::Actor(actor, id.literal.as_deref().and_then(actor_key));
+        self.triples(&asked, &query, limits).await
     }
 
     async fn instance_triples(&self, id: PathId, query: TriplesQuery, limits: Limits) -> Response {
         let Some(parts) = instance_parts(&id.id) else {
             return bad_request("instance id cannot be parsed");
         };
-        let literal = id.literal.as_deref().and_then(instance_parts);
-        match self.ambiguous(FactKind::Instance, literal).await {
-            Ok(false) => {}
-            Ok(true) => return ambiguous(TWO_RECORDS),
-            Err(e) => return read_failed(e, limits),
-        }
-        answer(
-            triples::instance_triples(self.graph.as_ref(), &parts, &query, limits).await,
-            limits,
-        )
+        let asked = Asked::Instance(parts, id.literal.as_deref().and_then(instance_parts));
+        self.triples(&asked, &query, limits).await
     }
 
     async fn tenant_attributes(&self, body: Bytes, limits: Limits) -> Response {
@@ -263,21 +283,6 @@ fn bad_request(message: &str) -> Response {
         Json(serde_json::json!({ "message": message })),
     )
         .into_response()
-}
-
-fn answer(triples: Result<Value, ReadError>, limits: Limits) -> Response {
-    match triples {
-        Ok(body) => Json(body).into_response(),
-        Err(e) => read_failed(e, limits),
-    }
-}
-
-fn read_failed(error: ReadError, limits: Limits) -> Response {
-    match error {
-        ReadError::Store(error) => store_failed(&error),
-        ReadError::Deadline => timed_out(crate::TIMEOUT),
-        ReadError::TooLarge => too_large(crate::TOO_LARGE, limits),
-    }
 }
 
 fn store_failed(error: &str) -> Response {

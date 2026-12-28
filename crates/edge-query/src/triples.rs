@@ -22,11 +22,11 @@
 //!   ends, so an edge that leaves a tenant, or that leads to an instance
 //!   whose tenant is not on record, is not answered.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use async_trait::async_trait;
-use edge_store::relations::RelationEndpoint;
-use edge_store::{EdgeStore, FactKind, RelationTriple};
+use edge_store::triples::{EdgeEnd, GraphSnapshot};
+use edge_store::{EdgeStore, FactKind, RelationKind, RelationTriple};
 use serde_json::{json, Value};
 
 use crate::wire::TriplesQuery;
@@ -39,10 +39,9 @@ pub(crate) const TENANT_TYPE: &str = "__tenant";
 /// exactly that prefix from the users it gets back.
 pub(crate) const USER_TYPE: &str = "__user";
 
-/// How many liveness lookups of one table a request makes one by one
-/// before it reads the live records of the table at once. One lookup costs
-/// about half of what a read over a whole table costs.
-const SINGLE_LOOKUPS: usize = 4;
+/// How many records one read asks for. The deadline is checked between
+/// reads.
+const READ_BATCH: usize = 512;
 
 /// Why a graph read gave no answer. Never an empty answer: the plug-in
 /// reads an empty answer as "no roles".
@@ -56,54 +55,68 @@ pub(crate) enum ReadError {
     TooLarge,
 }
 
-/// The store reads the triples are built from.
+/// A graph that hands out snapshots of itself.
+#[async_trait]
+pub(crate) trait GraphSource: Send + Sync {
+    /// The graph as it is now, for the reads of one answer.
+    async fn snapshot(&self) -> Result<Box<dyn GraphReads>, String>;
+    /// Changes when another database takes over from the one a snapshot
+    /// was taken of.
+    async fn generation(&self) -> Option<String>;
+}
+
+/// The reads one answer is built from, all of the same state. Each takes
+/// many ids at a time.
 #[async_trait]
 pub(crate) trait GraphReads: Send + Sync {
-    /// Whether the fact is stored and not deleted; `None` when no row,
-    /// not even a deleted one, exists.
-    async fn alive(&self, kind: FactKind, id: &[String]) -> Result<Option<bool>, String>;
-    /// The ids of every stored fact of one table that is not deleted.
-    async fn live(&self, kind: FactKind) -> Result<HashSet<Vec<String>>, String>;
-    async fn assigned_from(&self, actor: &str) -> Result<Vec<RelationTriple>, String>;
-    async fn assigned_to(&self, instance: &[String]) -> Result<Vec<RelationTriple>, String>;
-    async fn related_touching(&self, instance: &[String]) -> Result<Vec<RelationTriple>, String>;
+    /// Whether each fact is live. A fact without a row, not even a deleted
+    /// one, is left out.
+    async fn liveness(
+        &self,
+        kind: FactKind,
+        ids: &[Vec<String>],
+    ) -> Result<Vec<(Vec<String>, bool)>, String>;
+    /// The live edges with one of the ids on the given end; with
+    /// `far_type`, only those to an instance of that type.
+    async fn edges(
+        &self,
+        kind: RelationKind,
+        end: EdgeEnd,
+        ids: &[Vec<String>],
+        far_type: Option<&str>,
+    ) -> Result<Vec<RelationTriple>, String>;
 }
 
-fn endpoint(kind: &str, id: &[String]) -> RelationEndpoint {
-    RelationEndpoint {
-        kind: kind.to_string(),
-        id: id.to_vec(),
+#[async_trait]
+impl GraphSource for EdgeStore {
+    async fn snapshot(&self) -> Result<Box<dyn GraphReads>, String> {
+        let snapshot = self.graph_snapshot().await.map_err(|e| e.to_string())?;
+        Ok(Box::new(snapshot))
+    }
+
+    async fn generation(&self) -> Option<String> {
+        EdgeStore::generation(self).await
     }
 }
 
 #[async_trait]
-impl GraphReads for EdgeStore {
-    async fn alive(&self, kind: FactKind, id: &[String]) -> Result<Option<bool>, String> {
-        let row = self.fact(kind, id).await.map_err(|e| e.to_string())?;
-        Ok(row.map(|row| !row.is_deleted))
+impl GraphReads for GraphSnapshot {
+    async fn liveness(
+        &self,
+        kind: FactKind,
+        ids: &[Vec<String>],
+    ) -> Result<Vec<(Vec<String>, bool)>, String> {
+        GraphSnapshot::liveness(self, kind, ids).map_err(|e| e.to_string())
     }
 
-    async fn live(&self, kind: FactKind) -> Result<HashSet<Vec<String>>, String> {
-        let rows = self.live_facts(kind).await.map_err(|e| e.to_string())?;
-        Ok(rows.into_iter().map(|row| row.id).collect())
-    }
-
-    async fn assigned_from(&self, actor: &str) -> Result<Vec<RelationTriple>, String> {
-        EdgeStore::assigned_from(self, &endpoint("actor", &[actor.to_string()]))
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    async fn assigned_to(&self, instance: &[String]) -> Result<Vec<RelationTriple>, String> {
-        EdgeStore::assigned_to(self, &endpoint("instance", instance))
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    async fn related_touching(&self, instance: &[String]) -> Result<Vec<RelationTriple>, String> {
-        EdgeStore::related_touching(self, &endpoint("instance", instance))
-            .await
-            .map_err(|e| e.to_string())
+    async fn edges(
+        &self,
+        kind: RelationKind,
+        end: EdgeEnd,
+        ids: &[Vec<String>],
+        far_type: Option<&str>,
+    ) -> Result<Vec<RelationTriple>, String> {
+        GraphSnapshot::edges(self, kind, end, ids, far_type).map_err(|e| e.to_string())
     }
 }
 
@@ -111,7 +124,7 @@ impl GraphReads for EdgeStore {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Node {
     tenant: Option<String>,
-    /// The `related` edges that touch the node.
+    /// The `related` edges a walk follows from here.
     edges: Vec<RelationTriple>,
 }
 
@@ -125,23 +138,27 @@ enum Walk {
 }
 
 impl Walk {
-    /// The end an edge leads to when it is walked from `id`; `None` when
-    /// it runs the other way.
-    fn from<'e>(self, edge: &'e RelationTriple, id: &[String]) -> Option<&'e Vec<String>> {
-        let (near, far) = match self {
-            Self::Down => (&edge.source, &edge.target),
-            Self::Up => (&edge.target, &edge.source),
-        };
-        (near == id).then_some(far)
+    /// The end an edge has at the instance it is followed from.
+    fn near(self) -> EdgeEnd {
+        match self {
+            Self::Down => EdgeEnd::Source,
+            Self::Up => EdgeEnd::Target,
+        }
+    }
+
+    fn far(self) -> EdgeEnd {
+        match self {
+            Self::Down => EdgeEnd::Target,
+            Self::Up => EdgeEnd::Source,
+        }
     }
 }
 
-/// What is known about the liveness of the records of one table.
-#[derive(Default)]
-struct Liveness {
-    known: HashMap<Vec<String>, bool>,
-    /// The table was read as a whole: an id that is not known is not live.
-    complete: bool,
+fn at(edge: &RelationTriple, end: EdgeEnd) -> &Vec<String> {
+    match end {
+        EdgeEnd::Source => &edge.source,
+        EdgeEnd::Target => &edge.target,
+    }
 }
 
 /// One answer under construction: the reads made so far, cached per
@@ -150,8 +167,8 @@ struct Collector<'a> {
     reads: &'a dyn GraphReads,
     query: &'a TriplesQuery,
     limits: Limits,
-    actors: Liveness,
-    instances: Liveness,
+    /// The liveness of the instances looked up so far.
+    live: HashMap<Vec<String>, bool>,
     nodes: HashMap<Vec<String>, Option<Node>>,
     /// Keyed by their text, which keeps the answer sorted and free of
     /// repetitions.
@@ -182,13 +199,13 @@ pub(crate) async fn actor_triples(
     limits: Limits,
 ) -> Result<Value, ReadError> {
     let mut answer = Collector::new(reads, query, limits);
-    let id = vec![actor.to_string()];
-    answer.look_up(FactKind::Actor, vec![id.clone()]).await?;
-    if !answer.is_live(FactKind::Actor, &id) {
+    let id = [vec![actor.to_string()]];
+    if answer.live_actors(&id).await?.is_empty() {
         return Ok(answer.finish());
     }
-    limits.check()?;
-    let assigned = reads.assigned_from(actor).await.map_err(ReadError::Store)?;
+    let assigned = answer
+        .edges(RelationKind::Assigned, EdgeEnd::Source, &id, None)
+        .await?;
     let start: BTreeSet<Vec<String>> = assigned.iter().map(|edge| edge.target.clone()).collect();
     answer.walk(start, Walk::Down).await?;
     for edge in &assigned {
@@ -209,17 +226,16 @@ pub(crate) async fn instance_triples(
 ) -> Result<Value, ReadError> {
     let mut answer = Collector::new(reads, query, limits);
     let start = BTreeSet::from([instance.to_vec()]);
-    let above = answer.walk(start, Walk::Up).await?;
-    let mut assigned = Vec::new();
-    for id in &above {
-        limits.check()?;
-        assigned.extend(reads.assigned_to(id).await.map_err(ReadError::Store)?);
-    }
-    let actors = assigned.iter().map(|edge| edge.source.clone()).collect();
-    answer.look_up(FactKind::Actor, actors).await?;
+    let above: Vec<_> = answer.walk(start, Walk::Up).await?.into_iter().collect();
+    let assigned = answer
+        .edges(RelationKind::Assigned, EdgeEnd::Target, &above, None)
+        .await?;
+    let actors: BTreeSet<Vec<String>> = assigned.iter().map(|edge| edge.source.clone()).collect();
+    let actors: Vec<_> = actors.into_iter().collect();
+    let live = answer.live_actors(&actors).await?;
     for edge in &assigned {
         if let [actor] = edge.source.as_slice() {
-            if answer.is_live(FactKind::Actor, &edge.source) {
+            if live.contains(&edge.source) {
                 answer.add_assignment(actor, edge)?;
             }
         }
@@ -234,8 +250,7 @@ impl<'a> Collector<'a> {
             reads,
             query,
             limits,
-            actors: Liveness::default(),
-            instances: Liveness::default(),
+            live: HashMap::new(),
             nodes: HashMap::new(),
             assignments: BTreeMap::new(),
             relationships: BTreeMap::new(),
@@ -243,46 +258,62 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn liveness(&mut self, kind: FactKind) -> &mut Liveness {
-        match kind {
-            FactKind::Actor => &mut self.actors,
-            FactKind::Instance => &mut self.instances,
+    /// The edges of the ids, read in batches.
+    async fn edges(
+        &self,
+        kind: RelationKind,
+        end: EdgeEnd,
+        ids: &[Vec<String>],
+        far_type: Option<&str>,
+    ) -> Result<Vec<RelationTriple>, ReadError> {
+        let mut edges = Vec::new();
+        for ids in ids.chunks(READ_BATCH) {
+            self.limits.check()?;
+            let read = self.reads.edges(kind, end, ids, far_type).await;
+            edges.extend(read.map_err(ReadError::Store)?);
         }
+        Ok(edges)
     }
 
-    /// Finds out which of the records are live.
-    async fn look_up(&mut self, kind: FactKind, ids: Vec<Vec<String>>) -> Result<(), ReadError> {
-        let (reads, limits) = (self.reads, self.limits);
-        let liveness = self.liveness(kind);
-        if liveness.complete {
-            return Ok(());
+    async fn liveness(
+        &self,
+        kind: FactKind,
+        ids: &[Vec<String>],
+    ) -> Result<HashMap<Vec<String>, bool>, ReadError> {
+        let mut live = HashMap::new();
+        for ids in ids.chunks(READ_BATCH) {
+            self.limits.check()?;
+            let read = self.reads.liveness(kind, ids).await;
+            live.extend(read.map_err(ReadError::Store)?);
         }
-        let missing: BTreeSet<Vec<String>> = ids
+        Ok(live)
+    }
+
+    /// The actors among the ids that are live.
+    async fn live_actors(&self, ids: &[Vec<String>]) -> Result<BTreeSet<Vec<String>>, ReadError> {
+        let live = self.liveness(FactKind::Actor, ids).await?;
+        Ok(live
             .into_iter()
-            .filter(|id| !liveness.known.contains_key(id))
+            .filter_map(|(id, live)| live.then_some(id))
+            .collect())
+    }
+
+    /// Finds out which of the instances are live.
+    async fn look_up(&mut self, ids: BTreeSet<Vec<String>>) -> Result<(), ReadError> {
+        let missing: Vec<Vec<String>> = ids
+            .into_iter()
+            .filter(|id| !self.live.contains_key(id))
             .collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        if liveness.known.len() + missing.len() > SINGLE_LOOKUPS {
-            limits.check()?;
-            let live = reads.live(kind).await.map_err(ReadError::Store)?;
-            liveness.known = live.into_iter().map(|id| (id, true)).collect();
-            liveness.complete = true;
-            return Ok(());
-        }
-        for id in missing {
-            limits.check()?;
-            let alive = reads.alive(kind, &id).await.map_err(ReadError::Store)?;
-            liveness.known.insert(id, alive == Some(true));
-        }
+        let found = self.liveness(FactKind::Instance, &missing).await?;
+        self.live.extend(missing.into_iter().map(|id| (id, false)));
+        self.live.extend(found);
         Ok(())
     }
 
-    /// Whether a looked-up record is live. A record nobody looked up is
-    /// not.
-    fn is_live(&mut self, kind: FactKind, id: &[String]) -> bool {
-        self.liveness(kind).known.get(id) == Some(&true)
+    /// Whether a looked-up instance is live. One that nobody looked up, or
+    /// that has no row, is not.
+    fn is_live(&self, id: &[String]) -> bool {
+        self.live.get(id) == Some(&true)
     }
 
     /// Follows the relationship edges from the start instances, one level
@@ -303,9 +334,7 @@ impl<'a> Collector<'a> {
             let mut edges = Vec::new();
             for id in &level {
                 for edge in self.node(id).map_or(&[][..], |node| &node.edges) {
-                    if let Some(far) = walk.from(edge, id) {
-                        edges.push((edge.clone(), far.clone()));
-                    }
+                    edges.push((edge.clone(), at(edge, walk.far()).clone()));
                 }
             }
             let next: BTreeSet<Vec<String>> = edges
@@ -338,35 +367,56 @@ impl<'a> Collector<'a> {
         walk: Walk,
     ) -> Result<(), ReadError> {
         let mut read = Vec::new();
-        let mut look_up: Vec<Vec<String>> = ids.iter().cloned().collect();
         for id in ids {
-            let known = self.instances.known.get(id);
-            if id.len() != 2
-                || known == Some(&false)
-                || (known.is_none() && self.instances.complete)
-            {
+            if id.len() != 2 || self.live.get(id) == Some(&false) {
                 self.nodes.insert(id.clone(), None);
-                continue;
+            } else {
+                read.push(id.clone());
             }
-            self.limits.check()?;
-            let edges = self
-                .reads
-                .related_touching(id)
-                .await
-                .map_err(ReadError::Store)?;
-            look_up.extend(tenants_of(id, &edges));
-            // The next level is asked for here too: with all ids of the
-            // two levels at hand one read over the table is enough.
-            look_up.extend(edges.iter().filter_map(|edge| walk.from(edge, id)).cloned());
-            read.push((id, edges));
         }
-        self.look_up(FactKind::Instance, look_up).await?;
-        for (id, edges) in read {
-            let tenants = tenants_of(id, &edges);
-            let mut live = self.is_live(FactKind::Instance, id);
-            for tenant in &tenants {
-                live &= self.is_live(FactKind::Instance, tenant);
+        let related = RelationKind::Related;
+        let followed = self.edges(related, walk.near(), &read, None).await?;
+        // The tenants of an instance are on record on either end of its
+        // edges. Of the end the walk comes from only those are of interest:
+        // an instance may have any number of other edges there.
+        let in_tenants: Vec<Vec<String>> =
+            read.iter().filter(|id| !is_tenant(id)).cloned().collect();
+        let behind = self
+            .edges(related, walk.far(), &in_tenants, Some(TENANT_TYPE))
+            .await?;
+        let mut tenants: HashMap<Vec<String>, BTreeSet<Vec<String>>> = HashMap::new();
+        for (edge, near) in followed
+            .iter()
+            .map(|edge| (edge, walk.near()))
+            .chain(behind.iter().map(|edge| (edge, walk.far())))
+        {
+            tenants
+                .entry(at(edge, near).clone())
+                .or_default()
+                .extend(tenants_of(at(edge, near), edge));
+        }
+        let mut edges: HashMap<Vec<String>, Vec<RelationTriple>> = HashMap::new();
+        for edge in followed {
+            edges
+                .entry(at(&edge, walk.near()).clone())
+                .or_default()
+                .push(edge);
+        }
+        // The next level is looked up here too, in the same read.
+        let look_up = read
+            .iter()
+            .chain(tenants.values().flatten())
+            .chain(edges.values().flatten().map(|edge| at(edge, walk.far())))
+            .cloned()
+            .collect();
+        self.look_up(look_up).await?;
+        for id in read {
+            let edges = edges.remove(&id).unwrap_or_default();
+            let mut tenants = tenants.remove(&id).unwrap_or_default();
+            if is_tenant(&id) {
+                tenants = BTreeSet::from([id.clone()]);
             }
+            let live = self.is_live(&id) && tenants.iter().all(|tenant| self.is_live(tenant));
             let tenant = tenants.first().and_then(|tenant| tenant.get(1)).cloned();
             let asked = self.query.tenants.is_empty()
                 || tenant
@@ -375,7 +425,7 @@ impl<'a> Collector<'a> {
             // An instance belongs to one tenant; with two on record
             // neither can be vouched for.
             let node = (live && asked && tenants.len() <= 1).then_some(Node { tenant, edges });
-            self.nodes.insert(id.clone(), node);
+            self.nodes.insert(id, node);
         }
         Ok(())
     }
@@ -511,18 +561,16 @@ fn is_tenant(id: &[String]) -> bool {
     id.first().map(String::as_str) == Some(TENANT_TYPE)
 }
 
-/// The tenants an instance is in: a tenant is in itself, any other
-/// instance in every tenant it shares an edge with.
-fn tenants_of(id: &[String], edges: &[RelationTriple]) -> BTreeSet<Vec<String>> {
+/// The tenants one edge places an instance in, which has the edge on
+/// either end.
+fn tenants_of(id: &[String], edge: &RelationTriple) -> Option<Vec<String>> {
     if is_tenant(id) {
-        return BTreeSet::from([id.to_vec()]);
+        return None;
     }
-    edges
-        .iter()
-        .flat_map(|edge| [&edge.source, &edge.target])
-        .filter(|end| is_tenant(end))
+    [&edge.source, &edge.target]
+        .into_iter()
+        .find(|end| is_tenant(end))
         .cloned()
-        .collect()
 }
 
 /// One end of a triple. The tenant is left out when the store does not
