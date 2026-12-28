@@ -44,9 +44,15 @@ pub fn bearer_verifier(config: &Config) -> Arc<dyn BearerVerifier> {
 /// request to its Rego query (`permit.check`, `permit.bulk_check`,
 /// `permit.user_permissions`, `permit.authorized_users`, `permit.abac`) and
 /// evaluate it against OPA on loopback 8181 through the OPA client built
-/// from `EDGE_OPA_PORT` and `EDGE_OPA_LISTENER_TOKEN`.
-pub fn public_router(state: Arc<HealthState>, config: &Config) -> Router {
+/// from `EDGE_OPA_PORT` and `EDGE_OPA_LISTENER_TOKEN`. The policy needs the
+/// environment it decides for; without one every decision is a denial.
+pub fn public_router(
+    state: Arc<HealthState>,
+    config: &Config,
+    environment: Option<String>,
+) -> Router {
     let authz = edge_authz::AuthzState::from_config(config, Arc::clone(&state));
+    authz.set_env_id(environment);
     public_health_router(state).merge(edge_authz::public_router(authz))
 }
 
@@ -94,7 +100,7 @@ mod tests {
     #[tokio::test]
     async fn the_public_router_serves_the_health_and_decision_surfaces() {
         let state = Arc::new(HealthState::new(None));
-        let router = public_router(Arc::clone(&state), &config(Some("key-1")));
+        let router = public_router(Arc::clone(&state), &config(Some("key-1")), None);
 
         // The port-7000 health routes are mounted (CONTRACT §6): /health
         // answers 200 from the moment the port opens, /ready mirrors the
@@ -169,7 +175,7 @@ mod tests {
         // A route owned by each side of the merge must answer, so a silent
         // merge failure cannot drop one surface while the other still works.
         let state = Arc::new(HealthState::new(None));
-        let router = public_router(Arc::clone(&state), &config(Some("key-1")));
+        let router = public_router(Arc::clone(&state), &config(Some("key-1")), None);
         for (method, path) in [
             ("GET", "/health"),
             ("GET", "/healthy"),

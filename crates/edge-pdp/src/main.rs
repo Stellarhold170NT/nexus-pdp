@@ -592,7 +592,7 @@ mod forward_plane {
                 edge_config::Config::load(&mut env, || Some(8 * 1024 * 1024 * 1024)).unwrap();
             let state = Arc::new(edge_health::HealthState::new(None));
             let forward = ForwardState::from_config(&config).unwrap();
-            let router = crate::wiring::public_router(Arc::clone(&state), &config)
+            let router = crate::wiring::public_router(Arc::clone(&state), &config, None)
                 .merge(forward_router(Arc::new(forward)));
             let pdp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let pdp_addr = pdp.local_addr().unwrap();
@@ -725,7 +725,9 @@ mod forward_plane {
     }
 }
 
+mod engine;
 mod loopback;
+mod policy;
 mod storage;
 mod wiring;
 
@@ -832,7 +834,8 @@ fn supervisor_options(config: &Config) -> SupervisorOptions {
     }
 }
 
-async fn run(config: Config, options: RunOptions) -> ExitCode {
+async fn run(mut config: Config, options: RunOptions) -> ExitCode {
+    engine::ensure_credentials(&mut config);
     let started = std::time::Instant::now();
     let state = Arc::new(HealthState::new(config.offline.max_stale));
 
@@ -915,18 +918,25 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     // (CONTRACT §5.2) and reach the nats child through `--config`
     // appended at this wiring site: the sync path owns the leaf
     // credentials (edge-supervisor spec.rs).
-    let (hub_supervisor, hub_task, gate_rx, stop_rx) =
-        match boot_hub_side(&config, &state, Arc::clone(&store), options.dev_fake_data_plane).await
-        {
-            Ok(handles) => handles,
-            Err(err) => {
-                tracing::error!("configuration error: establish identity: {err}");
-                state.set_shutting_down();
-                shutdown_storage(Arc::clone(&store), heartbeat).await;
-                shutdown_health(&health_close_tx, &mut health_task).await;
-                return ExitCode::from(1);
-            }
-        };
+    let hub = match boot_hub_side(
+        &config,
+        &state,
+        Arc::clone(&store),
+        loopbacks.holders(),
+        options.dev_fake_data_plane,
+    )
+    .await
+    {
+        Ok(hub) => hub,
+        Err(err) => {
+            tracing::error!("configuration error: establish identity: {err}");
+            state.set_shutting_down();
+            shutdown_storage(Arc::clone(&store), heartbeat).await;
+            shutdown_health(&health_close_tx, &mut health_task).await;
+            return ExitCode::from(1);
+        }
+    };
+    let (gate_rx, stop_rx) = (hub.gate_rx.clone(), hub.stop_rx.clone());
 
     // The close-path handles: everything the ADR-008 shutdown order
     // drives once the cold start ends. Bundled as one unit so the close
@@ -935,8 +945,7 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
         store,
         heartbeat,
         loopbacks,
-        supervisor: hub_supervisor,
-        hub_task,
+        hub,
         health_close_tx,
         health_task,
     };
@@ -977,24 +986,115 @@ async fn run(config: Config, options: RunOptions) -> ExitCode {
     serve_public(state, &config, signal_rx, stop_rx, handles).await
 }
 
+/// The hub-dependent side of the edge: the supervised children, the tasks
+/// that carry changes and policy from the hub to them, and the watch
+/// surfaces the cold-start gate and the serve loop consume.
+struct HubSide {
+    /// `None` when the development flag stands the children in.
+    supervisor: Option<Supervisor>,
+    /// Every task ends by itself once `closing` turns true, except the
+    /// pipeline, which is dropped.
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    pipeline: Option<tokio::task::JoinHandle<()>>,
+    closing: watch::Sender<bool>,
+    gate_rx: watch::Receiver<GateSet>,
+    stop_rx: watch::Receiver<bool>,
+    /// The environment and account served, as the bundle names them.
+    identity: Option<edge_store::Identity>,
+}
+
+/// How long the tasks of the hub side get to end on the close path.
+const HUB_CLOSE_BUDGET: Duration = Duration::from_secs(5);
+
+impl HubSide {
+    /// Stops the sync path: the feed, both ingest legs and the policy
+    /// plane. What was received and not acknowledged is delivered again.
+    async fn stop_sync(&mut self) {
+        let _ = self.closing.send(true);
+        if let Some(pipeline) = self.pipeline.take() {
+            pipeline.abort();
+            let _ = pipeline.await;
+        }
+        let ended = async {
+            for task in &mut self.tasks {
+                let _ = task.await;
+            }
+        };
+        if tokio::time::timeout(HUB_CLOSE_BUDGET, ended).await.is_err() {
+            tracing::warn!("the sync path did not end within its close budget");
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+        self.tasks.clear();
+    }
+
+    async fn terminate_children(&mut self) {
+        if let Some(supervisor) = self.supervisor.as_mut() {
+            supervisor.terminate().await;
+        }
+    }
+}
+
+/// The NATS leaf child. The leaf credentials and the leafnodes config
+/// ride the runtime directory; the config names the creds path only, so no
+/// credential material lands in the child's arguments (CONTRACT §5.2). The
+/// CLI flags of the spec keep precedence over the config file for the
+/// ports.
+fn leaf_child(
+    config: &Config,
+    bundle: &edge_sync::BootstrapCredsBundle,
+) -> Result<ChildSpec, String> {
+    let runtime_dir = &config.storage.runtime_dir;
+    let creds = edge_sync::write_leaf_creds(runtime_dir, bundle).map_err(|e| e.to_string())?;
+    let leaf = edge_sync::write_leaf_config(runtime_dir, bundle, &creds)
+        .map_err(|e| e.to_string())?;
+    let mut spec = ChildSpec::nats(config);
+    spec.args.push("--config".to_string());
+    spec.args.push(leaf.display().to_string());
+    Ok(spec)
+}
+
+/// The served-generation state the offline verdict compares the ACTIVE
+/// marker against (CONTRACT §7.3): the store just opened, so this is what
+/// the volume actually serves.
+async fn served_state(
+    config: &Config,
+    store: &edge_store::EdgeStore,
+) -> Option<edge_sync::ServedState> {
+    let active = edge_store::markers::read_active(&config.storage.db_path).ok()??;
+    Some(edge_sync::ServedState {
+        generation: store.generation().await?,
+        marker_position: active.position,
+        covered_through: store.covered_through().await.unwrap_or(0),
+    })
+}
+
+/// The time of the `FRESH` marker. One of another environment or account
+/// proves nothing about this one's data (CONTRACT §7.3).
+fn fresh_millis(config: &Config, identity: &edge_store::Identity) -> Result<Option<i64>, String> {
+    let marker = edge_store::markers::read_fresh(&config.storage.db_path);
+    Ok(marker
+        .map_err(|e| e.to_string())?
+        .filter(|fresh| {
+            fresh.environment == identity.environment && fresh.account == identity.account
+        })
+        .map(|fresh| fresh.at_millis))
+}
+
 /// Boots the hub-dependent path in real mode: the identity bundle, the
-/// leaf-link wiring of the nats child, and the pipeline task (CONTRACT
-/// §7.3). Returns the pipeline task with the watch surfaces the
-/// cold-start gate and the serve loop consume. Errors here are
+/// supervised children, the hub pipeline, the data feed with its two
+/// ingest legs, and the policy plane (CONTRACT §7.3). Errors here are
 /// configuration errors: the boot is refused before any child runs.
+///
+/// The feed runs before the cold-start gate opens. The gate waits for the
+/// loaded policy, which only the feed or the volume can bring.
 async fn boot_hub(
     config: &Config,
     state: &Arc<HealthState>,
     store: Arc<edge_store::EdgeStore>,
-) -> Result<
-    (
-        Supervisor,
-        tokio::task::JoinHandle<()>,
-        watch::Receiver<GateSet>,
-        watch::Receiver<bool>,
-    ),
-    String,
-> {
+    holders: policy::BundleHolders,
+) -> Result<HubSide, String> {
     let api_key = config.credentials.api_key.as_ref().ok_or_else(|| {
         "the real data plane requires the PDP_API_KEY bootstrap bundle".to_string()
     })?;
@@ -1006,41 +1106,21 @@ async fn boot_hub(
         hub = %bundle.nats_url,
         "the bootstrap bundle establishes the served identity"
     );
+    let offline_allowed = config.offline.allow_unprotected_volume;
+    if !offline_allowed {
+        refuse_unreachable_hub(&bundle).await?;
+    }
 
-    // The leaf credentials and the leafnodes config ride the runtime
-    // directory; the config file names the creds path only, so no
-    // credential material lands in the child's arguments (CONTRACT §5.2).
-    let creds_path = edge_sync::write_leaf_creds(&config.storage.runtime_dir, &bundle)
-        .map_err(|e| e.to_string())?;
-    let leaf_config_path =
-        edge_sync::write_leaf_config(&config.storage.runtime_dir, &bundle, &creds_path)
-            .map_err(|e| e.to_string())?;
-
-    // The served-generation state the offline verdict compares the ACTIVE
-    // marker against (CONTRACT §7.3): the store just opened, so this is
-    // what the volume actually serves.
-    let served = match (
-        edge_store::markers::read_active(&config.storage.db_path),
-        store.generation().await,
-        store.covered_through().await,
-    ) {
-        (Ok(Some(active)), Some(generation), covered_through) => {
-            Some(edge_sync::ServedState {
-                generation,
-                marker_position: active.position,
-                covered_through: covered_through.unwrap_or(0),
-            })
-        }
-        _ => None,
-    };
-    let fresh_at_millis = edge_store::markers::read_fresh(&config.storage.db_path)
-        .map_err(|e| e.to_string())?
-        .map(|fresh| fresh.at_millis);
+    let served = served_state(config, &store).await;
+    let identity = edge_store::Identity::new(environment.clone(), bundle.account_pub.clone());
+    let fresh_at_millis = fresh_millis(config, &identity)?;
+    let kv_store = Arc::new(
+        edge_sync::kv_snapshot::KvSnapshotStore::open(&config.storage.data_dir)
+            .map_err(|e| e.to_string())?,
+    );
 
     // The data-feed grant the signup hands out (the issued credentials
-    // and the provisioned consumers) flows to the ingestion leg through
-    // this watch: the leg binds the feed the grant names once the
-    // cold-start gate opens.
+    // and the provisioned consumers) flows to the feed through this watch.
     let (feed_grant_tx, feed_grant_rx) =
         tokio::sync::watch::channel::<Option<std::sync::Arc<edge_sync::FeedGrant>>>(None);
 
@@ -1061,140 +1141,98 @@ async fn boot_hub(
         feed_grant_slot: Some(feed_grant_tx),
     };
 
-    // The nats child receives the leafnodes config through `--config`
-    // appended at this wiring site (the sync path owns the leaf link,
-    // edge-supervisor spec.rs); the CLI flags the spec carries keep
-    // precedence over the config file for the ports.
-    let mut nats_spec = ChildSpec::nats(config);
-    nats_spec.args.push("--config".to_string());
-    nats_spec
-        .args
-        .push(leaf_config_path.display().to_string());
-    let specs = vec![ChildSpec::opa(config), nats_spec];
+    let nats_spec = leaf_child(config, &pipeline_config.bundle)?;
+    let engine_spec = engine::child_spec(config).map_err(|e| format!("the policy engine: {e}"))?;
+
+    // The feed waits for the signup's grant and keeps itself alive from
+    // then on. It fails only on a hub address no retry can mend, so it is
+    // built before any child runs.
+    let (closing, closing_rx) = watch::channel(false);
+    let feed = edge_sync::HubChangeSource::supervise(edge_sync::hub_source::HubFeedConfig {
+        bundle: pipeline_config.bundle.clone(),
+        data_dir: config.storage.data_dir.clone(),
+        grants: feed_grant_rx,
+        shutdown: closing_rx.clone(),
+    })
+    .map_err(|e| e.to_string())?;
+
+    let (gate_tx, gate_rx) = watch::channel(GateSet::Online);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let staleness = Arc::new(policy::Staleness::new(Arc::clone(state)));
+    let plane = policy::PolicyPlane::new(
+        config,
+        &environment,
+        Arc::clone(&kv_store),
+        holders,
+        Arc::clone(&staleness),
+        policy::Upstream { feed: feed.state.clone(), gate: gate_rx.clone() },
+    )?;
+
+    let specs = vec![engine_spec, nats_spec];
     let supervisor = Supervisor::start(Arc::clone(state), specs, supervisor_options(config));
 
     // The pipeline: signup once, then the leafz poll loop (CONTRACT
     // §7.3). The reporter maps onto the health state, the gate watch, and
     // the stop signal (the serve cap, CONTRACT §7.4).
-    let (gate_tx, gate_rx) = watch::channel(GateSet::Online);
-    let (stop_tx, stop_rx) = watch::channel(false);
     let reporter = HubHealthReporter {
         state: Arc::clone(state),
+        staleness,
         gate_tx,
         stop_tx,
         fresh_anchor: fresh_at_millis,
+        offline_allowed,
     };
-    let ingest_bundle = pipeline_config.bundle.clone();
-    let task = tokio::spawn(async move {
-        if let Err(err) = edge_sync::run_pipeline(&pipeline_config, &reporter).await {
+    let feed_state = feed.state;
+    let pipeline = tokio::spawn(async move {
+        if let Err(err) =
+            edge_sync::hub::run_pipeline_with_feed(&pipeline_config, &reporter, feed_state).await
+        {
             tracing::error!("the hub pipeline stopped: {err}");
         }
     });
 
-    // The ingestion leg (CONTRACT §1, §8): the cloud change transactions
-    // of the hub data feed apply onto the store through the ingest
-    // pipeline, so the decision path reads what the hub granted. The leg
-    // holds until the cold-start gate opens — no ingestion before every
-    // gating component is up (ADR-008) — and stops with the boot's stop
-    // signal; a feed that never connects leaves the edge serving its
-    // volume data only, the posture the boot had before this leg existed.
-    spawn_ingest_leg(
-        config,
-        &ingest_bundle,
-        feed_grant_rx,
-        Arc::clone(state),
-        store,
-        gate_rx.clone(),
-        stop_rx.clone(),
-    );
+    // The two ingest legs on the one feed (CONTRACT §1, §8): the changes
+    // onto the store the decision path reads, and the policy onto the KV
+    // snapshot. Both run whether or not the edge serves yet.
+    let kv_source = Arc::new(edge_sync::hub_source::KvSourceView::new(Arc::clone(&feed.source)));
+    let parallelism = config.behavior.parallelism;
+    let policy_leg = edge_sync::Ingestor::new(kv_store, kv_source, parallelism, INGEST_POLL);
+    let change_leg = edge_sync::Ingestor::new(store, feed.source, parallelism, INGEST_POLL);
+    let tasks = vec![
+        tokio::spawn(Arc::new(policy_leg).run(closing_rx.clone())),
+        tokio::spawn(Arc::new(change_leg).run(closing_rx.clone())),
+        tokio::spawn(plane.run(closing_rx)),
+        feed.task,
+    ];
 
-    Ok((supervisor, task, gate_rx, stop_rx))
+    Ok(HubSide {
+        supervisor: Some(supervisor),
+        tasks,
+        pipeline: Some(pipeline),
+        closing,
+        gate_rx,
+        stop_rx,
+        identity: Some(identity),
+    })
 }
 
-/// The ingestion leg of the hub-side boot: the hub data feed as the
-/// change source, the store as the applier, the ingest pipeline between
-/// them at the `EDGE_PARALLELISM` bound. Runs detached: it ends with the
-/// stop signal, and its diagnostics are log lines — readiness stays the
-/// pipeline's report (CONTRACT §1: sync never blocks a decision).
-fn spawn_ingest_leg(
-    config: &Config,
-    bundle: &edge_sync::BootstrapCredsBundle,
-    mut feed_grant_rx: tokio::sync::watch::Receiver<
-        Option<std::sync::Arc<edge_sync::FeedGrant>>,
-    >,
-    state: Arc<HealthState>,
-    store: Arc<edge_store::EdgeStore>,
-    gate_rx: watch::Receiver<GateSet>,
-    mut stop_rx: watch::Receiver<bool>,
-) {
-    let bundle = bundle.clone();
-    let parallelism = config.behavior.parallelism;
-    let data_dir = config.storage.data_dir.clone();
-    tokio::spawn(async move {
-        loop {
-            if *stop_rx.borrow_and_update() {
-                return;
-            }
-            if cold_start_gate_open(&state, gate_rx.borrow().clone()) {
-                break;
-            }
-            tokio::select! {
-                () = tokio::time::sleep(Duration::from_millis(200)) => {}
-                _ = stop_rx.changed() => {}
-            }
+/// The WARN line of a start the unreachable hub fails (CONTRACT §7.3).
+const OFFLINE_SERVING_OFF: &str = "the hub is unreachable, and offline serving is off";
+
+/// Fails the start on an unreachable hub, before any child runs or any
+/// data of the volume is served (CONTRACT §7.3).
+///
+/// # Errors
+/// Returns `the hub is unreachable`, or the parse error of the hub address.
+async fn refuse_unreachable_hub(bundle: &edge_sync::BootstrapCredsBundle) -> Result<(), String> {
+    let address = edge_sync::HubAddress::of(bundle).map_err(|e| e.to_string())?;
+    match edge_sync::probe_hub(&address).await {
+        edge_sync::HubReachability::Reachable => Ok(()),
+        edge_sync::HubReachability::Unreachable { reason } => {
+            tracing::warn!(hub = %address.host, %reason, "{OFFLINE_SERVING_OFF}");
+            Err("the hub is unreachable".to_string())
         }
-        // The feed binds the grant the signup handed out (the issued
-        // credentials and the provisioned consumers); the gate opens only
-        // after a signup the hub accepted, so the grant is the signup's
-        // own answer.
-        let grant = feed_grant_rx.borrow_and_update().clone();
-        match edge_sync::HubChangeSource::connect(&bundle, grant.as_deref()).await {
-            Ok(source) => {
-                // The KV cold-start data (the `KV_POLICY_DATA` /
-                // `KV_POLICY_FILES` entries the feed decoded from the
-                // granted KV consumers) applies onto its own snapshot
-                // store through the same ingest pipeline — a second leg
-                // on the one feed, sharing its liveness. A store that
-                // cannot open leaves the KV entries buffered unapplied
-                // (the WAL leg still runs), the posture a malformed
-                // snapshot document deserves (CONTRACT §8: no serving
-                // from a partial data set).
-                match edge_sync::kv_snapshot::KvSnapshotStore::open(&data_dir) {
-                    Ok(kv_store) => {
-                        let kv_source = Arc::new(
-                            edge_sync::hub_source::KvSourceView::new(Arc::clone(&source)),
-                        );
-                        let kv_ingestor = Arc::new(edge_sync::Ingestor::new(
-                            Arc::new(kv_store),
-                            kv_source,
-                            parallelism,
-                            INGEST_POLL,
-                        ));
-                        tokio::spawn(kv_ingestor.run(stop_rx.clone()));
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            error = %error,
-                            "the KV snapshot store did not open; the KV cold-start data stays unapplied"
-                        );
-                    }
-                }
-                let ingestor = Arc::new(edge_sync::Ingestor::new(
-                    store,
-                    source,
-                    parallelism,
-                    INGEST_POLL,
-                ));
-                ingestor.run(stop_rx).await;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    "the hub data feed did not connect; the edge serves its volume data only"
-                );
-            }
-        }
-    });
+    }
 }
 
 /// The cadence of the ingest leg's pull passes over the buffered feed.
@@ -1223,46 +1261,44 @@ async fn boot_hub_side(
     config: &Config,
     state: &Arc<HealthState>,
     store: Arc<edge_store::EdgeStore>,
+    holders: policy::BundleHolders,
     dev_fake_data_plane: bool,
-) -> Result<
-    (
-        Option<Supervisor>,
-        Option<tokio::task::JoinHandle<()>>,
-        watch::Receiver<GateSet>,
-        watch::Receiver<bool>,
-    ),
-    String,
-> {
+) -> Result<HubSide, String> {
     if dev_fake_data_plane {
         Supervisor::fake_healthy(state);
         for component in edge_sync::HUB_COMPONENTS {
             state.set_component(component, ComponentStatus::Up);
         }
-        Ok((
-            None,
-            None,
-            watch::channel(GateSet::Offline).1,
-            watch::channel(false).1,
-        ))
+        Ok(HubSide {
+            supervisor: None,
+            tasks: Vec::new(),
+            pipeline: None,
+            closing: watch::channel(false).0,
+            gate_rx: watch::channel(GateSet::Offline).1,
+            stop_rx: watch::channel(false).1,
+            identity: None,
+        })
     } else {
-        boot_hub(config, state, store)
-            .await
-            .map(|(supervisor, task, gate_rx, stop_rx)| {
-                (Some(supervisor), Some(task), gate_rx, stop_rx)
-            })
+        boot_hub(config, state, store, holders).await
     }
 }
 
 /// The pipeline reporter: component statuses onto the health state, the
 /// gate set onto the cold-start gate, and a stop reason onto the ADR-008
-/// shutdown signal (CONTRACT §7.3, §7.4).
+/// shutdown signal (CONTRACT §7.3, §7.4). The two policy components are
+/// left out: a connected feed does not mean a loaded policy, so the policy
+/// plane alone reports them.
 struct HubHealthReporter {
     state: Arc<HealthState>,
+    staleness: Arc<policy::Staleness>,
     gate_tx: watch::Sender<GateSet>,
     stop_tx: watch::Sender<bool>,
     /// The `FRESH` time of the served data (CONTRACT §7.3): an offline
     /// start's stale episode begins there, not at the boot moment.
     fresh_anchor: Option<i64>,
+    /// `PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME`: without it no offline
+    /// gate opens (CONTRACT §7.3).
+    offline_allowed: bool,
 }
 
 /// The wall-clock moment `millis` since the Unix epoch names.
@@ -1275,10 +1311,22 @@ fn unix_millis_to_system_time(millis: i64) -> std::time::SystemTime {
 
 impl edge_sync::HubReporter for HubHealthReporter {
     fn report(&self, component: Component, status: ComponentStatus) {
-        self.state.set_component(component, status);
+        if !matches!(
+            component,
+            Component::PolicyFilesSource | Component::PolicyDataSource
+        ) {
+            self.state.set_component(component, status);
+        }
     }
 
     fn gate(&self, gate: GateSet) {
+        // The hub can drop between the start's own probe and the signup:
+        // the offline gate stays shut and the process stops.
+        if gate == GateSet::Offline && !self.offline_allowed {
+            tracing::warn!("{OFFLINE_SERVING_OFF}");
+            let _ = self.stop_tx.send(true);
+            return;
+        }
         match gate {
             GateSet::Offline => {
                 // The offline serve is stale from the `FRESH` time of the
@@ -1286,19 +1334,18 @@ impl edge_sync::HubReporter for HubHealthReporter {
                 // begins there), and the hub link reads down with
                 // `"local_only": true` in `/health/detail` (CONTRACT
                 // §7.3).
-                match self.fresh_anchor {
-                    Some(millis) => {
-                        self.state.begin_stale_episode_at(unix_millis_to_system_time(millis));
-                    }
-                    None => self.state.begin_stale_episode(),
-                }
+                let since = self
+                    .fresh_anchor
+                    .map_or_else(std::time::SystemTime::now, unix_millis_to_system_time);
+                self.staleness.offline_since(since);
                 self.state.set_hub_local_only(true);
             }
             GateSet::Online => {
                 // Back online: the stale episode ends (CONTRACT §7.5: INFO
                 // "no longer serving stale" territory); a later link loss
-                // reopens it through the component transition.
-                self.state.end_stale_episode();
+                // reopens it through the component transition. A policy
+                // the edge cannot load keeps it open.
+                self.staleness.online();
                 self.state.set_hub_local_only(false);
             }
         }
@@ -1339,17 +1386,15 @@ async fn spawn_health_server(
 
 /// The close-path handles the binary drives through the ADR-008 shutdown
 /// order: the embedded database and its heartbeat task, the loopback
-/// servers behind OPA, the supervised children, and the health port close
+/// servers behind OPA, the hub side with its children, and the health port close
 /// signal and server task. Passing them as one unit keeps every close
 /// site in the fixed order.
 struct ClosePathHandles {
     store: Arc<edge_store::EdgeStore>,
     heartbeat: tokio::task::JoinHandle<()>,
     loopbacks: loopback::LoopbackHandles,
-    supervisor: Option<Supervisor>,
-    /// The hub pipeline task; aborted with the close path (ADR-008: the
-    /// sync path stops with the serving surface).
-    hub_task: Option<tokio::task::JoinHandle<()>>,
+    /// The sync path stops with the serving surface (ADR-008).
+    hub: HubSide,
     health_close_tx: watch::Sender<bool>,
     health_task: tokio::task::JoinHandle<()>,
 }
@@ -1374,6 +1419,9 @@ async fn serve_public(
             return cold_start_shutdown(&state, handles, ExitCode::from(1)).await;
         }
     };
+    // From here on a lost control plane is a stale episode and not a
+    // failed start (CONTRACT §7.1).
+    state.mark_served();
     let (public_close_tx, mut public_close_rx) = watch::channel(false);
     // The forwarding plane (CONTRACT §4) merges beside the health and
     // decision endpoints, bearer-guarded over the same Nexus PDP API key
@@ -1382,8 +1430,9 @@ async fn serve_public(
     // the ten gating components are unchanged and port 7000 opens for the
     // whole surface at once.
     let forward = forward_plane::ForwardState::from_config(config);
+    let environment = handles.hub.identity.as_ref().map(|id| id.environment.clone());
     let public_router = match forward {
-        Ok(forward) => wiring::public_router(Arc::clone(&state), config)
+        Ok(forward) => wiring::public_router(Arc::clone(&state), config, environment)
             .merge(forward_plane::forward_router(Arc::new(forward))),
         Err(err) => {
             tracing::error!("failed to build the forwarding plane: {err}");
@@ -1400,6 +1449,16 @@ async fn serve_public(
             tracing::error!("public server exited with error: {err}");
         }
     });
+    if let Some(identity) = handles.hub.identity.clone() {
+        // An offline start needs the marker (CONTRACT §7.3).
+        let state = Arc::clone(&state);
+        handles.hub.tasks.push(tokio::spawn(edge_store::run_fresh_ticker(
+            config.storage.db_path.clone(),
+            identity,
+            Arc::new(move || state.readiness().state == edge_health::HealthStateValue::Ready),
+            handles.hub.closing.subscribe(),
+        )));
+    }
     tracing::info!(
         public_port = config.storage.public_port,
         "the public port is open after the supervised children report up"
@@ -1429,13 +1488,9 @@ async fn serve_public(
         );
         public_task.abort();
     }
-    if let Some(supervisor) = handles.supervisor.as_mut() {
-        supervisor.terminate().await;
-    }
+    handles.hub.stop_sync().await;
+    handles.hub.terminate_children().await;
     handles.loopbacks.close().await;
-    if let Some(task) = handles.hub_task {
-        task.abort();
-    }
     shutdown_storage(handles.store, handles.heartbeat).await;
     shutdown_health(&handles.health_close_tx, &mut handles.health_task).await;
 
@@ -1472,13 +1527,9 @@ async fn cold_start_shutdown(
     exit: ExitCode,
 ) -> ExitCode {
     state.set_shutting_down();
-    if let Some(supervisor) = handles.supervisor.as_mut() {
-        supervisor.terminate().await;
-    }
+    handles.hub.stop_sync().await;
+    handles.hub.terminate_children().await;
     handles.loopbacks.close().await;
-    if let Some(task) = handles.hub_task {
-        task.abort();
-    }
     shutdown_storage(handles.store, handles.heartbeat).await;
     shutdown_health(&handles.health_close_tx, &mut handles.health_task).await;
     exit
@@ -1914,7 +1965,9 @@ mod tests {
             .and_then(|d| i64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
         let reporter = HubHealthReporter {
+            offline_allowed: true,
             state: Arc::clone(&state),
+            staleness: Arc::new(policy::Staleness::new(Arc::clone(&state))),
             gate_tx,
             stop_tx,
             fresh_anchor: Some(fresh_millis),
@@ -2026,43 +2079,27 @@ mod tests {
         for (name, value) in vars {
             env.0.insert(name, value);
         }
-        Config::load(&mut env, || Some(8 * 1024 * 1024 * 1024)).unwrap()
+        let mut config = Config::load(&mut env, || Some(8 * 1024 * 1024 * 1024)).unwrap();
+        engine::ensure_credentials(&mut config);
+        config
     }
+
+    fn holders() -> policy::BundleHolders {
+        policy::BundleHolders { policy: Arc::default(), data: Arc::default() }
+    }
+
+    /// The hub-dependent components that follow the link and the feed.
+    const LINK_COMPONENTS: [Component; 3] =
+        [Component::HubLink, Component::WalMirror, Component::KvSource];
+
+    /// The hub-dependent components that take a loaded policy.
+    const POLICY_COMPONENTS: [Component; 2] =
+        [Component::PolicyFilesSource, Component::PolicyDataSource];
 
     /// The wiring tests hold live stub listeners for their whole run;
     /// serializing them keeps the dynamic-port pressure on the sibling
     /// loopback tests at one extra listener pair at a time.
     static WIRING_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    /// Serves the hub side of the signup on `listener`: the `INFO`
-    /// greeting first, the client's protocol lines up to the closing
-    /// `PING`, then the prebuilt reply. The reachability probe's early
-    /// close is just an accepted connection whose exchange never starts.
-    async fn serve_signup_hub(listener: tokio::net::TcpListener, reply: &'static str) {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                return;
-            };
-            tokio::spawn(async move {
-                let mut reader = tokio::io::BufReader::new(stream);
-                let _ = reader
-                    .get_mut()
-                    .write_all(b"INFO {\"server_id\":\"NSTUB\"}\r\n")
-                    .await;
-                loop {
-                    let mut line = Vec::new();
-                    if reader.read_until(b'\n', &mut line).await.unwrap_or(0) == 0 {
-                        return;
-                    }
-                    if String::from_utf8_lossy(&line).trim_end() == "PING" {
-                        break;
-                    }
-                }
-                let _ = reader.get_mut().write_all(reply.as_bytes()).await;
-            });
-        }
-    }
 
     /// Serves the `/leafz` answer the pipeline polls: one connected spoke
     /// on every probe.
@@ -2092,10 +2129,9 @@ mod tests {
 
     /// The real-mode wiring under live stubs: the boot decodes the
     /// identity from `PDP_API_KEY`, arms the leaf link, runs the signup
-    /// pipeline, and the five hub-dependent components come up off the
-    /// live hub link; the online gate stays closed while a component of
-    /// the gate set is down and opens once every one is up (CONTRACT
-    /// §7.3).
+    /// pipeline, and the link components come up off the live hub link; the
+    /// online gate stays closed while a component of the gate set is down,
+    /// the policy included, and opens once every one is up (CONTRACT §7.3).
     #[tokio::test]
     async fn real_mode_boots_the_hub_pipeline_and_the_hub_components_come_up_with_a_live_hub_link()
     {
@@ -2106,10 +2142,7 @@ mod tests {
         let _serialized = WIRING_TESTS.lock().await;
         let signup = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let signup_port = signup.local_addr().unwrap().port();
-        let hub = tokio::spawn(serve_signup_hub(
-            signup,
-            "PONG\r\nMSG _INBOX.hub 1 14\r\n{\"status\":200}\r\n",
-        ));
+        let hub = tokio::spawn(serve_data_hub(signup, seed_frames()));
         let monitor = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let monitor_port = monitor.local_addr().unwrap().port();
         let monitor_task = tokio::spawn(serve_leafz_monitor(monitor));
@@ -2143,20 +2176,19 @@ mod tests {
         let state = Arc::new(HealthState::new(None));
         let store = Arc::new(edge_store::EdgeStore::open_in_memory().await.unwrap());
 
-        let (supervisor, task, gate_rx, stop_rx) =
-            boot_hub_side(&config, &state, Arc::clone(&store), false)
-                .await
-                .unwrap();
-        assert!(supervisor.is_some(), "real mode runs the supervised children");
-        assert!(task.is_some(), "real mode runs the hub pipeline task");
+        let mut hub_side = boot_hub_side(&config, &state, Arc::clone(&store), holders(), false)
+            .await
+            .unwrap();
+        let (gate_rx, stop_rx) = (hub_side.gate_rx.clone(), hub_side.stop_rx.clone());
+        assert!(hub_side.supervisor.is_some(), "real mode runs the supervised children");
+        assert!(hub_side.pipeline.is_some(), "real mode runs the hub pipeline task");
 
-        // The five hub-dependent components come up off the live hub
-        // link: the stub hub signs the PDP up and the stub monitor
-        // answers a connected spoke.
+        // The link components come up off the live hub link: the stub hub
+        // signs the PDP up and the stub monitor answers a connected spoke.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             let report = state.health_report();
-            let hub_up = edge_sync::HUB_COMPONENTS.iter().all(|component| {
+            let hub_up = LINK_COMPONENTS.iter().all(|component| {
                 report
                     .components
                     .iter()
@@ -2184,16 +2216,22 @@ mod tests {
         for component in edge_sync::LOCAL_COMPONENTS {
             state.set_component(component, ComponentStatus::Up);
         }
+        // The stub hub delivers no policy. Everything else is up, and the
+        // gate waits for the policy alone, well past the time after which
+        // a connected feed counts as quiet.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!cold_start_gate_open(&state, GateSet::Online));
+        for component in POLICY_COMPONENTS {
+            let report = state.health_report();
+            let status = report.components.iter().find(|c| c.name == component.name());
+            assert_eq!(status.map(|c| c.status), Some(ComponentStatus::Down), "{component:?}");
+            state.set_component(component, ComponentStatus::Up);
+        }
         assert!(cold_start_gate_open(&state, GateSet::Online));
         assert!(!*stop_rx.borrow(), "a live hub never requests the stop");
 
-        if let Some(mut supervisor) = supervisor {
-            supervisor.terminate().await;
-        }
-        if let Some(task) = task {
-            task.abort();
-            let _ = task.await;
-        }
+        hub_side.stop_sync().await;
+        hub_side.terminate_children().await;
         monitor_task.abort();
         hub.abort();
         std::fs::remove_dir_all(&root).ok();
@@ -2357,11 +2395,11 @@ mod tests {
         ])
     }
 
-    /// Waits until every hub-dependent component reads up on `state`.
+    /// Waits until every link component reads up on `state`.
     async fn wait_for_hub_components(state: &HealthState, deadline: tokio::time::Instant) {
         loop {
             let report = state.health_report();
-            let hub_up = edge_sync::HUB_COMPONENTS.iter().all(|component| {
+            let hub_up = LINK_COMPONENTS.iter().all(|component| {
                 report
                     .components
                     .iter()
@@ -2401,7 +2439,6 @@ mod tests {
     #[tokio::test]
     async fn the_real_pipeline_ingests_the_cloud_data_and_the_decision_path_reads_it() {
         use edge_store::{FactKind, RelationEndpoint};
-        use edge_sync::ChangeApplier as _;
         let _serialized = WIRING_TESTS.lock().await;
 
         let hub = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -2416,24 +2453,17 @@ mod tests {
         let state = Arc::new(HealthState::new(None));
         let store = Arc::new(edge_store::EdgeStore::open_in_memory().await.unwrap());
 
-        let (supervisor, task, _gate_rx, _stop_rx) =
-            boot_hub_side(&config, &state, Arc::clone(&store), false)
-                .await
-                .unwrap();
-        assert!(supervisor.is_some() && task.is_some());
+        let mut hub_side = boot_hub_side(&config, &state, Arc::clone(&store), holders(), false)
+            .await
+            .unwrap();
+        assert!(hub_side.supervisor.is_some() && hub_side.pipeline.is_some());
 
-        // While the hub components come up the gate is closed (the local
-        // components are down), and nothing ingests yet: an empty store
-        // is the deny posture of CONTRACT §1 until the gate opens.
+        // The gate stays closed throughout: no policy is delivered here.
+        // The changes settle all the same, so that the first decision
+        // after the gate opens already reads them.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         wait_for_hub_components(&state, deadline).await;
-        assert!(
-            store.applied_position().await.unwrap().is_none(),
-            "nothing ingests before the cold-start gate opens"
-        );
-        for component in edge_sync::LOCAL_COMPONENTS {
-            state.set_component(component, ComponentStatus::Up);
-        }
+        assert!(!cold_start_gate_open(&state, GateSet::Online));
 
         // The ingest leg drains the seeded cloud change set: every
         // position of the stream settles onto the store.
@@ -2486,13 +2516,8 @@ mod tests {
             );
         }
 
-        if let Some(mut supervisor) = supervisor {
-            supervisor.terminate().await;
-        }
-        if let Some(task) = task {
-            task.abort();
-            let _ = task.await;
-        }
+        hub_side.stop_sync().await;
+        hub_side.terminate_children().await;
         monitor_task.abort();
         hub_task.abort();
         std::fs::remove_dir_all(&root).ok();
@@ -2509,7 +2534,7 @@ mod tests {
         // The helper's `k` is not a decodable bundle: the real-mode
         // identity establishment is a configuration error and the boot is
         // refused before any child runs (CONTRACT §7.3).
-        let Err(error) = boot_hub_side(&config(&[]), &state, Arc::clone(&store), false).await
+        let Err(error) = boot_hub_side(&config(&[]), &state, Arc::clone(&store), holders(), false).await
         else {
             panic!("the real-mode boot must be refused without a decodable bundle");
         };
@@ -2528,11 +2553,10 @@ mod tests {
             );
         }
         // The development flag stands the pipeline in with no bundle.
-        let (supervisor, task, gate_rx, _stop_rx) =
-            boot_hub_side(&config(&[]), &state, Arc::clone(&store), true)
-                .await
-                .unwrap();
-        assert!(supervisor.is_none() && task.is_none());
+        let hub_side = boot_hub_side(&config(&[]), &state, Arc::clone(&store), holders(), true)
+            .await
+            .unwrap();
+        assert!(hub_side.supervisor.is_none() && hub_side.pipeline.is_none());
         for component in edge_sync::HUB_COMPONENTS {
             let status = state
                 .health_report()
@@ -2546,7 +2570,7 @@ mod tests {
                 "{component:?} must be stood in by the development flag"
             );
         }
-        assert!(matches!(gate_rx.borrow().clone(), GateSet::Offline));
+        assert!(matches!(hub_side.gate_rx.borrow().clone(), GateSet::Offline));
     }
 
     /// The fail-closed offline refusal in the real wiring: an unreachable
@@ -2583,14 +2607,19 @@ mod tests {
                 root.join("runtime").display().to_string(),
             ),
             ("EDGE_DB_PATH".to_string(), root.join("db").display().to_string()),
+            // Without the opt-in the start fails at once (CONTRACT §7.3).
+            (
+                "PDP_OFFLINE_ALLOW_UNPROTECTED_VOLUME".to_string(),
+                "true".to_string(),
+            ),
         ]);
         let state = Arc::new(HealthState::new(None));
         let store = Arc::new(edge_store::EdgeStore::open_in_memory().await.unwrap());
 
-        let (supervisor, task, gate_rx, stop_rx) =
-            boot_hub_side(&config, &state, Arc::clone(&store), false)
-                .await
-                .unwrap();
+        let mut hub_side = boot_hub_side(&config, &state, Arc::clone(&store), holders(), false)
+            .await
+            .unwrap();
+        let (gate_rx, stop_rx) = (hub_side.gate_rx.clone(), hub_side.stop_rx.clone());
 
         // Wait past the first pipeline tick: the unreachable hub refuses
         // the offline start (no signup record on the volume), and neither
@@ -2619,13 +2648,8 @@ mod tests {
             "a refused offline start stops at the readiness deadline, not through the stop signal"
         );
 
-        if let Some(mut supervisor) = supervisor {
-            supervisor.terminate().await;
-        }
-        if let Some(task) = task {
-            task.abort();
-            let _ = task.await;
-        }
+        hub_side.stop_sync().await;
+        hub_side.terminate_children().await;
         std::fs::remove_dir_all(&root).ok();
     }
 }

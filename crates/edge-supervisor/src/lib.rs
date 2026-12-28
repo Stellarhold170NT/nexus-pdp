@@ -117,6 +117,31 @@ impl Supervisor {
     }
 }
 
+/// How often a started child is asked whether it is ready.
+const READY_POLL: Duration = Duration::from_millis(200);
+
+/// Whether a variable configures this process. Such a variable may be a
+/// credential (`PDP_API_KEY`) and is kept from the children.
+fn is_own_variable(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with("PDP_") || name.starts_with("EDGE_")
+}
+
+/// The command that starts the child of `spec`.
+fn command(spec: &ChildSpec) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(&spec.program);
+    for (name, _) in std::env::vars_os().filter(|(name, _)| is_own_variable(name)) {
+        command.env_remove(name);
+    }
+    command
+        .args(&spec.args)
+        .envs(spec.env.iter().map(|(name, value)| (name, value)))
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    command
+}
+
 async fn supervise(
     spec: ChildSpec,
     options: SupervisorOptions,
@@ -127,13 +152,7 @@ async fn supervise(
     let mut restarts: u64 = 0;
     let mut last_exit_code: Option<i32> = None;
     loop {
-        let mut child = match tokio::process::Command::new(&spec.program)
-            .args(&spec.args)
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-        {
+        let mut child = match command(&spec).spawn() {
             Ok(child) => child,
             Err(err) => {
                 tracing::error!(
@@ -163,7 +182,12 @@ async fn supervise(
             pid = pid.unwrap_or(0),
             "supervised child started"
         );
-        health.set_component(spec.component, ComponentStatus::Up);
+        // Down until the child is ready: a restarted policy engine has no
+        // policy yet.
+        let mut ready = spec.ready.is_none();
+        if ready {
+            health.set_component(spec.component, ComponentStatus::Up);
+        }
         health.set_child_detail(
             spec.component,
             ChildDetail {
@@ -201,6 +225,11 @@ async fn supervise(
                     );
                     break;
                 }
+                () = until_ready(spec.ready.as_ref(), options.health_probe_timeout), if !ready => {
+                    ready = true;
+                    tracing::info!(child = spec.component.name(), "supervised child is ready");
+                    health.set_component(spec.component, ComponentStatus::Up);
+                }
                 _ = health_checks.tick() => {
                     match spec.probe.as_ref() {
                         None => {}
@@ -213,7 +242,9 @@ async fn supervise(
                                     );
                                 }
                                 consecutive_failures = 0;
-                                health.set_component(spec.component, ComponentStatus::Up);
+                                if ready {
+                                    health.set_component(spec.component, ComponentStatus::Up);
+                                }
                             } else {
                                 consecutive_failures = consecutive_failures.saturating_add(1);
                                 if consecutive_failures >= options.failure_threshold {
@@ -253,6 +284,14 @@ async fn supervise(
         if !wait_shutdown_or_restart(&mut shutdown_rx, &mut restart_rx, options.restart_interval).await {
             return;
         }
+    }
+}
+
+/// Returns once the readiness probe passes.
+async fn until_ready(probe: Option<&HealthProbe>, timeout: Duration) {
+    let Some(probe) = probe else { return };
+    while probe.check(timeout).await.is_err() {
+        tokio::time::sleep(READY_POLL).await;
     }
 }
 
@@ -318,5 +357,71 @@ mod tests {
         assert_eq!(options.termination_budget, Duration::from_secs(30));
         assert_eq!(options.health_interval, Duration::from_secs(10));
         assert_eq!(options.failure_threshold, 3);
+    }
+
+    #[test]
+    fn the_configuration_of_this_process_is_kept_from_the_children() {
+        for name in ["PDP_API_KEY", "PDP_CLIENT_TOKEN", "EDGE_QUERY_LOOPBACK_TOKEN"] {
+            assert!(is_own_variable(name.as_ref()), "{name}");
+        }
+        for name in ["PATH", "SSL_CERT_FILE", "OTEL_EXPORTER_OTLP_ENDPOINT"] {
+            assert!(!is_own_variable(name.as_ref()), "{name}");
+        }
+    }
+
+    /// Answers `/health` with 200, and the readiness route only after
+    /// `ready` turns true.
+    async fn serve_probes(listener: tokio::net::TcpListener, ready: watch::Receiver<bool>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 512];
+            let n = stream.read(&mut request).await.unwrap();
+            let alive_only = request[..n].starts_with(b"GET /health ");
+            let status = if alive_only || *ready.borrow() { "200 OK" } else { "500 Error" };
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_live_child_that_is_not_ready_reads_down_and_keeps_running() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = watch::channel(false);
+        let server = tokio::spawn(serve_probes(listener, ready_rx));
+        let health = std::sync::Arc::new(HealthState::new(None));
+        let spec = ChildSpec {
+            component: Component::Opa,
+            program: "/bin/sleep".into(),
+            args: vec!["60".to_string()],
+            env: Vec::new(),
+            probe: Some(HealthProbe::loopback(port, "/health")),
+            ready: Some(HealthProbe::loopback(port, "/health?bundles")),
+        };
+        let options = SupervisorOptions {
+            health_interval: Duration::from_millis(50),
+            ..SupervisorOptions::default()
+        };
+        let mut supervisor = Supervisor::start(std::sync::Arc::clone(&health), vec![spec], options);
+        let status = || {
+            let report = health.health_report();
+            report.components.iter().find(|c| c.name == Component::Opa.name()).map(|c| c.status)
+        };
+        // Several health checks pass meanwhile; none may report it up.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(status(), Some(ComponentStatus::Down));
+        ready_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while status() != Some(ComponentStatus::Up) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(health.detail_report().children.len(), 1);
+        supervisor.terminate().await;
+        server.abort();
     }
 }

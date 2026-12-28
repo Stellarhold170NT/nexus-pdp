@@ -20,6 +20,8 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::policy::BundleHolders;
+
 /// The grace period a loopback server gets to finish its in-flight
 /// answers on the close path, matching the health server's close budget.
 const CLOSE_BUDGET: Duration = Duration::from_secs(5);
@@ -36,12 +38,23 @@ pub struct LoopbackHandles {
     /// OPA. Until the first publish the bundle loopback answers 404 "no
     /// bundle assembled", and OPA keeps the policy it already holds.
     pub bundles: Arc<BundleHolder>,
+    /// The holder of the policy-data bundle, served the same way at
+    /// `/policy-data/bundle`.
+    pub policy_data: Arc<BundleHolder>,
     close_tx: watch::Sender<bool>,
     query_task: JoinHandle<()>,
     bundle_task: JoinHandle<()>,
 }
 
 impl LoopbackHandles {
+    /// The two holders, for the policy plane that fills them.
+    pub fn holders(&self) -> BundleHolders {
+        BundleHolders {
+            policy: Arc::clone(&self.bundles),
+            data: Arc::clone(&self.policy_data),
+        }
+    }
+
     /// Closes both loopback ports and waits for the servers to finish
     /// within the close budget; a server that will not finish is dropped.
     /// Runs after the children are terminated and before the storage
@@ -51,6 +64,7 @@ impl LoopbackHandles {
         let _ = self.close_tx.send(true);
         // A held long poll is an unfinished answer to the server.
         self.bundles.close();
+        self.policy_data.close();
         for task in [&mut self.query_task, &mut self.bundle_task] {
             if tokio::time::timeout(CLOSE_BUDGET, &mut *task).await.is_err() {
                 task.abort();
@@ -93,7 +107,11 @@ pub async fn boot(
         config.behavior.query_timeout,
     );
     let bundles = Arc::new(BundleHolder::default());
-    let bundle_router = bundle_router(Arc::clone(&bundles) as Arc<dyn BundleSource>);
+    let policy_data = Arc::new(BundleHolder::default());
+    let bundle_router = bundle_router(Arc::clone(&bundles) as Arc<dyn BundleSource>).nest(
+        "/policy-data",
+        bundle_router(Arc::clone(&policy_data) as Arc<dyn BundleSource>),
+    );
     let query_health = Arc::clone(state);
     let query_task = tokio::spawn(async move {
         if let Err(err) = axum::serve(query_listener, query_router)
@@ -126,6 +144,7 @@ pub async fn boot(
         query_addr,
         bundle_addr,
         bundles,
+        policy_data,
         close_tx,
         query_task,
         bundle_task,
