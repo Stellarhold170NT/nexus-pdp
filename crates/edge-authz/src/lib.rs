@@ -194,6 +194,7 @@ impl AuthzState {
 
     pub(crate) fn set_policy_missing(&self, missing: bool) {
         self.policy_missing.store(missing, Ordering::Relaxed);
+        self.health.set_policy_missing(missing);
     }
 
     /// The OPA client every decision flows through.

@@ -34,13 +34,18 @@ struct Boot {
     health_port: u16,
 }
 
-/// A free loopback port, grabbed by binding and releasing a listener.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// Draws `N` distinct free loopback ports by holding every listener open
+/// until all ports are assigned, preventing two draws from colliding.
+fn free_ports<const N: usize>() -> [u16; N] {
+    let listeners: Vec<std::net::TcpListener> = (0..N)
+        .map(|_| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap())
+        .collect();
+    let mut ports = [0u16; N];
+    for (slot, listener) in ports.iter_mut().zip(&listeners) {
+        *slot = listener.local_addr().unwrap().port();
+    }
+    drop(listeners);
+    ports
 }
 /// A unique temporary root for one test run; the process id and the clock
 /// keep concurrent runs apart.
@@ -58,10 +63,7 @@ fn temp_root(name: &str) -> PathBuf {
 /// loopback ports behind OPA (7002, 7003) draw ephemeral ports too, so
 /// concurrent boots of the binary in one test run never collide.
 fn boot(db_path: &PathBuf, name: &str) -> Boot {
-    let public_port = free_port();
-    let health_port = free_port();
-    let query_port = free_port();
-    let bundle_port = free_port();
+    let [public_port, health_port, query_port, bundle_port] = free_ports();
     let child = Command::new(env!("CARGO_BIN_EXE_edge-pdp"))
         .args(["run", "--dev-fake-data-plane"])
         .env("PDP_API_KEY", "boot-persistence-key")
@@ -125,8 +127,13 @@ async fn wait_until_serving(boot: &mut Boot, name: &str) {
                 "{name}: the binary exited before startup readiness: {status}"
             );
         }
-        if let Some((200, _)) = http_get(boot.public_port, "/health").await {
-            return;
+        if let (Some((200, health)), Some((200, ready))) = (
+            http_get(boot.health_port, "/health").await,
+            http_get(boot.public_port, "/ready").await,
+        ) {
+            if health["ready"] == true && health["state"] == "ready" && ready["status"] == "ok" {
+                return;
+            }
         }
         assert!(
             Instant::now() < deadline,

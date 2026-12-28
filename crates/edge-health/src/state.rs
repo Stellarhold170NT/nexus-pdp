@@ -85,6 +85,7 @@ impl Serialize for ComponentStatus {
 
 /// The six state values of CONTRACT §6.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HealthStateValue {
     Starting,
     Stalled,
@@ -245,6 +246,7 @@ struct Inner {
     /// the `hub_link` entry with `"local_only": true` while it reads
     /// down.
     hub_local_only: bool,
+    policy_missing: bool,
 }
 
 fn start_episode(inner: &mut Inner) {
@@ -291,6 +293,7 @@ impl HealthState {
                 write_stall: WriteStall::default(),
                 cold_rebuild: ColdRebuild::default(),
                 hub_local_only: false,
+                policy_missing: false,
             }),
         }
     }
@@ -462,8 +465,9 @@ impl HealthState {
         let stale_active = inner.stale_anchor.is_some();
         let limit_hit = Self::stale_limit_exceeded(inner, self.max_stale);
 
-        let state = if rejected {
-            // A hub link reading `rejected` always gives 503 (CONTRACT §6).
+        let state = if rejected || inner.policy_missing {
+            // A hub link reading `rejected`, or OPA lacking its decision
+            // document, always gives 503 (CONTRACT §6).
             Self::immature_or_not_ready(inner)
         } else if downs.is_empty() {
             if stale_active {
@@ -504,6 +508,17 @@ impl HealthState {
     }
 
     /// The readiness verdict both ports mirror (R4).
+    /// Records whether OPA answered without the decision document
+    /// (missing or empty policy bundle). While true, readiness stays false
+    /// so a loadable but empty bundle is never reported as ready.
+    pub fn set_policy_missing(&self, missing: bool) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.policy_missing = missing;
+    }
+
     pub fn readiness(&self) -> Readiness {
         let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.evaluate(&inner)
@@ -830,5 +845,46 @@ mod tests {
         assert_eq!(bytes[7], b'-');
         assert_eq!(bytes[10], b'T');
         assert!(stamp.ends_with('Z'));
+    }
+
+    #[test]
+    fn health_state_values_serialize_as_contract_snake_case() {
+        for (value, expected) in [
+            (HealthStateValue::Starting, "\"starting\""),
+            (HealthStateValue::Stalled, "\"stalled\""),
+            (HealthStateValue::Ready, "\"ready\""),
+            (HealthStateValue::ServingStale, "\"serving_stale\""),
+            (HealthStateValue::NotReady, "\"not_ready\""),
+            (HealthStateValue::ShuttingDown, "\"shutting_down\""),
+        ] {
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(json, expected);
+            let report = HealthReport {
+                ready: matches!(value, HealthStateValue::Ready | HealthStateValue::ServingStale),
+                state: value,
+                components: Vec::new(),
+            };
+            let body: serde_json::Value = serde_json::to_value(&report).unwrap();
+            assert_eq!(body["state"], value.as_str());
+        }
+    }
+
+    #[test]
+    fn policy_missing_marks_health_not_ready_until_cleared() {
+        let state = HealthState::new(None);
+        for c in GATING_COMPONENTS {
+            state.set_component(c, ComponentStatus::Up);
+        }
+        state.mark_served();
+        assert_eq!(state.readiness().state, HealthStateValue::Ready);
+        assert!(state.readiness().ready);
+
+        state.set_policy_missing(true);
+        assert_eq!(state.readiness().state, HealthStateValue::NotReady);
+        assert!(!state.readiness().ready);
+
+        state.set_policy_missing(false);
+        assert_eq!(state.readiness().state, HealthStateValue::Ready);
+        assert!(state.readiness().ready);
     }
 }
