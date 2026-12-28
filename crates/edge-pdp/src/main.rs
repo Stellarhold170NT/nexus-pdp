@@ -1089,6 +1089,43 @@ fn fresh_millis(config: &Config, identity: &edge_store::Identity) -> Result<Opti
 ///
 /// The feed runs before the cold-start gate opens. The gate waits for the
 /// loaded policy, which only the feed or the volume can bring.
+fn build_pipeline_config(
+    config: &Config,
+    bundle: edge_sync::BootstrapCredsBundle,
+    environment: &str,
+    kv_store: &edge_sync::kv_snapshot::KvSnapshotStore,
+    served: Option<edge_sync::ServedState>,
+    fresh_at_millis: Option<i64>,
+    feed_grant_tx: tokio::sync::watch::Sender<Option<Arc<edge_sync::FeedGrant>>>,
+) -> edge_sync::HubPipelineConfig {
+    let policy_schema_complete = kv_store.policy_bundle().is_some()
+        && policy::has_complete_schema(&kv_store.policy_data(), environment);
+    let volume_is_original = config
+        .storage
+        .data_dir
+        .join("identity")
+        .join("user.seed")
+        .is_file();
+    edge_sync::HubPipelineConfig {
+        bundle,
+        backend_url: config.credentials.backend_url.clone(),
+        monitor_port: config.storage.nats_monitor_port,
+        leafz_poll: config
+            .inventory
+            .leafz_poll
+            .filter(|poll| !poll.is_zero())
+            .unwrap_or(edge_sync::DEFAULT_LEAFZ_POLL),
+        data_dir: config.storage.data_dir.clone(),
+        signup_max_age: config.offline.signup_record_max_age,
+        max_stale: config.offline.max_stale,
+        served,
+        fresh_at_millis,
+        policy_schema_complete,
+        volume_is_original,
+        feed_grant_slot: Some(feed_grant_tx),
+    }
+}
+
 async fn boot_hub(
     config: &Config,
     state: &Arc<HealthState>,
@@ -1124,22 +1161,15 @@ async fn boot_hub(
     let (feed_grant_tx, feed_grant_rx) =
         tokio::sync::watch::channel::<Option<std::sync::Arc<edge_sync::FeedGrant>>>(None);
 
-    let pipeline_config = edge_sync::HubPipelineConfig {
+    let pipeline_config = build_pipeline_config(
+        config,
         bundle,
-        backend_url: config.credentials.backend_url.clone(),
-        monitor_port: config.storage.nats_monitor_port,
-        leafz_poll: config
-            .inventory
-            .leafz_poll
-            .filter(|poll| !poll.is_zero())
-            .unwrap_or(edge_sync::DEFAULT_LEAFZ_POLL),
-        data_dir: config.storage.data_dir.clone(),
-        signup_max_age: config.offline.signup_record_max_age,
-        max_stale: config.offline.max_stale,
+        &environment,
+        &kv_store,
         served,
         fresh_at_millis,
-        feed_grant_slot: Some(feed_grant_tx),
-    };
+        feed_grant_tx,
+    );
 
     let nats_spec = leaf_child(config, &pipeline_config.bundle)?;
     let engine_spec = engine::child_spec(config).map_err(|e| format!("the policy engine: {e}"))?;
@@ -2644,8 +2674,8 @@ mod tests {
         assert!(matches!(gate_rx.borrow().clone(), GateSet::Online));
         assert!(!cold_start_gate_open(&state, GateSet::Online));
         assert!(
-            !*stop_rx.borrow(),
-            "a refused offline start stops at the readiness deadline, not through the stop signal"
+            *stop_rx.borrow(),
+            "a refused offline start must exit via the stop signal instead of retrying (CONTRACT 7.3)"
         );
 
         hub_side.stop_sync().await;

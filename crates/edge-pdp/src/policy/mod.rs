@@ -9,6 +9,10 @@
 
 mod archive;
 mod data;
+
+pub(crate) fn has_complete_schema(entries: &[edge_sync::kv_snapshot::PolicyDataEntry], environment: &str) -> bool {
+    data::PolicyDocument::of(entries, environment).is_ok_and(|doc| doc.is_complete())
+}
 mod lane;
 
 use std::path::Path;
