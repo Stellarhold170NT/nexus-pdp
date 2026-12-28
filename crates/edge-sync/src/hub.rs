@@ -219,6 +219,12 @@ pub struct HubPipelineConfig {
     /// The FRESH marker time the volume holds, in wall-clock millis;
     /// `None` when the volume holds none.
     pub fresh_at_millis: Option<i64>,
+    /// Whether the volume holds a complete policy bundle and schema data
+    /// (CONTRACT §7.3 condition 4).
+    pub policy_schema_complete: bool,
+    /// Whether the volume carries its original persisted signup identity
+    /// (CONTRACT §7.3 condition 5).
+    pub volume_is_original: bool,
     /// The slot the signup publishes the data-feed grant into (the issued
     /// credentials and the provisioned consumers the feed dials under);
     /// `None` where the feed is not driven (the unit tests).
@@ -240,9 +246,12 @@ pub enum SignupPhase {
     /// The hub was unreachable and the volume qualifies for an offline
     /// serve. Carries the serve budget the WARN line reports.
     Offline { serves_offline_for_secs: u64 },
-    /// The hub was unreachable and the volume does not qualify: the start
-    /// is refused with the reason of the five-conditions check.
+    /// The hub answered and refused the signup: the pipeline retries
+    /// through the reconnect backoff (CONTRACT §7.4).
     Refused { reason: String },
+    /// The hub was unreachable and the volume does not qualify for an
+    /// offline start (CONTRACT §7.3): the start must stop without retrying.
+    OfflineRefused { reason: String },
     /// The hub is reachable, but this build cannot perform the exchange
     /// it demands — a NATS URL whose transport it does not speak
     /// (`ws://`/`tls://`/`nats+tls://`, or an unknown scheme). The
@@ -286,19 +295,19 @@ pub async fn run_signup_phase(config: &HubPipelineConfig) -> Result<SignupPhase,
                 // port 7000 never opens, exit at the startup readiness
                 // deadline.
                 if let Some(limit) = config.max_stale {
-                    let age = config
-                        .fresh_at_millis
-                        .map_or(i64::MAX, |fresh| now_millis().saturating_sub(fresh));
-                    if age > i64::try_from(limit.as_secs()).unwrap_or(i64::MAX) {
+                    let age_secs = config.fresh_at_millis.map_or(i64::MAX, |fresh| {
+                        now_millis().saturating_sub(fresh) / 1000
+                    });
+                    if age_secs > i64::try_from(limit.as_secs()).unwrap_or(i64::MAX) {
                         let text = format!(
-                            "the FRESH data is {age} seconds old, past PDP_MAX_STALE_SECS ({secs})",
+                            "the FRESH data is {age_secs} seconds old, past PDP_MAX_STALE_SECS ({secs})",
                             secs = limit.as_secs()
                         );
                         tracing::error!(
                             %text,
                             "the hub is unreachable, and this boot may not serve this volume without it"
                         );
-                        return SignupPhase::Refused { reason: text };
+                        return SignupPhase::OfflineRefused { reason: text };
                     }
                 }
                 SignupPhase::Offline {
@@ -310,7 +319,7 @@ pub async fn run_signup_phase(config: &HubPipelineConfig) -> Result<SignupPhase,
                     %reason,
                     "the hub is unreachable, and this boot may not serve this volume without it"
                 );
-                SignupPhase::Refused {
+                SignupPhase::OfflineRefused {
                     reason: reason.to_string(),
                 }
             }
@@ -416,8 +425,8 @@ pub fn offline_verdict(
         environment: &environment,
         account: &account,
         no_lost_or_owed,
-        policy_schema_complete: true,
-        volume_is_original: true,
+        policy_schema_complete: config.policy_schema_complete,
+        volume_is_original: config.volume_is_original,
         now_millis: now_millis(),
         signup_max_age: config.signup_max_age,
     };
@@ -519,14 +528,45 @@ fn feed_state(feed: &watch::Receiver<FeedState>) -> FeedState {
     *feed.borrow()
 }
 
+async fn initial_signup_phase(
+    config: &HubPipelineConfig,
+    reporter: &dyn HubReporter,
+    backoff: &mut ReconnectBackoff,
+) -> SignupPhase {
+    loop {
+        match run_signup_phase(config).await {
+            Ok(phase) => {
+                backoff.reset();
+                return phase;
+            }
+            Err(error) => {
+                hold_hub_components_down(reporter);
+                let delay = backoff
+                    .next()
+                    .unwrap_or(crate::offline::RECONNECT_BACKOFF_CEILING);
+                tracing::warn!(
+                    %error,
+                    retry_in_ms = delay.as_millis(),
+                    "the hub signup failed without an answer: retrying with the reconnect backoff"
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
+
 async fn drive_pipeline(
     config: &HubPipelineConfig,
     reporter: &dyn HubReporter,
     feed: Option<watch::Receiver<FeedState>>,
 ) -> Result<(), SyncError> {
     let mut backoff = ReconnectBackoff::default();
-    let mut phase = run_signup_phase(config).await?;
+    let mut phase = initial_signup_phase(config, reporter, &mut backoff).await;
     apply_signup_phase(&phase, reporter);
+    if let SignupPhase::OfflineRefused { reason } = &phase {
+        reporter.stop(reason);
+        return Ok(());
+    }
     // The offline serve budget of a Serve phase, armed from the signup
     // record the volume holds (CONTRACT §7.4).
     let mut serve_cap = match &phase {
@@ -659,10 +699,11 @@ fn apply_signup_phase(phase: &SignupPhase, reporter: &dyn HubReporter) {
                 reporter.report(component, ComponentStatus::Up);
             }
         }
-        SignupPhase::Refused { .. } => {
+        SignupPhase::Refused { .. } | SignupPhase::OfflineRefused { .. } => {
             // The refusal reason is logged at the decision site (the
             // CONTRACT §7.5 ERROR/WARN prefixes); the gate stays closed
             // and the startup readiness deadline stops the boot.
+            hold_hub_components_down(reporter);
         }
         SignupPhase::Unsupported { .. } => {
             // The reason is logged at the decision site (the CONTRACT
@@ -834,12 +875,14 @@ mod tests {
             max_stale: None,
             served: None,
             fresh_at_millis: None,
+            policy_schema_complete: true,
+            volume_is_original: true,
             feed_grant_slot: None,
         });
         // No signup record on the volume: the five conditions refuse.
         let phase = run_signup_phase(&config).await.unwrap();
         match phase {
-            SignupPhase::Refused { reason } => {
+            SignupPhase::OfflineRefused { reason } => {
                 assert_eq!(reason, "no signup record on the volume");
             }
             other => panic!("expected refusal, got {other:?}"),
@@ -860,6 +903,8 @@ mod tests {
             max_stale: None,
             served: None,
             fresh_at_millis: None,
+            policy_schema_complete: true,
+            volume_is_original: true,
             feed_grant_slot: None,
         });
         // A signup record for the bundle's identity: the volume qualifies
@@ -922,6 +967,8 @@ mod tests {
             max_stale: None,
             served: None,
             fresh_at_millis: None,
+            policy_schema_complete: true,
+            volume_is_original: true,
             feed_grant_slot: None,
         };
         let phase = run_signup_phase(&config).await.unwrap();
@@ -991,6 +1038,8 @@ mod tests {
             max_stale: None,
             served: None,
             fresh_at_millis: None,
+            policy_schema_complete: true,
+            volume_is_original: true,
             feed_grant_slot: None,
         };
         let reporter = Arc::new(RecordingReporter::default());
@@ -1067,6 +1116,8 @@ mod tests {
             max_stale: Some(Duration::from_secs(120)),
             served: None,
             fresh_at_millis: None,
+            policy_schema_complete: true,
+            volume_is_original: true,
             feed_grant_slot: None,
         });
         // The volume qualifies for the offline serve, but the FRESH time is
@@ -1087,7 +1138,7 @@ mod tests {
         stale_config.fresh_at_millis = Some(now_millis() - 121_000);
         let phase = run_signup_phase(&stale_config).await.unwrap();
         match phase {
-            SignupPhase::Refused { reason } => {
+            SignupPhase::OfflineRefused { reason } => {
                 assert!(reason.contains("PDP_MAX_STALE_SECS"), "{reason}");
             }
             other => panic!("expected refusal, got {other:?}"),
@@ -1110,6 +1161,8 @@ mod tests {
             max_stale: None,
             served: None,
             fresh_at_millis: None,
+            policy_schema_complete: true,
+            volume_is_original: true,
             feed_grant_slot: None,
         });
         let record = SignupRecord {
@@ -1250,6 +1303,8 @@ mod tests {
             max_stale: None,
             served: None,
             fresh_at_millis: None,
+            policy_schema_complete: true,
+            volume_is_original: true,
             feed_grant_slot: None,
         }
     }
@@ -1529,5 +1584,78 @@ mod tests {
         assert_eq!(last(Component::WalMirror), ComponentStatus::Up);
         assert_eq!(last(Component::PolicyDataSource), ComponentStatus::Up);
         assert_eq!(last(Component::PolicyFilesSource), ComponentStatus::Down);
+    }
+
+    #[tokio::test]
+    async fn offline_start_enforces_schema_completeness_and_volume_originality() {
+        let dir = std::env::temp_dir().join(format!("nexus-i096-conds-{}", std::process::id())); let _ = std::fs::create_dir_all(&dir);
+        let base = crate::signup::test_support::test_config(|bundle| {
+            let env = bundle.env_hex().unwrap();
+            let account = bundle.account_pub.clone();
+            SignupRecord {
+                environment: env,
+                account,
+                at_millis: now_millis() - 10_000,
+            }
+            .write(&dir)
+            .unwrap();
+            HubPipelineConfig {
+                bundle,
+                backend_url: "https://api.example.test".into(),
+                monitor_port: 1,
+                leafz_poll: Duration::from_millis(50),
+                data_dir: dir.clone(),
+                signup_max_age: Duration::from_secs(3600),
+                max_stale: None,
+                served: Some(ServedState {
+                    generation: "gen-1".into(),
+                    marker_position: 10,
+                    covered_through: 10,
+                }),
+                fresh_at_millis: Some(now_millis() - 5_000),
+                policy_schema_complete: true,
+                volume_is_original: true,
+                feed_grant_slot: None,
+            }
+        });
+        let mut missing_schema = base.clone();
+        missing_schema.policy_schema_complete = false;
+        let phase = run_signup_phase(&missing_schema).await.unwrap();
+        assert!(matches!(phase, SignupPhase::OfflineRefused { .. }), "{phase:?}");
+
+        let mut cloned_vol = base;
+        cloned_vol.volume_is_original = false;
+        let phase = run_signup_phase(&cloned_vol).await.unwrap();
+        assert!(matches!(phase, SignupPhase::OfflineRefused { .. }), "{phase:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn offline_refused_stops_the_pipeline_instead_of_retrying() {
+        let dir = std::env::temp_dir().join(format!("nexus-i096-stops-{}", std::process::id())); let _ = std::fs::create_dir_all(&dir);
+        let config = crate::signup::test_support::test_config(|bundle| HubPipelineConfig {
+            bundle,
+            backend_url: "https://api.example.test".into(),
+            monitor_port: 1,
+            leafz_poll: Duration::from_millis(20),
+            data_dir: dir.clone(),
+            signup_max_age: Duration::from_secs(3600),
+            max_stale: None,
+            served: None,
+            fresh_at_millis: None,
+            policy_schema_complete: false,
+            volume_is_original: false,
+            feed_grant_slot: None,
+        });
+        let reporter = RecordingReporter::default();
+        tokio::time::timeout(Duration::from_secs(2), run_pipeline(&config, &reporter))
+            .await
+            .expect("OfflineRefused must exit without retrying")
+            .unwrap();
+        assert!(
+            !reporter.stops.lock().unwrap().is_empty(),
+            "OfflineRefused must signal stop"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
