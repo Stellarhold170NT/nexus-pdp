@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::cache::cache_key;
 use crate::error::ApiError;
+use crate::ids;
 use crate::queries::{
     AllowedResult, AuthorizedUsersResult, TenantDetails, UserPermissionsResult,
 };
@@ -175,6 +176,9 @@ pub(crate) async fn run_allowed(
     state: &Arc<AuthzState>,
     mut input: Value,
 ) -> Result<AllowedResult, ApiError> {
+    if !ids::names_own_records(&input) {
+        return Ok(AllowedResult::deny());
+    }
     if !complete(state, &mut input) {
         return Ok(AllowedResult::deny());
     }
@@ -201,35 +205,63 @@ pub(crate) async fn run_bulk(
     checks: Vec<Value>,
     mut input: Value,
 ) -> Result<Vec<AllowedResult>, ApiError> {
-    let denied = || vec![AllowedResult::deny(); checks.len()];
+    let total = checks.len();
+    let denied = || vec![AllowedResult::deny(); total];
+    let kept_indices: Vec<usize> = checks
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, check)| ids::names_own_records(check).then_some(idx))
+        .collect();
+    if kept_indices.is_empty() {
+        return Ok(denied());
+    }
+    if kept_indices.len() < total {
+        if let Some(arr) = input.get_mut("checks").and_then(Value::as_array_mut) {
+            let mut filtered = Vec::with_capacity(kept_indices.len());
+            for &idx in &kept_indices {
+                if let Some(item) = arr.get(idx) {
+                    filtered.push(item.clone());
+                }
+            }
+            *arr = filtered;
+        }
+    }
     if !complete(state, &mut input) {
         return Ok(denied());
     }
     let key = cache_key("bulk", &input);
-    if let Some(hit) = cached_hit(state, &key) {
-        return hit;
-    }
-
-    let document = read_document(state, BULK_CHECK, input, state.decision_timeout).await?;
-    let Some(mut document) = document else {
-        return Ok(denied());
-    };
-    let decisions = match document.get_mut("allow").map(Value::take) {
-        Some(Value::Array(decisions)) if decisions.len() == checks.len() => decisions,
-        _ => {
-            tracing::warn!(
-                "Failed to query: {BULK_CHECK} has no decision per check; denying {} checks",
-                checks.len()
-            );
+    let kept_decisions = if let Some(hit) = cached_hit::<Vec<AllowedResult>>(state, &key) {
+        hit?
+    } else {
+        let document = read_document(state, BULK_CHECK, input, state.decision_timeout).await?;
+        let Some(mut document) = document else {
             return Ok(denied());
-        }
+        };
+        let raw = match document.get_mut("allow").map(Value::take) {
+            Some(Value::Array(decisions)) if decisions.len() == kept_indices.len() => decisions,
+            _ => {
+                tracing::warn!(
+                    "Failed to query: {BULK_CHECK} has no decision per check; denying {} checks",
+                    kept_indices.len()
+                );
+                return Ok(denied());
+            }
+        };
+        let parsed_decisions: Vec<AllowedResult> = raw
+            .into_iter()
+            .map(decision)
+            .collect::<Result<_, _>>()?;
+        cache_store(state, &key, &parsed_decisions);
+        parsed_decisions
     };
-    let decisions: Vec<AllowedResult> = decisions
-        .into_iter()
-        .map(decision)
-        .collect::<Result<_, _>>()?;
-    cache_store(state, &key, &decisions);
-    Ok(decisions)
+    if kept_indices.len() == total {
+        return Ok(kept_decisions);
+    }
+    let mut results = denied();
+    for (idx, item) in kept_indices.into_iter().zip(kept_decisions) {
+        results[idx] = item;
+    }
+    Ok(results)
 }
 
 /// The OPA flow behind `POST /user-permissions`, `POST /user-tenants` and
@@ -239,6 +271,9 @@ pub(crate) async fn run_user_permissions(
     state: &Arc<AuthzState>,
     mut input: Value,
 ) -> Result<HashMap<String, UserPermissionsResult>, ApiError> {
+    if !ids::names_own_records(&input) || !ids::keep_own_filters(&mut input) {
+        return Ok(HashMap::new());
+    }
     if !complete(state, &mut input) {
         return Ok(HashMap::new());
     }
@@ -316,6 +351,9 @@ pub(crate) async fn run_authorized_users(
         tenant: query_resource.tenant_or_default().to_string(),
         users: HashMap::new(),
     };
+    if !ids::names_own_records(&input) {
+        return Ok(empty());
+    }
     if !complete(state, &mut input) {
         return Ok(empty());
     }
