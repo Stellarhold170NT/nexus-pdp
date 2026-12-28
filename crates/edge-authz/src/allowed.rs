@@ -244,6 +244,7 @@ mod tests {
         // A port nothing listens on makes the OPA hop fail.
         let state = AuthzState::new(
             AuthzConfig {
+                user_permissions_opa_base_url: None,
                 opa_base_url: "http://127.0.0.1:1".to_string(),
                 opa_bearer: None,
                 api_key: Some("right".to_string().into()),
