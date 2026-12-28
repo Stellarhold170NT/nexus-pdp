@@ -592,7 +592,7 @@ mod forward_plane {
                 edge_config::Config::load(&mut env, || Some(8 * 1024 * 1024 * 1024)).unwrap();
             let state = Arc::new(edge_health::HealthState::new(None));
             let forward = ForwardState::from_config(&config).unwrap();
-            let router = crate::wiring::public_router(Arc::clone(&state), &config)
+            let router = crate::wiring::public_router(Arc::clone(&state), &config, None)
                 .merge(forward_router(Arc::new(forward)));
             let pdp = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let pdp_addr = pdp.local_addr().unwrap();
@@ -1396,8 +1396,9 @@ async fn serve_public(
     // the ten gating components are unchanged and port 7000 opens for the
     // whole surface at once.
     let forward = forward_plane::ForwardState::from_config(config);
+    let environment = handles.hub.identity.as_ref().map(|id| id.environment.clone());
     let public_router = match forward {
-        Ok(forward) => wiring::public_router(Arc::clone(&state), config)
+        Ok(forward) => wiring::public_router(Arc::clone(&state), config, environment)
             .merge(forward_plane::forward_router(Arc::new(forward))),
         Err(err) => {
             tracing::error!("failed to build the forwarding plane: {err}");

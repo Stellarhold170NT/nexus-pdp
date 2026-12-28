@@ -472,6 +472,23 @@ impl Edge {
         })
     }
 
+    /// The answer of the public port, and whether it says that it is
+    /// stale; `None` when the port does not answer.
+    async fn allowed(&self, user: &str) -> Option<(bool, bool)> {
+        let check = json!({
+            "user": {"key": user},
+            "action": "read",
+            "resource": {"type": "doc", "key": "1", "tenant": "t1"},
+        });
+        let mut stream = TcpStream::connect(("127.0.0.1", self.public_port)).await.ok()?;
+        let answer =
+            exchange(&mut stream, "POST", "/allowed", &self.api_key, &check.to_string()).await?;
+        let (head, body) = answer.split_once("\r\n\r\n")?;
+        let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let stale = head.to_lowercase().contains("x-permit-stale-seconds:");
+        Some((body["allow"] == true, stale))
+    }
+
     async fn until_decided(&self, user: &str, want: (bool, u64)) {
         let what = format!("{user} is decided {want:?}");
         self.until(&what, || async { self.decide(user).await == Some(want) }).await;
@@ -519,6 +536,25 @@ fn signal(pid: u32, signal: i32) {
     }
 }
 
+/// One HTTP exchange that ends the connection.
+async fn exchange(
+    stream: &mut TcpStream,
+    method: &str,
+    path: &str,
+    bearer: &str,
+    body: &str,
+) -> Option<String> {
+    let request = format!(
+        "{method} {path} HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {bearer}\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.ok()?;
+    Some(answer)
+}
+
 async fn http(
     port: u16,
     method: &str,
@@ -527,14 +563,7 @@ async fn http(
     body: &str,
 ) -> Option<(u16, Value)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
-    let request = format!(
-        "{method} {path} HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {bearer}\r\n\
-         Content-Length: {}\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(request.as_bytes()).await.ok()?;
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).await.ok()?;
+    let answer = exchange(&mut stream, method, path, bearer, body).await?;
     let status = answer.split_whitespace().nth(1)?.parse().ok()?;
     let body = answer.split_once("\r\n\r\n")?.1;
     Some((status, serde_json::from_str(body).unwrap_or(Value::Null)))
@@ -584,10 +613,13 @@ async fn the_edge_decides_by_the_policy_the_hub_delivers() {
     edge.until_state("ready").await;
     edge.until_decided("ann", (true, 1)).await;
     assert_eq!(edge.decide("bob").await, Some((false, 1)));
+    assert_eq!(edge.allowed("ann").await, Some((true, false)));
+    assert_eq!(edge.allowed("bob").await, Some((false, false)));
 
     // Changes of the facts and of the policy data.
     hub.assign("ann", false).await;
     edge.until_decided("ann", (false, 1)).await;
+    assert_eq!(edge.allowed("ann").await, Some((false, false)));
     hub.assign("cid", true).await;
     edge.until_decided("cid", (true, 1)).await;
     hub.put_schema("role_permissions", &json!({"reader": {"doc": ["list"]}})).await;
@@ -609,6 +641,7 @@ async fn the_edge_decides_by_the_policy_the_hub_delivers() {
     signal(engine, libc::SIGKILL);
     let killed = Instant::now();
     edge.until("the engine is reported down", || edge.reads("opa", "down")).await;
+    assert_eq!(edge.allowed("ann").await.map(|(allow, _)| allow), Some(false));
     edge.until("the engine is back", || async {
         let decision = edge.decide("cid").await;
         assert!(matches!(decision, None | Some((true, 2))), "{decision:?}");
@@ -642,6 +675,8 @@ async fn the_edge_decides_by_the_policy_the_hub_delivers() {
     edge.until_state("serving_stale").await;
     assert_eq!(edge.decide("cid").await, Some((true, 3)));
     assert_eq!(edge.decide("ann").await, Some((false, 3)));
+    assert_eq!(edge.allowed("cid").await, Some((true, true)));
+    assert_eq!(edge.allowed("ann").await, Some((false, true)));
 
     // The hub returns with a change the edge has missed.
     hub.up().await;
