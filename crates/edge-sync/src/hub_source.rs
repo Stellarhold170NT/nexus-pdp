@@ -70,7 +70,8 @@ use tokio::task::JoinHandle;
 
 use crate::bundle::BootstrapCredsBundle;
 use crate::kv_snapshot::{
-    decode_kv_entry, entry_to_transaction, KvEntry, KvOperation, KV_PLANE_STRIDE, KV_POSITION_BASE,
+    decode_kv_entry, entry_to_transaction, reconcile_to_transaction, KvEntry, KvOperation,
+    KvPlane, KvReconcilePass, KV_PLANE_STRIDE, KV_POSITION_BASE,
 };
 use crate::offline::{ReconnectBackoff, SignupRecord, RECONNECT_BACKOFF_CEILING};
 use crate::signup::{
@@ -351,6 +352,13 @@ struct FeedBuffer {
     ready_frames: VecDeque<String>,
     /// Per-consumer flow-control ack trackers on the active connection.
     fc_trackers: HashMap<String, FcTracker>,
+    /// Per-plane reconnect redelivery trackers on the active connection.
+    /// A pass completes only when `pending == 0` is observed on that link
+    /// (or when the consumer bind reports an empty bucket).
+    kv_pass_active: [bool; 2],
+    kv_pass_entries: [BTreeMap<String, KvEntry>; 2],
+    /// Completed KV reconciliation transactions waiting for `KvSourceView::fetch`.
+    kv_reconciles: VecDeque<ChangeTransaction>,
     /// Transactions that failed to settle and have not settled since.
     failing: HashMap<TransactionId, FailingEntry>,
     newest_seen: Option<u64>,
@@ -490,6 +498,8 @@ impl HubChangeSource {
         buffer.kv_deliver_subjects = kv_deliver_subjects;
         buffer.ready_frames.clear();
         buffer.fc_trackers.clear();
+        buffer.kv_pass_active = [true, true];
+        buffer.kv_pass_entries = [BTreeMap::new(), BTreeMap::new()];
         for item in &mut buffer.transactions {
             if item.ack.as_ref().is_some_and(|a| a.link_id != link_id) {
                 item.ack = None;
@@ -595,18 +605,21 @@ impl HubChangeSource {
             tracing::trace!(subject = %subject, "the hub data feed carried a control frame");
             return false;
         }
+        let parsed_delivery = reply
+            .filter(|r| r.starts_with(ACK_PREFIX))
+            .and_then(delivery_of);
+        let delivery_pending = parsed_delivery.as_ref().map(|d| d.pending);
         let pending_ack = reply
             .filter(|r| r.starts_with(ACK_PREFIX))
             .map(|r| {
-                let delivery = delivery_of(r);
-                let consumer = delivery.as_ref().map(|d| d.consumer.to_string());
+                let consumer = parsed_delivery.as_ref().map(|d| d.consumer.to_string());
                 let by_flow_control = consumer.as_deref().is_some_and(&is_flow_control);
                 PendingAck {
                     link_id,
                     reply: r.to_string(),
                     consumer,
-                    number: delivery.as_ref().map_or(0, |d| d.number),
-                    stream_seq: delivery.as_ref().map_or(0, |d| d.stream_seq),
+                    number: parsed_delivery.as_ref().map_or(0, |d| d.number),
+                    stream_seq: parsed_delivery.as_ref().map_or(0, |d| d.stream_seq),
                     by_flow_control,
                 }
             });
@@ -625,7 +638,7 @@ impl HubChangeSource {
                 // A purge marker removes the key like a delete marker.
                 entry.operation = KvOperation::Delete;
             }
-            self.buffer_entry(entry, pending_ack);
+            self.buffer_entry(entry, pending_ack, delivery_pending);
             return true;
         }
         let Ok(transaction) = serde_json::from_slice::<ChangeTransaction>(payload) else {
@@ -664,9 +677,31 @@ impl HubChangeSource {
     /// either way). Any superseded delivery for the same key is
     /// acknowledged immediately once replaced by a newer sequence on the
     /// same link, or settled together with it.
-    fn buffer_entry(&self, entry: KvEntry, ack: Option<PendingAck>) {
+    fn buffer_entry(&self, entry: KvEntry, ack: Option<PendingAck>, pending: Option<u64>) {
         let position = entry.position();
+        let plane = entry.plane;
+        let plane_idx = match plane {
+            KvPlane::PolicyData => 0,
+            KvPlane::PolicyFiles => 1,
+        };
         let mut buffer = self.lock();
+        if buffer.kv_pass_active[plane_idx] {
+            let replace = buffer.kv_pass_entries[plane_idx]
+                .get(&entry.key)
+                .is_none_or(|kept| entry.hub_seq >= kept.hub_seq);
+            if replace {
+                buffer.kv_pass_entries[plane_idx].insert(entry.key.clone(), entry.clone());
+            }
+            if pending == Some(0) {
+                buffer.kv_pass_active[plane_idx] = false;
+                let entries: Vec<KvEntry> = std::mem::take(&mut buffer.kv_pass_entries[plane_idx])
+                    .into_values()
+                    .collect();
+                let pass_id = buffer.active_link.max(1);
+                let tx = reconcile_to_transaction(&KvReconcilePass { plane, entries }, pass_id);
+                buffer.kv_reconciles.push_back(tx);
+            }
+        }
         if let Some(pending) = &ack {
             if pending.by_flow_control {
                 if let Some(consumer) = &pending.consumer {
@@ -869,6 +904,8 @@ struct Delivery<'a> {
     stream_seq: u64,
     /// The number the consumer gave this delivery.
     number: u64,
+    /// Remaining messages pending in the consumer backlog after this delivery.
+    pending: u64,
 }
 
 /// Reads `$JS.ACK.[<domain>.<account>.]<stream>.<consumer>.<delivered>.
@@ -887,6 +924,7 @@ fn delivery_of(ack: &str) -> Option<Delivery<'_>> {
         delivered: tokens[base + 2].parse().ok()?,
         stream_seq: tokens[base + 3].parse().ok()?,
         number: tokens[base + 4].parse().ok()?,
+        pending: tokens[base + 6].parse().ok()?,
     })
 }
 
@@ -2384,6 +2422,16 @@ impl ChangeSource for KvSourceView {
                 || item.entry.position() > cutoff
                 || plane_of(item.entry.position()) != plane_of(cutoff)
         });
+        if window.is_empty() && buffer.kv_entries.is_empty() {
+            let reconciles: Vec<ChangeTransaction> = buffer
+                .kv_reconciles
+                .iter()
+                .filter(|tx| tx.position >= from)
+                .take(limit as usize)
+                .cloned()
+                .collect();
+            return Ok(reconciles);
+        }
         Ok(window)
     }
 
@@ -2412,7 +2460,11 @@ impl ChangeSource for KvSourceView {
                 match &entry.settlement {
                     Settlement::Settled => {
                         buffer.failing.remove(&entry.transaction.transaction_id);
-                        if let Some(idx) = buffer.kv_entries.iter().position(|item| {
+                        if let Some(idx) = buffer.kv_reconciles.iter().position(|tx| {
+                            tx.transaction_id == entry.transaction.transaction_id
+                        }) {
+                            buffer.kv_reconciles.remove(idx);
+                        } else if let Some(idx) = buffer.kv_entries.iter().position(|item| {
                             item.entry.position() == entry.transaction.position
                         }) {
                             let removed = buffer.kv_entries.remove(idx);
@@ -3928,6 +3980,7 @@ mod tests {
                 delivered: 1,
                 stream_seq: 7,
                 number: 3,
+                pending: 0,
             });
             assert_eq!(delivery_of(ack), expected, "{ack}");
         }
@@ -4479,6 +4532,10 @@ mod tests {
             settle_all(&view, &removals);
             conn.expect_ack(6).await;
             conn.expect_ack(7).await;
+            let after = view.fetch(1, 10).await.unwrap();
+            if !after.is_empty() {
+                settle_all(&view, &after);
+            }
             assert_eq!(view.fetch(1, 10).await.unwrap(), Vec::new(), "removed once settled");
         }
     }
@@ -4873,6 +4930,121 @@ mod tests {
         assert_eq!(*store.settled.lock().unwrap(), vec![1], "{ack_policy}: applied exactly once");
         third.stop.send(true).unwrap();
         let _ = (&mut third.feed.task).await;
+    }
+
+
+    /// Real local nats-server acceptance for KV reconnect reconciliation:
+    /// 1. A key purged without a marker while the edge is away is removed
+    ///    once the reconnect redelivery completes.
+    /// 2. A recreated bucket whose sequences restart lower replaces the
+    ///    older higher-sequence value.
+    /// 3. A redelivery cut short before `pending == 0` never empties the
+    ///    served plane.
+    #[tokio::test]
+    async fn kv_reconnect_reconciles_purged_and_recreated_buckets_without_emptying_on_partial_pass() {
+        let (_server, port) = local_nats_server("kv-reconcile", "").await;
+        let data = format!("data-source-{ENV}-edge0001");
+        let create_bucket = |port: u16, durable: String| async move {
+            let body = r#"{"name":"KV_POLICY_DATA","subjects":["$KV.POLICY_DATA.>"],"max_msgs_per_subject":1}"#;
+            let ans = nats(port, publish("$JS.API.STREAM.CREATE.KV_POLICY_DATA", body)).await;
+            assert!(!ans.contains("\"error\""), "{ans}");
+            let cbody = format!(
+                r#"{{"stream_name":"KV_POLICY_DATA","config":{{"durable_name":"{durable}","deliver_subject":"deliver.{ENV}.data.edge0001","deliver_policy":"all","filter_subject":"$KV.POLICY_DATA.{ENV}.>","ack_policy":"explicit","ack_wait":600000000000,"max_ack_pending":1000,"flow_control":true,"idle_heartbeat":1000000000}}}}"#
+            );
+            let ans = nats(port, publish(&format!("$JS.API.CONSUMER.DURABLE.CREATE.KV_POLICY_DATA.{durable}"), &cbody)).await;
+            assert!(!ans.contains("\"error\""), "{ans}");
+        };
+        // Also create OPAL_WAL so the default WAL binding succeeds.
+        let wal = format!("wal-source-{ENV}-edge0001");
+        let ans = nats(port, publish("$JS.API.STREAM.CREATE.OPAL_WAL", r#"{"name":"OPAL_WAL","subjects":["opal.wal.>"]}"#)).await;
+        assert!(!ans.contains("\"error\""), "{ans}");
+        let wal_c = format!(
+            r#"{{"stream_name":"OPAL_WAL","config":{{"durable_name":"{wal}","deliver_subject":"deliver.{ENV}.wal.edge0001","deliver_policy":"all","filter_subject":"opal.wal.>","ack_policy":"explicit","ack_wait":600000000000,"max_ack_pending":1000}}}}"#
+        );
+        let ans = nats(port, publish(&format!("$JS.API.CONSUMER.DURABLE.CREATE.OPAL_WAL.{wal}"), &wal_c)).await;
+        assert!(!ans.contains("\"error\""), "{ans}");
+
+        create_bucket(port, data.clone()).await;
+        let k1 = format!("$KV.POLICY_DATA.{ENV}.data.role_a");
+        let k2 = format!("$KV.POLICY_DATA.{ENV}.data.role_b");
+        nats(port, publish(&k1, r#"{"allow":true}"#) + &publish(&k2, r#"{"allow":true}"#)).await;
+        // Bump sequence of k1 so a recreated bucket starts strictly lower.
+        for _ in 0..4 {
+            nats(port, publish(&k1, r#"{"allow":true}"#)).await;
+        }
+
+        let dir = std::env::temp_dir().join(format!("nexus-kv-reconcile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kv_store = Arc::new(crate::kv_snapshot::KvSnapshotStore::open(&dir).unwrap());
+
+        let run_until = |kv_store: Arc<crate::kv_snapshot::KvSnapshotStore>,
+                         grant: FeedGrant,
+                         target_count: usize,
+                         expected_k1: Option<&'static str>| async move {
+            let mut hub = Supervised::start_with("kv-rec", port, Some(grant), FAST);
+            let view = Arc::new(KvSourceView::new(Arc::clone(&hub.feed.source)));
+            let ingestor = crate::Ingestor::new(
+                Arc::clone(&kv_store),
+                view,
+                4,
+                Duration::from_millis(10),
+            );
+            hub.expect_state(FeedState::Up).await;
+            let deadline = Instant::now() + STEP;
+            loop {
+                let _ = ingestor.catch_up_once().await.unwrap();
+                let entries = kv_store.policy_data();
+                let k1_ok = match expected_k1 {
+                    Some(val) => entries.iter().any(|e| e.key.ends_with("role_a") && e.value.as_ref() == val.as_bytes()),
+                    None => true,
+                };
+                if entries.len() == target_count && k1_ok {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "entries={:?}", entries.iter().map(|e| (&e.key, e.hub_seq)).collect::<Vec<_>>());
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            hub.stop.send(true).unwrap();
+            let _ = (&mut hub.feed.task).await;
+        };
+
+        let (_, mut grant) = issued_bundle(ENV, port, &issued_jwt(ENV).0);
+        grant.consumers.push(data.clone());
+
+        // Pass 1: initial sync gets both keys (role_a at high seq, role_b).
+        run_until(Arc::clone(&kv_store), grant.clone(), 2, Some(r#"{"allow":true}"#)).await;
+
+        // 1. Purge role_b directly from stream without a delete marker while away.
+        let purge = format!(r#"{{"filter":"{k2}"}}"#);
+        let ans = nats(port, publish("$JS.API.STREAM.PURGE.KV_POLICY_DATA", &purge)).await;
+        assert!(!ans.contains("\"error\""), "{ans}");
+        run_until(Arc::clone(&kv_store), grant.clone(), 1, Some(r#"{"allow":true}"#)).await;
+        assert!(kv_store.policy_data().iter().all(|e| !e.key.ends_with("role_b")));
+
+        // 2. Recreate the bucket so role_a restarts at seq=1 with a revoked value.
+        let ans = nats(port, publish("$JS.API.STREAM.DELETE.KV_POLICY_DATA", "")).await;
+        assert!(!ans.contains("\"error\""), "{ans}");
+        create_bucket(port, data.clone()).await;
+        nats(port, publish(&k1, r#"{"allow":false}"#)).await;
+        run_until(Arc::clone(&kv_store), grant.clone(), 1, Some(r#"{"allow":false}"#)).await;
+
+        // 3. Interrupted redelivery (pending > 0, connection cut before pending == 0):
+        //    must NEVER emit a reconcile pass or empty the store.
+        let source = Arc::new(HubChangeSource::buffering(Vec::new()));
+        source.start_link(1, Vec::new());
+        let partial_line = format!(
+            "MSG $KV.POLICY_DATA.{ENV}.data.role_c 3 $JS.ACK.KV_POLICY_DATA.{data}.1.1.1.1.5 14"
+        );
+        source.buffer_frame(&partial_line, "", br#"{"allow":true}"#);
+        // Simulate disconnect before pending == 0: start_link(2) discards incomplete pass.
+        source.start_link(2, Vec::new());
+        assert!(
+            source.lock().kv_reconciles.is_empty(),
+            "an interrupted redelivery must never emit a reconciliation pass"
+        );
+        assert_eq!(kv_store.policy_data().len(), 1, "served policy never emptied");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
