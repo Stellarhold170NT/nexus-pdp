@@ -15,9 +15,10 @@
 //!   plain-text 422, a missing `Content-Type: application/json` plain-text
 //!   415, and a body over 2 MB plain-text 413 — and only then does the
 //!   bearer check answer 401 on a wrong token.
-//! - ABAC-shaped requests return a deny, never an error (R10): an OPA
-//!   decision without a `result` maps to the normal deny (or an empty
-//!   listing), not to 5xx.
+//! - ABAC-shaped requests return a deny, never an error (R10). Without a
+//!   policy in OPA, or before the environment id is known, the answer is
+//!   the normal deny (or an empty listing) as well, not 5xx, and the log
+//!   says which of the two it was.
 //! - While a stale episode is active, every 2xx answer of an authenticated
 //!   request carries `X-Permit-Stale-Seconds` (R11), read once when the
 //!   request starts, and the same value reaches OPA as `input.stale_seconds`
@@ -37,6 +38,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -90,6 +92,11 @@ pub struct AuthzState {
     /// The Nexus PDP API key presented as `Bearer <key>` (CONTRACT §2). The
     /// lock lets the identity work adopt a derived key while serving.
     api_key: RwLock<Option<Secret>>,
+    /// The environment the decisions are made for. The policy needs it for
+    /// every lookup; it is known once the identity is established.
+    env_id: RwLock<Option<String>>,
+    /// Whether OPA had no policy document at the last query.
+    policy_missing: AtomicBool,
     pub(crate) health: Arc<HealthState>,
     cache: Option<DecisionCache>,
     pub(crate) debug: bool,
@@ -131,6 +138,8 @@ impl AuthzState {
         Arc::new(AuthzState {
             opa: opa::OpaClient::new(config.opa_base_url, config.opa_bearer),
             api_key: RwLock::new(config.api_key),
+            env_id: RwLock::new(None),
+            policy_missing: AtomicBool::new(false),
             health,
             cache: config.cache.map(DecisionCache::new),
             debug: config.debug,
@@ -154,6 +163,36 @@ impl AuthzState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Sets the environment every decision is made for, as the identity
+    /// names it; an empty id counts as none. Until it is set no decision
+    /// can be made: checks answer the normal deny, listings are empty, and
+    /// the log says why.
+    pub fn set_env_id(&self, env_id: Option<String>) {
+        *self
+            .env_id
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            env_id.filter(|env_id| !env_id.is_empty());
+    }
+
+    pub(crate) fn env_id(&self) -> Option<String> {
+        self.env_id
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether OPA had no policy document when it was last asked for a
+    /// decision, so that the answer was a deny nobody decided. The owner of
+    /// the policy components reads it for the health report.
+    pub fn policy_missing(&self) -> bool {
+        self.policy_missing.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_policy_missing(&self, missing: bool) {
+        self.policy_missing.store(missing, Ordering::Relaxed);
     }
 
     /// The OPA client every decision flows through.

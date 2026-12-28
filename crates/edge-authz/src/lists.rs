@@ -81,8 +81,8 @@ pub(crate) async fn authorized_users_handler(
 
 /// `POST /user-tenants` (CONTRACT §3.5): the tenants the user holds, as a
 /// list of `{key, attributes}` entries. The endpoint is horizon-only in the
-/// replaced code base; the rebuild implements it natively against the
-/// tenants sub-package of the user-permissions policy.
+/// replaced code base; the rebuild reads the tenants from the entries of the
+/// user permissions.
 pub(crate) async fn user_tenants_handler(
     State(state): State<Arc<AuthzState>>,
     snapshot: StaleSnapshot,
@@ -166,15 +166,13 @@ mod tests {
         let calls = opa.calls();
         assert_eq!(calls[0].0, "/v1/data/permit/user_permissions");
         assert_eq!(calls[0].1["tenants"], json!(["acme"]));
-        // The context passes through verbatim; only an absent one stays
-        // off the wire (skip_serializing_if on the query struct).
-        assert_eq!(calls[0].1["context"], json!({}));
+        assert_eq!(calls[0].1["context"], json!({"env_id": "env"}));
     }
 
     #[tokio::test]
     async fn authorized_users_answers_the_assignments() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": {"result": {
+        opa.reply_with(json!({"result": {"authorized_users": {
             "resource": "document:123",
             "tenant": "default",
             "users": {"alice": [{"user": "alice", "tenant": "default", "resource": "document:123", "role": "reader"}]}
@@ -189,10 +187,7 @@ mod tests {
         assert_eq!(answer["users"]["alice"][0]["role"], "reader");
 
         let calls = opa.calls();
-        assert_eq!(
-            calls[0].0,
-            "/v1/data/permit/authorized_users/authorized_users"
-        );
+        assert_eq!(calls[0].0, "/v1/data/permit/authorized_users");
         // A bare-string resource becomes the object shape on the wire.
         assert_eq!(calls[0].1["resource"], json!({"type": "document", "key": "123"}));
     }
@@ -200,7 +195,11 @@ mod tests {
     #[tokio::test]
     async fn user_tenants_answers_the_tenant_list() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": {"tenants": [{"key": "acme"}, {"key": "other", "attributes": {"tier": 1}}]}}));
+        opa.reply_with(json!({"result": {"permissions": {
+            "__tenant:acme": {"tenant": {"key": "acme"}, "permissions": [], "roles": ["viewer"]},
+            "document:1": {"tenant": {"key": "acme"}, "permissions": ["document:read"]},
+            "document:2": {"tenant": {"key": "other", "attributes": {"tier": 1}}, "permissions": ["document:read"]}
+        }}}));
 
         let body = r#"{"user":{"key":"u"}}"#;
         let response = post_json(router(state), "/user-tenants", body).await;
@@ -213,7 +212,7 @@ mod tests {
         );
 
         let calls = opa.calls();
-        assert_eq!(calls[0].0, "/v1/data/permit/user_permissions/tenants");
+        assert_eq!(calls[0].0, "/v1/data/permit/user_permissions");
         assert_eq!(calls[0].1["user"]["key"], "u");
     }
 

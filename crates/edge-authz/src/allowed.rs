@@ -157,12 +157,12 @@ mod tests {
 
         let calls = opa.calls();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "/v1/data/permit/root");
+        assert_eq!(calls[0].0, "/v1/data/permit/check");
         assert_eq!(calls[0].1["user"]["key"], "u");
         assert_eq!(calls[0].1["action"], "read");
         assert_eq!(calls[0].1["resource"]["type"], "document");
         // Optional and empty fields stay off the wire.
-        assert!(calls[0].1.get("context").is_none());
+        assert_eq!(calls[0].1["context"], json!({"env_id": "env"}));
         assert!(calls[0].1.get("sdk").is_none());
         assert!(calls[0].1.get("use_debugger").is_none());
         assert!(calls[0].1.get("stale_seconds").is_none());
@@ -177,6 +177,8 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let calls = opa.calls();
         assert_eq!(calls[0].1["tenant"], "t-1");
+        // The policy reads the tenant of the resource.
+        assert_eq!(calls[0].1["resource"]["tenant"], "t-1");
     }
 
     #[tokio::test]
@@ -233,7 +235,7 @@ mod tests {
 
         let calls = opa.calls();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "/v1/data/permit/bulk");
+        assert_eq!(calls[0].0, "/v1/data/permit/bulk_check");
         assert_eq!(calls[0].1["checks"].as_array().unwrap().len(), 2);
     }
 
@@ -252,6 +254,7 @@ mod tests {
             },
             Arc::new(HealthState::new(None)),
         );
+        state.set_env_id(Some("env".to_string()));
         let response = post_json(router(state), "/allowed", CHECK).await;
         assert_eq!(response.status(), axum::http::StatusCode::BAD_GATEWAY);
         let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();

@@ -5,24 +5,24 @@
 //! Two contract rules shape the mapping of a failed or empty OPA answer:
 //!
 //! - R10 (CONTRACT §9): an ABAC-shaped check returns a deny, never an
-//!   error. An OPA answer without a usable `result` is that shape, so the
-//!   decision endpoints answer the normal deny and the list endpoints the
-//!   empty listing.
+//!   error. The policy decides those itself. An OPA answer without a
+//!   `result` means that OPA has no policy: the decision endpoints answer
+//!   the normal deny and the list endpoints the empty listing, and the log
+//!   names the missing document.
 //! - R15 (CONTRACT §3.1): a query past `QUERY_DEFAULT_TIMEOUT_MS` returns
 //!   the normal deny, distinguishable only in logs. The per-query deadline
-//!   lives inside the OPA pipeline; from here its failure surfaces exactly
-//!   as the no-result shape above, and the log line is the distinguishing
-//!   signal.
+//!   lives inside the OPA pipeline, and the policy answers such a check
+//!   with its own deny.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::cache::cache_key;
 use crate::error::ApiError;
-use crate::opa::OpaError;
 use crate::queries::{
     AllowedResult, AuthorizedUsersResult, TenantDetails, UserPermissionsResult,
 };
@@ -60,209 +60,302 @@ pub(crate) fn build_opa_input(
     input
 }
 
+/// The documents of the policy bundle the endpoints read. Each is defined
+/// as a whole as soon as a policy is loaded: a denied check is a document
+/// with `allow: false`, never a missing one.
+const CHECK: &str = "permit/check";
+const BULK_CHECK: &str = "permit/bulk_check";
+const USER_PERMISSIONS: &str = "permit/user_permissions";
+const AUTHORIZED_USERS: &str = "permit/authorized_users";
+
+/// The type of the tenant instances.
+pub(crate) const TENANT_TYPE: &str = "__tenant";
+
+/// Completes the input for the policy; false when the environment id is not
+/// known yet. The policy cannot look anything up without it, so OPA is not
+/// asked and the caller answers the deny or the empty listing.
+fn complete(state: &AuthzState, input: &mut Value) -> bool {
+    let Some(env_id) = state.env_id() else {
+        tracing::error!(
+            "Failed to query: the environment id is not known yet; answering without a decision"
+        );
+        return false;
+    };
+    if let Some(checks) = input.get_mut("checks").and_then(Value::as_array_mut) {
+        for check in checks {
+            complete_query(check, &env_id);
+        }
+    } else {
+        complete_query(input, &env_id);
+    }
+    true
+}
+
+/// Writes `context.env_id`, over anything the caller put there, and moves
+/// the tenant of a check to where the policy reads it: without a tenant on
+/// the resource the policy decides for the tenant `default`.
+fn complete_query(query: &mut Value, env_id: &str) {
+    let Some(query) = query.as_object_mut() else {
+        return;
+    };
+    let tenant = query.get("tenant").cloned();
+    if let (Some(tenant), Some(resource)) = (
+        tenant,
+        query.get_mut("resource").and_then(Value::as_object_mut),
+    ) {
+        resource.entry("tenant").or_insert(tenant);
+    }
+    let context = query
+        .entry("context")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(context) = context.as_object_mut() {
+        context.insert("env_id".to_string(), env_id.into());
+    }
+}
+
+/// Reads one document of the policy. `None` when OPA does not have it,
+/// which means that no policy is loaded: the callers answer the normal
+/// deny or the empty listing (R10), and the log and
+/// [`AuthzState::policy_missing`] tell it apart from a decision.
+async fn read_document(
+    state: &AuthzState,
+    document: &str,
+    input: Value,
+    timeout: Duration,
+) -> Result<Option<Value>, ApiError> {
+    let mut body = state
+        .opa()
+        .send(&format!("v1/data/{document}"), input, timeout)
+        .await?;
+    let result = body.get_mut("result").map(Value::take);
+    state.set_policy_missing(result.is_none());
+    if result.is_none() {
+        tracing::error!(
+            "Failed to query: OPA has no document {document}, no policy is loaded; answering without a decision"
+        );
+    }
+    Ok(result)
+}
+
+fn parsed<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
+    serde_json::from_value(value).map_err(|err| ApiError::parse_opa(err.to_string()))
+}
+
+/// One decision of the policy: an object with a boolean `allow`, anything
+/// else is an error. The policy does not write the legacy `result` field,
+/// which repeats `allow`.
+fn decision(document: Value) -> Result<AllowedResult, ApiError> {
+    // A list would be read as the fields in their order.
+    if !document.is_object() {
+        return Err(ApiError::parse_opa("the decision is not an object"));
+    }
+    let mut decision: AllowedResult = parsed(document)?;
+    decision.result = decision.allow;
+    Ok(decision)
+}
+
+/// Says in the log that a listing lacks what the ABAC engine would have
+/// added. The listing itself stays an answer (R10).
+fn report_abac(document: &str, code: Option<&Value>) {
+    let code = code.and_then(Value::as_str);
+    if !matches!(
+        code,
+        None | Some("NO_PERMISSION" | "NOT_SUPPORTED" | "ABAC_KEYLESS")
+    ) {
+        tracing::warn!(
+            "Failed to query: {document} answers without its ABAC part ({})",
+            code.unwrap_or_default()
+        );
+    }
+}
+
 /// The decision flow of `POST /allowed` and `POST /access/v1/evaluation`
-/// (both run the root check; only the response shaping differs).
+/// (both read the same document; only the response shaping differs).
 pub(crate) async fn run_allowed(
     state: &Arc<AuthzState>,
-    input: Value,
+    mut input: Value,
 ) -> Result<AllowedResult, ApiError> {
+    if !complete(state, &mut input) {
+        return Ok(AllowedResult::deny());
+    }
     let key = cache_key("allowed", &input);
     if let Some(hit) = cached_hit(state, &key) {
         return hit;
     }
 
-    let body = state
-        .opa()
-        .send("v1/data/permit/root", input.clone(), state.decision_timeout)
-        .await;
-    match body {
-        Ok(body) => if let Some(result) = body.get("result") {
-            // The policy answered; the replaced code base deserialized the
-            // result into the decision shape.
-            let decision: AllowedResult = serde_json::from_value(result.clone())
-                .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-            cache_store(state, &key, &decision);
-            Ok(decision)
-        } else {
-            // No `result`: the ABAC shape (R10) or a data query that failed
-            // its deadline (R15) — the normal deny, distinguished in logs.
-            tracing::warn!("Failed to query OPA: no result in the answer; returning the normal deny");
-            Ok(AllowedResult::deny())
-        },
-        Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
-        Err(err) => Err(ApiError::from(err)),
-    }
+    let Some(document) = read_document(state, CHECK, input, state.decision_timeout).await? else {
+        return Ok(AllowedResult::deny());
+    };
+    let decision = decision(document)?;
+    cache_store(state, &key, &decision);
+    Ok(decision)
 }
 
 /// The decision flow of `POST /allowed/bulk` and `POST
 /// /access/v1/evaluations`: one OPA call with all checks, one decision per
-/// item in request order (CONTRACT §3.2). An answer without a usable
-/// `allow` list denies every check (R10, R15).
+/// item in request order (CONTRACT §3.2). Nothing but its position ties a
+/// decision to its check, so an answer of another length denies every
+/// check, like an answer without a list (R10, R15).
 pub(crate) async fn run_bulk(
     state: &Arc<AuthzState>,
     checks: Vec<Value>,
-    input: Value,
+    mut input: Value,
 ) -> Result<Vec<AllowedResult>, ApiError> {
+    let denied = || vec![AllowedResult::deny(); checks.len()];
+    if !complete(state, &mut input) {
+        return Ok(denied());
+    }
     let key = cache_key("bulk", &input);
     if let Some(hit) = cached_hit(state, &key) {
         return hit;
     }
 
-    let body = state
-        .opa()
-        .send("v1/data/permit/bulk", input.clone(), state.decision_timeout)
-        .await;
-    match body {
-        Ok(body) => if let Some(allow) = body.get("result").and_then(|result| result.get("allow")) {
-            let decisions: Vec<AllowedResult> = serde_json::from_value(allow.clone())
-                .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-            cache_store(state, &key, &decisions);
-            Ok(decisions)
-        } else {
+    let document = read_document(state, BULK_CHECK, input, state.decision_timeout).await?;
+    let Some(mut document) = document else {
+        return Ok(denied());
+    };
+    let decisions = match document.get_mut("allow").map(Value::take) {
+        Some(Value::Array(decisions)) if decisions.len() == checks.len() => decisions,
+        _ => {
             tracing::warn!(
-                "Failed to query OPA: no bulk result in the answer; denying {} checks",
+                "Failed to query: {BULK_CHECK} has no decision per check; denying {} checks",
                 checks.len()
             );
-            Ok(vec![AllowedResult::deny(); checks.len()])
-        },
-        Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
-        Err(err) => Err(ApiError::from(err)),
-    }
+            return Ok(denied());
+        }
+    };
+    let decisions: Vec<AllowedResult> = decisions
+        .into_iter()
+        .map(decision)
+        .collect::<Result<_, _>>()?;
+    cache_store(state, &key, &decisions);
+    Ok(decisions)
 }
 
-/// The OPA flow behind `POST /user-permissions` and the resource and action
-/// searches: `/v1/data/permit/user_permissions`, whose `result.permissions`
-/// maps to the answer (the replaced code base's `query_user_permissions`).
-/// No `permissions` in the answer is the empty listing, never an error
-/// (CONTRACT §3.3, R10).
+/// The OPA flow behind `POST /user-permissions`, `POST /user-tenants` and
+/// the resource and action searches. No `permissions` in the answer is the
+/// empty listing, never an error (CONTRACT §3.3, R10).
 pub(crate) async fn run_user_permissions(
     state: &Arc<AuthzState>,
-    input: Value,
+    mut input: Value,
 ) -> Result<HashMap<String, UserPermissionsResult>, ApiError> {
+    if !complete(state, &mut input) {
+        return Ok(HashMap::new());
+    }
     let key = cache_key("user_permissions", &input);
     if let Some(hit) = cached_hit(state, &key) {
         return hit;
     }
 
-    let body = state
-        .opa()
-        .send("v1/data/permit/user_permissions", input.clone(), state.list_timeout)
-        .await;
-    match body {
-        Ok(body) => {
-            let empty = HashMap::new();
-            if let Some(permissions) = body.get("result").and_then(|result| result.get("permissions")) {
-                let map: HashMap<String, UserPermissionsResult> =
-                    serde_json::from_value(permissions.clone())
-                        .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-                cache_store(state, &key, &map);
-                Ok(map)
-            } else {
-                tracing::debug!("No 'permissions' field found in the OPA result");
-                Ok(empty)
-            }
-        }
-        Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
-        Err(err) => Err(ApiError::from(err)),
-    }
+    let document = read_document(state, USER_PERMISSIONS, input, state.list_timeout).await?;
+    let Some(mut document) = document else {
+        return Ok(HashMap::new());
+    };
+    report_abac(USER_PERMISSIONS, document.get("abac_outcome"));
+    let Some(permissions) = document.get_mut("permissions").map(Value::take) else {
+        tracing::warn!("Failed to query: {USER_PERMISSIONS} has no permissions");
+        return Ok(HashMap::new());
+    };
+    let map = own_entries(parsed(permissions)?);
+    cache_store(state, &key, &map);
+    Ok(map)
 }
 
-/// The OPA flow behind `POST /authorized_users` and the subject search:
-/// `/v1/data/permit/authorized_users/authorized_users`, whose nested
-/// `result.result` maps to the answer (the replaced code base's
-/// `query_authorized_users`). No nested result is the empty listing (R10).
+/// Undoes how the policy names an entry whose key it cannot split. It reads
+/// `TYPE:KEY@TENANT` only when there is one `:` and one `@`, and files every
+/// other text as a tenant of that name, with the permissions of the tenant
+/// roles. For a tenant key with a `:` only the name is wrong. For an
+/// instance key with a `:` or an `@`, the permissions are those of other
+/// roles, so the entry is left out.
+fn own_entries(
+    entries: HashMap<String, UserPermissionsResult>,
+) -> HashMap<String, UserPermissionsResult> {
+    let mut own = HashMap::with_capacity(entries.len());
+    for (name, mut entry) in entries {
+        let unsplit = name
+            .strip_prefix(TENANT_TYPE)
+            .and_then(|name| name.strip_prefix(':'))
+            .filter(|name| name.contains(':'));
+        let Some(unsplit) = unsplit else {
+            own.insert(name, entry);
+            continue;
+        };
+        let tenant = unsplit
+            .strip_prefix(TENANT_TYPE)
+            .and_then(|name| name.strip_prefix(':'));
+        if let Some(tenant) = tenant {
+            if let Some(details) = &mut entry.tenant {
+                details.key = tenant.to_string();
+            }
+            own.insert(unsplit.to_string(), entry);
+        } else {
+            tracing::warn!(
+                "{USER_PERMISSIONS} cannot list a resource whose key contains ':' or '@'; leaving it out"
+            );
+        }
+    }
+    own
+}
+
+/// The OPA flow behind `POST /authorized_users` and the subject search. The
+/// policy lists the users of one tenant: for a query without one it has no
+/// listing, and the answer is the empty one (R10).
 pub(crate) async fn run_authorized_users(
     state: &Arc<AuthzState>,
     query_resource: &crate::queries::Resource,
-    input: Value,
+    mut input: Value,
 ) -> Result<AuthorizedUsersResult, ApiError> {
+    // The replaced code base's empty-result fallback names the queried
+    // resource and tenant.
+    let empty = || AuthorizedUsersResult {
+        resource: format!(
+            "{}:{}",
+            query_resource.r#type,
+            query_resource.instance_key()
+        ),
+        tenant: query_resource.tenant_or_default().to_string(),
+        users: HashMap::new(),
+    };
+    if !complete(state, &mut input) {
+        return Ok(empty());
+    }
     let key = cache_key("authorized_users", &input);
     if let Some(hit) = cached_hit(state, &key) {
         return hit;
     }
 
-    let body = state
-        .opa()
-        .send(
-            "v1/data/permit/authorized_users/authorized_users",
-            input.clone(),
-            state.list_timeout,
-        )
-        .await;
-    match body {
-        Ok(body) => {
-            let nested = body
-                .get("result")
-                .and_then(|result| result.get("result"))
-                .cloned();
-            if let Some(nested) = nested {
-                let result: AuthorizedUsersResult = serde_json::from_value(nested)
-                    .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-                cache_store(state, &key, &result);
-                Ok(result)
-            } else {
-                // The replaced code base's empty-result fallback names
-                // the queried resource and tenant.
-                tracing::debug!("No 'result' field found in the OPA result");
-                Ok(AuthorizedUsersResult {
-                    resource: format!(
-                        "{}:{}",
-                        query_resource.r#type,
-                        query_resource.instance_key()
-                    ),
-                    tenant: query_resource.tenant_or_default().to_string(),
-                    users: HashMap::new(),
-                })
-            }
-        }
-        Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
-        Err(err) => Err(ApiError::from(err)),
-    }
+    let document = read_document(state, AUTHORIZED_USERS, input, state.list_timeout).await?;
+    let Some(mut document) = document else {
+        return Ok(empty());
+    };
+    report_abac(AUTHORIZED_USERS, document.pointer("/outcome/abac/code"));
+    let Some(listing) = document.get_mut("authorized_users").map(Value::take) else {
+        tracing::warn!(
+            "Failed to query: {AUTHORIZED_USERS} has no listing; the query names {} tenant",
+            if query_resource.tenant.is_some() { "a" } else { "no" }
+        );
+        return Ok(empty());
+    };
+    let result: AuthorizedUsersResult = parsed(listing)?;
+    cache_store(state, &key, &result);
+    Ok(result)
 }
 
-/// The OPA flow behind `POST /user-tenants`:
-/// `/v1/data/permit/user_permissions/tenants`, the package the horizon
-/// implementation queried (`permit.user_permissions` + `.tenants`). The raw
-/// result is a `tenants` object or a bare list; anything else is the empty
-/// listing (the horizon fallback, CONTRACT §3.5, R10).
+/// The flow behind `POST /user-tenants`. The policy has no document of its
+/// own for it: the tenants are those of the entries of the user permissions,
+/// where the user holds a role in the tenant or on one of its instances
+/// (CONTRACT §3.5).
 pub(crate) async fn run_user_tenants(
     state: &Arc<AuthzState>,
     input: Value,
 ) -> Result<Vec<TenantDetails>, ApiError> {
-    let key = cache_key("user_tenants", &input);
-    if let Some(hit) = cached_hit(state, &key) {
-        return hit;
-    }
-
-    let body = state
-        .opa()
-        .send(
-            "v1/data/permit/user_permissions/tenants",
-            input.clone(),
-            state.list_timeout,
-        )
-        .await;
-    match body {
-        Ok(body) => {
-            let raw = body.get("result").cloned().unwrap_or(Value::Null);
-            let tenants = match raw {
-                Value::Object(map) => map.get("tenants").cloned().unwrap_or(Value::Null),
-                list @ Value::Array(_) => list,
-                _ => Value::Null,
-            };
-            match tenants {
-                Value::Null => Ok(Vec::new()),
-                list => {
-                    let entries: Vec<TenantDetails> = serde_json::from_value(list)
-                        .map_err(|err| ApiError::parse_opa(err.to_string()))?;
-                    cache_store(state, &key, &entries);
-                    Ok(entries)
-                }
-            }
-        }
-        Err(OpaError::Parse(message)) => Err(ApiError::parse_opa(message)),
-        Err(err) => Err(ApiError::from(err)),
-    }
+    let tenants: BTreeMap<String, TenantDetails> = run_user_permissions(state, input)
+        .await?
+        .into_values()
+        .filter_map(|entry| entry.tenant)
+        .map(|tenant| (tenant.key.clone(), tenant))
+        .collect();
+    Ok(tenants.into_values().collect())
 }
 
 /// A cache hit deserializes into the flow's answer; a corrupt entry is
@@ -334,7 +427,7 @@ mod tests {
         assert_eq!(decision, AllowedResult::deny());
         let calls = opa.calls();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "/v1/data/permit/root");
+        assert_eq!(calls[0].0, "/v1/data/permit/check");
     }
 
     #[tokio::test]
@@ -352,7 +445,7 @@ mod tests {
         assert_eq!(decisions, vec![AllowedResult::deny(), AllowedResult::deny()]);
         let calls = opa.calls();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "/v1/data/permit/bulk");
+        assert_eq!(calls[0].0, "/v1/data/permit/bulk_check");
     }
 
     #[tokio::test]
@@ -383,30 +476,123 @@ mod tests {
         assert_eq!(result.tenant, "acme");
         assert!(result.users.is_empty());
         let calls = opa.calls();
+        assert_eq!(calls[0].0, "/v1/data/permit/authorized_users");
+    }
+
+    #[tokio::test]
+    async fn an_entry_the_policy_cannot_split_is_renamed_or_left_out() {
+        let (state, opa) = fixture(Some("right")).await;
+        opa.reply_with(json!({"result": {"permissions": {
+            "document:1": {"tenant": {"key": "t1"}, "permissions": ["document:read"]},
+            "__tenant:__tenant:a:b": {"tenant": {"key": "__tenant:a:b"}, "permissions": ["document:read"]},
+            "__tenant:document:ann@example.com@t2": {
+                "tenant": {"key": "document:ann@example.com@t2"}, "permissions": ["document:write"]}
+        }}}));
+        let map = run_user_permissions(&state, json!({"user": {"key": "u"}}))
+            .await
+            .unwrap();
+        let mut names: Vec<&str> = map.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["__tenant:a:b", "document:1"]);
+        let tenants = run_user_tenants(&state, json!({"user": {"key": "u"}}))
+            .await
+            .unwrap();
+        let keys: Vec<&str> = tenants.iter().map(|tenant| tenant.key.as_str()).collect();
+        assert_eq!(keys, ["a:b", "t1"]);
+    }
+
+    #[tokio::test]
+    async fn the_caller_never_names_the_environment() {
+        let (state, opa) = fixture(Some("right")).await;
+        let check = json!({"user": {"key": "u"}, "context": {"env_id": "other", "ip": "x"}});
+        run_allowed(&state, check.clone()).await.unwrap();
+        run_bulk(&state, vec![check.clone()], json!({"checks": [check]}))
+            .await
+            .unwrap();
+        let calls = opa.calls();
+        assert_eq!(calls[0].1["context"], json!({"env_id": "env", "ip": "x"}));
         assert_eq!(
-            calls[0].0,
-            "/v1/data/permit/authorized_users/authorized_users"
+            calls[1].1["checks"][0]["context"],
+            json!({"env_id": "env", "ip": "x"})
         );
     }
 
     #[tokio::test]
-    async fn the_user_tenants_result_accepts_a_wrapped_or_bare_list() {
+    async fn without_the_environment_opa_is_not_asked() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": {"tenants": [{"key": "acme", "attributes": {}}]}}));
-        let tenants = run_user_tenants(&state, json!({"user": {"key": "u"}}))
-            .await
-            .unwrap();
-        assert_eq!(tenants.len(), 1);
-        assert_eq!(tenants[0].key, "acme");
-        assert_eq!(opa.calls()[0].0, "/v1/data/permit/user_permissions/tenants");
+        state.set_env_id(None);
+        let query = json!({"user": {"key": "u"}});
+        let resource = serde_json::from_value(json!("document:1")).unwrap();
+        assert_eq!(
+            run_allowed(&state, query.clone()).await.unwrap(),
+            AllowedResult::deny()
+        );
+        assert_eq!(
+            run_bulk(&state, vec![query.clone()], json!({"checks": [query.clone()]}))
+                .await
+                .unwrap(),
+            [AllowedResult::deny()]
+        );
+        assert!(run_user_permissions(&state, query.clone()).await.unwrap().is_empty());
+        assert_eq!(run_user_tenants(&state, query.clone()).await.unwrap(), []);
+        let users = run_authorized_users(&state, &resource, query).await.unwrap();
+        assert!(users.users.is_empty());
+        opa.expect_no_calls();
+    }
 
+    #[tokio::test]
+    async fn a_bulk_answer_of_another_length_denies_every_check() {
         let (state, opa) = fixture(Some("right")).await;
-        opa.reply_with(json!({"result": [{"key": "other"}]}));
-        let tenants = run_user_tenants(&state, json!({"user": {"key": "u"}}))
-            .await
-            .unwrap();
-        assert_eq!(tenants.len(), 1);
-        assert_eq!(tenants[0].key, "other");
-        assert_eq!(opa.calls()[0].0, "/v1/data/permit/user_permissions/tenants");
+        let checks = vec![json!({"user": {"key": "u"}}), json!({"user": {"key": "v"}})];
+        for allow in [json!([]), json!([{"allow": true}]), json!({"0": {"allow": true}})] {
+            opa.reply_with(json!({"result": {"allow": allow}}));
+            let input = json!({"checks": checks});
+            let decisions = run_bulk(&state, checks.clone(), input).await.unwrap();
+            assert_eq!(decisions, vec![AllowedResult::deny(); 2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_legacy_result_repeats_the_decision() {
+        let (state, opa) = fixture(Some("right")).await;
+        opa.reply_with(json!({"result": {"allow": true, "abac_outcome": "ABAC_EARLY_EXIT"}}));
+        let decision = run_allowed(&state, json!({"user": {"key": "u"}})).await.unwrap();
+        assert!(decision.allow && decision.result);
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_a_boolean_allow_is_never_an_allow() {
+        let (state, opa) = fixture(Some("right")).await;
+        let query = json!({"user": {"key": "u"}});
+        for answer in [
+            json!(null),
+            json!(true),
+            json!([true]),
+            json!({}),
+            json!({"allow": null}),
+            json!({"allow": "true"}),
+            json!({"allow": 1}),
+            json!({"allow": [true]}),
+            json!({"result": true}),
+        ] {
+            opa.reply_with(json!({"result": answer}));
+            assert!(run_allowed(&state, query.clone()).await.is_err(), "{answer}");
+            opa.reply_with(json!({"result": {"allow": [{"allow": true}, answer]}}));
+            let checks = vec![query.clone(), query.clone()];
+            let input = json!({"checks": checks});
+            assert!(run_bulk(&state, checks, input).await.is_err(), "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_policy_is_told_apart_from_a_deny() {
+        let (state, opa) = fixture(Some("right")).await;
+        opa.reply_with(json!({"result": {"allow": false}}));
+        let deny = run_allowed(&state, json!({"user": {"key": "u"}})).await.unwrap();
+        assert!(!state.policy_missing());
+        opa.reply_with(json!({}));
+        let missing = run_allowed(&state, json!({"user": {"key": "v"}})).await.unwrap();
+        assert_eq!(deny, missing);
+        assert!(state.policy_missing());
     }
 }

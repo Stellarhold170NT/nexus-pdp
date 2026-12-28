@@ -147,7 +147,7 @@ mod tests {
         assert_eq!(answer, json!({"decision": true}));
 
         let calls = opa.calls();
-        assert_eq!(calls[0].0, "/v1/data/permit/root");
+        assert_eq!(calls[0].0, "/v1/data/permit/check");
         assert_eq!(calls[0].1["user"]["key"], "alice");
         assert_eq!(calls[0].1["action"], "read");
         assert_eq!(calls[0].1["sdk"], "authzen");

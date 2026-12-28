@@ -50,7 +50,8 @@ impl FixtureOpa {
 }
 
 /// Builds an [`AuthzState`] pointed at a fake OPA on a free loopback port,
-/// with the given bearer as the Nexus PDP API key and the cache enabled.
+/// with the given bearer as the Nexus PDP API key, the environment `env`,
+/// and the cache enabled.
 pub(crate) async fn fixture(api_key: Option<&str>) -> (Arc<AuthzState>, FixtureOpa) {
     let inner = Arc::new(FixtureInner {
         reply: Mutex::new(json!({"result": {"allow": true, "result": true}})),
@@ -92,6 +93,7 @@ pub(crate) async fn fixture(api_key: Option<&str>) -> (Arc<AuthzState>, FixtureO
         },
         Arc::new(HealthState::new(None)),
     );
+    state.set_env_id(Some("env".to_string()));
     (state, FixtureOpa { inner })
 }
 

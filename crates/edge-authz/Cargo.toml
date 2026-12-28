@@ -17,6 +17,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+edge-query.workspace = true
+edge-store.workspace = true
 tower = { version = "0.5", features = ["util"] }
 
 [lints]
