@@ -84,13 +84,18 @@ pub fn assemble(chunks: impl IntoIterator<Item = SnapshotChunk>) -> Result<Vec<u
                     chunk.total
                 )))
             }
-            None => {
-                total = Some(chunk.total);
-                by_index.resize_with(chunk.total as usize, || None);
-            }
+            None => total = Some(chunk.total),
             _ => {}
         }
-        let slot = &mut by_index[chunk.index as usize];
+        // The slots grow only with the chunks that arrive: the total is a
+        // count the sender names, never a size to preallocate, so a
+        // garbled total is refused as the missing chunks it implies
+        // instead of aborting on a doomed allocation.
+        let index = chunk.index as usize;
+        if index >= by_index.len() {
+            by_index.resize_with(index + 1, || None);
+        }
+        let slot = &mut by_index[index];
         if slot.is_some() {
             return Err(SyncError::Snapshot(format!(
                 "chunk {} arrived twice",
@@ -103,10 +108,10 @@ pub fn assemble(chunks: impl IntoIterator<Item = SnapshotChunk>) -> Result<Vec<u
         return Err(SyncError::Snapshot("the snapshot carries no chunks".into()));
     };
     let mut payload = Vec::new();
-    for (index, slot) in by_index.into_iter().enumerate() {
-        match slot {
-            Some(mut bytes) => payload.append(&mut bytes),
-            None => {
+    for index in 0..total as usize {
+        match by_index.get_mut(index) {
+            Some(Some(bytes)) => payload.append(bytes),
+            _ => {
                 return Err(SyncError::Snapshot(format!(
                     "chunk {index} of {total} is missing"
                 )))
@@ -219,6 +224,15 @@ mod tests {
         // that names the assembly total.
         let late = assemble([chunk(0, 2, b"a"), chunk(9, 2, b"b")]).unwrap_err();
         assert!(late.to_string().contains("out of range"), "{late}");
+    }
+
+    #[test]
+    fn a_garbled_assembly_total_is_refused_not_fatal() {
+        // The total names the assembly; it is never a size to preallocate.
+        // A garbled total must come back as the missing chunks it implies,
+        // not abort the node on a doomed allocation.
+        let error = assemble([chunk(0, u32::MAX, b"a")]).unwrap_err();
+        assert!(error.to_string().contains("missing"), "{error}");
     }
 
     #[test]
