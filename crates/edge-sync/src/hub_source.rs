@@ -79,7 +79,7 @@ use crate::signup::{
     permitted_wal_subject, protocol_error, rejects_credentials, signup_transport, unsupported_reason, FeedGrant,
     HubAddress, SignupClient, SignupOutcome, SignupTransport, Wire, WAL_SUBJECT_PREFIX,
 };
-use crate::types::{ChangeTransaction, SyncError, TransactionId};
+use crate::types::{ChangeOperation, ChangeTransaction, OperationAction, SyncError, TransactionId};
 
 use crate::retention::WalPurge;
 use super::source::{ChangeSource, EntryReport, Settlement};
@@ -689,7 +689,8 @@ impl HubChangeSource {
             self.buffer_entry(entry, pending_ack, delivery_pending);
             return true;
         }
-        let Ok(transaction) = serde_json::from_slice::<ChangeTransaction>(payload) else {
+        let stream_seq = parsed_delivery.as_ref().map(|d| d.stream_seq);
+        let Some(transaction) = decode_wal_transaction(payload, stream_seq) else {
             tracing::warn!(
                 subject = %subject,
                 bytes = payload.len(),
@@ -960,6 +961,158 @@ struct Delivery<'a> {
 /// <stream seq>.<consumer seq>.<timestamp>.<pending>`, the bracketed part
 /// only across a `JetStream` domain. `None` for a shape this feed does not
 /// know, which then goes unchecked.
+/// Decodes one WAL payload into a [`ChangeTransaction`]. Accepts both the
+/// internal [`ChangeTransaction`] JSON shape (used by unit and stub-hub tests)
+/// and the live Permit Cloud `opal.wal.<env>` format (`id`, `timestamp` in
+/// nanoseconds, `operations` with `set-fact`/`delete-fact`/`set-relation`/
+/// `delete-relation`).
+#[derive(serde::Deserialize)]
+struct CloudWalEnvelope {
+    timestamp: u64,
+    #[serde(default)]
+    source: Option<CloudWalSource>,
+    operations: Vec<serde_json::Value>,
+}
+
+#[derive(serde::Deserialize)]
+struct CloudWalSource {
+    commit_lsn: Option<u64>,
+}
+
+/// Extracts the exact raw `"id"` token (preserving full 128-bit integer digits
+/// without `serde_json::Value`'s `f64` rounding) or quoted string.
+fn extract_raw_cloud_id(payload: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?;
+    let key_idx = text.find(r#""id""#)?;
+    let after_key = text[key_idx + 4..].trim_start();
+    let after_colon = after_key.strip_prefix(':')?.trim_start();
+    if let Some(rest) = after_colon.strip_prefix('"') {
+        let end = rest.find('"')?;
+        return Some(rest[..end].to_string());
+    }
+    let end = after_colon
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(after_colon.len());
+    if end == 0 {
+        return None;
+    }
+    Some(after_colon[..end].to_string())
+}
+
+fn decode_wal_transaction(payload: &[u8], stream_seq: Option<u64>) -> Option<ChangeTransaction> {
+    if let Ok(tx) = serde_json::from_slice::<ChangeTransaction>(payload) {
+        return Some(tx);
+    }
+    let env: CloudWalEnvelope = serde_json::from_slice(payload).ok()?;
+    let tx_id = extract_raw_cloud_id(payload)?;
+    let ts_ms = env.timestamp / 1_000_000;
+    let position = stream_seq
+        .or_else(|| env.source.and_then(|s| s.commit_lsn))
+        .unwrap_or(1);
+    let raw_ops = &env.operations;
+    let mut operations = Vec::with_capacity(raw_ops.len());
+    for op in raw_ops {
+        if let Some(converted) = convert_cloud_wal_op(op, ts_ms) {
+            operations.push(converted);
+        }
+    }
+    Some(ChangeTransaction {
+        transaction_id: TransactionId(tx_id),
+        position,
+        timestamp_millis: i64::try_from(ts_ms).unwrap_or(i64::MAX),
+        operations,
+    })
+}
+
+fn quote_part(part: &str) -> String {
+    if part.contains(',') || part.contains('"') || part.contains(' ') {
+        format!("'{part}'")
+    } else {
+        part.to_string()
+    }
+}
+
+fn convert_cloud_wal_op(op: &serde_json::Value, version: u64) -> Option<ChangeOperation> {
+    let op_type = op.get("type").and_then(serde_json::Value::as_str)?;
+    let payload = op.get("payload")?.as_object()?;
+    match op_type {
+        "set-fact" | "delete-fact" => {
+            let kind = payload.get("kind").and_then(serde_json::Value::as_str)?;
+            let key = payload.get("key").and_then(serde_json::Value::as_str)?;
+            let record = match kind {
+                "actor" => format!("actor:{key}"),
+                "instance" => {
+                    let rtype = payload.get("type").and_then(serde_json::Value::as_str)?;
+                    format!("instance:[{},{}]", quote_part(rtype), quote_part(key))
+                }
+                _ => return None,
+            };
+            let action = if op_type == "set-fact" {
+                OperationAction::Set
+            } else {
+                OperationAction::Delete
+            };
+            let value = if action == OperationAction::Set {
+                payload
+                    .get("attributes")
+                    .filter(|v| v.is_object())
+                    .cloned()
+            } else {
+                None
+            };
+            Some(ChangeOperation {
+                record,
+                action,
+                value,
+                version,
+            })
+        }
+        "set-relation" | "delete-relation" => {
+            let source = payload.get("source")?.as_object()?;
+            let target = payload.get("target")?.as_object()?;
+            let rel_key = payload.get("key").and_then(serde_json::Value::as_str)?;
+            let src_kind = source.get("kind").and_then(serde_json::Value::as_str)?;
+            let dst_kind = target.get("kind").and_then(serde_json::Value::as_str)?;
+            let src_key = source.get("key").and_then(serde_json::Value::as_str)?;
+            let dst_type = target.get("type").and_then(serde_json::Value::as_str)?;
+            let dst_key = target.get("key").and_then(serde_json::Value::as_str)?;
+            let record = match (src_kind, dst_kind) {
+                ("actor", "instance") => format!(
+                    "assigned:[{},{},{},{}]",
+                    quote_part(src_key),
+                    quote_part(dst_type),
+                    quote_part(dst_key),
+                    quote_part(rel_key)
+                ),
+                ("instance", "instance") => {
+                    let src_type = source.get("type").and_then(serde_json::Value::as_str)?;
+                    format!(
+                        "related:[{},{},{},{},{}]",
+                        quote_part(src_type),
+                        quote_part(src_key),
+                        quote_part(dst_type),
+                        quote_part(dst_key),
+                        quote_part(rel_key)
+                    )
+                }
+                _ => return None,
+            };
+            let action = if op_type == "set-relation" {
+                OperationAction::Set
+            } else {
+                OperationAction::Delete
+            };
+            Some(ChangeOperation {
+                record,
+                action,
+                value: None,
+                version,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn delivery_of(ack: &str) -> Option<Delivery<'_>> {
     let tokens: Vec<&str> = ack.strip_prefix(ACK_PREFIX)?.split('.').collect();
     let base = match tokens.len() {
@@ -5137,5 +5290,29 @@ mod tests {
             let delay = jittered(Duration::from_secs(2));
             assert!((Duration::from_secs(1)..=Duration::from_secs(2)).contains(&delay));
         }
+    }
+
+    #[test]
+    fn cloud_wal_format_decodes_facts_and_relations() {
+        let set_rel = br#"{"id":2174256785504754940133308944219242497,"env_id":"env1","timestamp":1798503059681361000,"format":1,"operations":[{"type":"set-relation","payload":{"source":{"kind":"actor","type":"__user","key":"live-u1"},"target":{"kind":"instance","type":"__tenant","key":"default"},"key":"reader"}}]}"#;
+        let tx = decode_wal_transaction(set_rel, Some(42)).expect("decode set-relation");
+        assert_eq!(tx.position, 42);
+        assert_eq!(tx.timestamp_millis, 1_798_503_059_681);
+        assert_eq!(tx.operations.len(), 1);
+        assert_eq!(tx.operations[0].record, "assigned:[live-u1,__tenant,default,reader]");
+        assert_eq!(tx.operations[0].action, OperationAction::Set);
+
+        let del_fact = br#"{"id":2174256810938136516565698948773445633,"env_id":"env1","timestamp":1798503080719638000,"format":1,"operations":[{"type":"delete-fact","payload":{"kind":"actor","type":"__user","key":"live-u1"}}]}"#;
+        let tx2 = decode_wal_transaction(del_fact, Some(43)).expect("decode delete-fact");
+        assert_eq!(tx2.position, 43);
+        assert_eq!(tx2.operations[0].record, "actor:live-u1");
+        assert_eq!(tx2.operations[0].action, OperationAction::Delete);
+
+        let set_rel_b = br#"{"id":2174256785504754940133308944219308033,"env_id":"env1","timestamp":1798503059681361000,"format":1,"operations":[]}"#;
+        let tx_b = decode_wal_transaction(set_rel_b, Some(44)).expect("decode second 128-bit id");
+        assert_ne!(
+            tx.transaction_id, tx_b.transaction_id,
+            "128-bit transaction IDs must not collide via f64 rounding"
+        );
     }
 }
