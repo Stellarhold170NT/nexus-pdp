@@ -27,6 +27,7 @@
 //! id, so a stale or replayed transaction moves no serving row either.
 
 use crate::facts::{FactKind, FactSettlement};
+use crate::record_key::{RecordId, RecordKey};
 use crate::records::RecordCache;
 use crate::relations::{RelationEndpoint, RelationKind, RelationSettlement};
 use edge_sync::types::{ChangeOperation, ChangeTransaction, OperationAction, SyncError};
@@ -171,60 +172,18 @@ impl Claim {
 }
 
 fn claim(record: &str) -> Option<Claim> {
-    let (table, rest) = record.split_once(':')?;
-    if !is_table(table) {
-        return None;
-    }
-    let inner = rest.strip_prefix('[').and_then(|rest| rest.strip_suffix(']'));
-    let Some(inner) = inner else {
-        // The scalar form: one non-empty id part.
-        let id = rest.trim();
-        if id.is_empty() || id.contains('[') || id.contains(']') {
-            return None;
-        }
-        return Claim::for_parts(table, vec![id.to_string()]);
-    };
-    let parts = split_parts(inner)?;
-    if parts.iter().any(String::is_empty) {
-        return None;
-    }
-    Claim::for_parts(table, parts)
-}
-
-/// Whether the text before the first colon is a table name the serving
-/// shapes claim (letters, digits, or underscores).
-fn is_table(table: &str) -> bool {
-    !table.is_empty() && table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// Splits the inside of a composite id into its string parts: commas
-/// separate parts outside quotes, one matching quote pair per part
-/// joins its content verbatim. `None` when a quote never closes.
-fn split_parts(inner: &str) -> Option<Vec<String>> {
-    let mut parts = Vec::new();
-    let mut raw = String::new();
-    let mut quote: Option<char> = None;
-    for ch in inner.chars() {
-        match quote {
-            Some(open) => {
-                if ch == open {
-                    quote = None;
-                }
-                raw.push(ch);
+    match RecordKey::parse(record) {
+        RecordKey::Shaped { table, id } => match id {
+            RecordId::Scalar(id) => Claim::for_parts(&table, vec![id]),
+            RecordId::Composite(parts)
+                if !parts.is_empty() && parts.iter().all(|part| !part.is_empty()) =>
+            {
+                Claim::for_parts(&table, parts)
             }
-            None if ch == ',' => parts.push(std::mem::take(&mut raw)),
-            None if ch == '\'' || ch == '"' => {
-                quote = Some(ch);
-                raw.push(ch);
-            }
-            None => raw.push(ch),
-        }
+            _ => None,
+        },
+        RecordKey::Verbatim(_) => None,
     }
-    if quote.is_some() {
-        return None;
-    }
-    parts.push(raw);
-    Some(parts.iter().map(|raw| raw.trim().to_string()).collect())
 }
 
 /// Whether the operation would move the record row under the

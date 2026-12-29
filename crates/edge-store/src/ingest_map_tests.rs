@@ -359,11 +359,49 @@ async fn scalar_and_one_part_composite_spellings_settle_one_identity() {
     let rows = cache.live_facts(FactKind::Actor).unwrap();
     assert_eq!(rows.len(), 1, "one identity, one row: {rows:?}");
     assert_eq!(rows[0].attributes.as_ref().unwrap()["email"], "b@x.io");
-    // A different id part is a different identity.
+    // The zero-padded spelling folds to its one decimal form, the way
+    // the record layer normalizes the key, so it settles the same row
+    // and moves it; a different id part is a different identity.
     ingest_map::settle(
         &cache,
         &tx_of(set_op("actor:042", serde_json::json!({"email": "c@x.io"}), 3_000)),
     )
     .unwrap();
-    assert_eq!(cache.live_facts(FactKind::Actor).unwrap().len(), 2);
+    let rows = cache.live_facts(FactKind::Actor).unwrap();
+    assert_eq!(rows.len(), 1, "one identity, one row: {rows:?}");
+    assert_eq!(rows[0].attributes.as_ref().unwrap()["email"], "c@x.io");
+}
+
+#[tokio::test]
+async fn the_claim_resolves_the_identity_the_record_layer_resolves() {
+    // The serving row lands on the identity the record row sits at:
+    // the quoted composite spelling and the zero-padded scalar are the
+    // same identities their record rows fold to, so the decision path
+    // reads them where the record layer wrote them.
+    let cache = RecordCache::open_in_memory().await.unwrap();
+    ingest_map::settle(
+        &cache,
+        &tx_of(set_op(
+            "instance:[\"document\",123]",
+            serde_json::json!({"env": "prod"}),
+            1_000,
+        )),
+    )
+    .unwrap();
+    let row = cache
+        .fact(
+            FactKind::Instance,
+            &["document".to_string(), "123".to_string()],
+        )
+        .unwrap();
+    assert!(row.is_some(), "the quoted spelling missed the bare identity");
+    ingest_map::settle(
+        &cache,
+        &tx_of(set_op("actor:042", serde_json::json!({"email": "u@x.io"}), 2_000)),
+    )
+    .unwrap();
+    let row = cache
+        .fact(FactKind::Actor, &["42".to_string()])
+        .unwrap();
+    assert!(row.is_some(), "the zero-padded scalar missed the folded identity");
 }
