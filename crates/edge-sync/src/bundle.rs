@@ -69,9 +69,14 @@ impl BootstrapCredsBundle {
         // bundle rides the tail after the last underscore. A key without
         // the namespace is the bare base64 form.
         let payload = key.rsplit_once('_').map_or(key, |(_, tail)| tail);
+        // The URL_SAFE alphabet shares its underscore with the namespace
+        // separator, so the split can truncate a bare URL_SAFE payload;
+        // the whole key is tried last before the key is refused.
         let raw = base64::engine::general_purpose::STANDARD
             .decode(payload)
             .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload))
+            .or_else(|_| base64::engine::general_purpose::STANDARD.decode(key))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(key))
             .map_err(|e| SyncError::Hub(format!("PDP_API_KEY is not valid base64: {e}")))?;
         let bundle: BootstrapCredsBundle = serde_json::from_slice(&raw).map_err(|e| {
             SyncError::Hub(format!(
@@ -361,5 +366,27 @@ mod tests {
         );
         let error = BootstrapCredsBundle::decode(&encode(&raw)).unwrap_err();
         assert!(error.to_string().contains("single URL"), "{error}");
+    }
+
+    #[test]
+    fn decodes_a_bare_url_safe_key_even_when_it_carries_underscores() {
+        // The URL_SAFE alphabet shares an underscore with the textual
+        // namespace separator, so the namespace split cannot be the last
+        // word on where the bundle starts: a bare URL_SAFE payload that
+        // carries an underscore must still decode whole.
+        let json = serde_json::json!({
+            "account_pub": "\u{ff}\u{ff}\u{ff}",
+            "bootstrap_user_jwt": jwt_with_name("bootstrap-deadbeef"),
+            "bootstrap_user_seed": SEED,
+            "nats_url": "nats://hub.example.com:4222",
+        })
+        .to_string();
+        let encoded = base64::engine::general_purpose::URL_SAFE.encode(json.as_bytes());
+        assert!(
+            encoded.contains('_'),
+            "the fixture must carry the alphabet the split breaks on: {encoded}"
+        );
+        let bundle = BootstrapCredsBundle::decode(&encoded).unwrap();
+        assert_eq!(bundle.nats_url, "nats://hub.example.com:4222");
     }
 }
