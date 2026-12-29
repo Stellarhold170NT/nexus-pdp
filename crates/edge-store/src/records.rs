@@ -459,7 +459,7 @@ impl RecordCache {
     /// reads as version 0 with no writer. The key resolves through the
     /// composite record identity, so the classification reads the row the
     /// write landed on.
-    fn stored_state(&self, record: &str) -> Result<(u64, Option<String>), SyncError> {
+    pub(crate) fn stored_state(&self, record: &str) -> Result<(u64, Option<String>), SyncError> {
         let key = RecordKey::parse(record).reconstruct();
         let mut response = poll_on_deep_stack("the version lookup failed", || {
             Box::pin(async {

@@ -66,6 +66,17 @@ fn settle_operation(
     let Some(claimed) = claim(&op.record) else {
         return Ok(());
     };
+    // The serving rows follow the convergent merge the record apply
+    // runs: an operation that would not move the record row (a stale or
+    // replayed settlement) maps no serving row either. The two layers
+    // hold their convergence state apart - a rebuilt generation's
+    // record rows come from the snapshot import while its serving
+    // tables start empty - so the serving create branch, which carries
+    // no guard of its own, must never fire for a settlement the record
+    // layer already supersedes (CONTRACT §8).
+    if !wins_against_stored(cache, tx_id, op)? {
+        return Ok(());
+    }
     let deleted = matches!(op.action, OperationAction::Delete);
     let last_changed_ns = changed_ns(op.version);
     match claimed {
@@ -214,6 +225,25 @@ fn split_parts(inner: &str) -> Option<Vec<String>> {
     }
     parts.push(raw);
     Some(parts.iter().map(|raw| raw.trim().to_string()).collect())
+}
+
+/// Whether the operation would move the record row under the
+/// convergent merge of CONTRACT §8 (the nanosecond version decides
+/// first, the transaction ULID breaks equal-version ties): the one
+/// classification the serving mapping follows, so the serving rows and
+/// the record rows never disagree on which settlement won.
+fn wins_against_stored(
+    cache: &RecordCache,
+    tx_id: &str,
+    op: &ChangeOperation,
+) -> Result<bool, SyncError> {
+    let (stored_version, stored_writer) = cache.stored_state(&op.record)?;
+    Ok(op.version
+        .gt(&stored_version)
+        || (op.version == stored_version
+            && stored_writer
+                .as_deref()
+                .is_none_or(|writer| tx_id.gt(writer))))
 }
 
 /// The attribute bag a fact operation carries: the value itself, the way

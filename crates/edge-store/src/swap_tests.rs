@@ -222,3 +222,63 @@ async fn a_swap_keeps_the_directory_of_an_engine_that_is_still_closing() {
     assert!(generation_path(&root, "gen-boot").is_dir());
     store.apply(&tx(4)).await.unwrap();
 }
+
+/// A transaction the snapshot already supersedes must settle with no
+/// serving effect after the swap: the record layer holds the newer
+/// snapshot state, and a stale settlement never moves a serving row
+/// (CONTRACT §8). The hub re-delivers such a transaction for real (a
+/// late offer of an entry below the resume point, or the retry of a
+/// failed entry) once the rebuilt generation serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_transaction_after_a_swap_moves_no_serving_row() {
+    use crate::facts::FactKind;
+    let (root, store) = open("swap-stale-serving").await;
+    let stale = ChangeTransaction {
+        transaction_id: TransactionId("01ARZ3NDEKTSV4RRFFQ69G5FAV".into()),
+        position: 2,
+        timestamp_millis: 1_700_000_000_000,
+        operations: vec![ChangeOperation {
+            record: "actor:7".into(),
+            action: OperationAction::Set,
+            value: Some(serde_json::json!({"tier": "old"})),
+            version: 100,
+        }],
+    };
+    store.apply(&stale).await.unwrap();
+    // The snapshot supersedes the transaction: the record layer holds
+    // actor:7 at version 200, the serving tables of the fresh generation
+    // start empty (the import writes the record rows only).
+    let envelope = SnapshotEnvelope {
+        position: 5,
+        bundle: Vec::new(),
+        schema: serde_json::json!({}),
+        database: serde_json::to_vec(&vec![serde_json::json!({
+            "record": "actor:7",
+            "version": 200,
+            "value": {"tier": "new"},
+            "deleted": false
+        })])
+        .unwrap(),
+    };
+    let generation = store.build(&envelope).await.unwrap();
+    store.swap(&generation).await.unwrap();
+    // The stale transaction arrives again on the rebuilt generation.
+    store.apply(&stale).await.unwrap();
+    // The record layer keeps the snapshot state.
+    assert_eq!(
+        store.get("actor:7").await.unwrap(),
+        Some(serde_json::json!({"tier": "new"}))
+    );
+    // No serving row may carry the stale settlement: the row stays
+    // absent until a settlement the record layer accepts maps it.
+    let row = store
+        .fact(FactKind::Actor, &["7".to_string()])
+        .await
+        .unwrap();
+    assert!(
+        row.is_none(),
+        "a stale settlement moved a serving row: {row:?}"
+    );
+    drop(store);
+    drop(root);
+}
