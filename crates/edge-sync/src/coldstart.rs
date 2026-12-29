@@ -68,6 +68,15 @@ pub fn assemble(chunks: impl IntoIterator<Item = SnapshotChunk>) -> Result<Vec<u
                 "chunk announces an empty assembly".into(),
             ));
         }
+        // Every chunk's index is checked, not only the one that names the
+        // total: a later chunk outside the assembly must be refused, never
+        // read out of bounds.
+        if chunk.index >= chunk.total {
+            return Err(SyncError::Snapshot(format!(
+                "chunk index {} out of range for {} chunks",
+                chunk.index, chunk.total
+            )));
+        }
         match total {
             Some(t) if t != chunk.total => {
                 return Err(SyncError::Snapshot(format!(
@@ -76,12 +85,6 @@ pub fn assemble(chunks: impl IntoIterator<Item = SnapshotChunk>) -> Result<Vec<u
                 )))
             }
             None => {
-                if chunk.index >= chunk.total {
-                    return Err(SyncError::Snapshot(format!(
-                        "chunk index {} out of range for {} chunks",
-                        chunk.index, chunk.total
-                    )));
-                }
                 total = Some(chunk.total);
                 by_index.resize_with(chunk.total as usize, || None);
             }
@@ -208,6 +211,14 @@ mod tests {
         assert!(mixed.to_string().contains("disagree"));
         let range = assemble([chunk(5, 2, b"a")]).unwrap_err();
         assert!(range.to_string().contains("out of range"));
+    }
+
+    #[test]
+    fn a_later_chunk_out_of_range_is_refused_not_a_panic() {
+        // The range check must cover every chunk, not only the first one
+        // that names the assembly total.
+        let late = assemble([chunk(0, 2, b"a"), chunk(9, 2, b"b")]).unwrap_err();
+        assert!(late.to_string().contains("out of range"), "{late}");
     }
 
     #[test]
