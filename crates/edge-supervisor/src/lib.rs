@@ -176,6 +176,7 @@ async fn supervise(
         };
 
         restarts = restarts.saturating_add(1);
+        let spawned_at = std::time::Instant::now();
         let pid = child.id();
         tracing::info!(
             child = spec.component.name(),
@@ -245,6 +246,14 @@ async fn supervise(
                                 if ready {
                                     health.set_component(spec.component, ComponentStatus::Up);
                                 }
+                            } else if spawned_at.elapsed() < options.initial_startup_delay {
+                                // Startup grace (EDGE_CHILD_INITIAL_STARTUP_DELAY_SECS):
+                                // a child that is still coming up has no working probe
+                                // yet. Counting its failures would kill and respawn it
+                                // forever, because every respawn arms the same short
+                                // window again.
+                                consecutive_failures = 0;
+                                health.set_component(spec.component, ComponentStatus::Down);
                             } else {
                                 consecutive_failures = consecutive_failures.saturating_add(1);
                                 if consecutive_failures >= options.failure_threshold {
@@ -423,5 +432,75 @@ mod tests {
         assert_eq!(health.detail_report().children.len(), 1);
         supervisor.terminate().await;
         server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_within_its_initial_startup_delay_is_not_restarted_for_failing_probes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(serve_500_until(listener, Duration::from_millis(600)));
+        let health = std::sync::Arc::new(HealthState::new(None));
+        let spec = ChildSpec {
+            component: Component::Opa,
+            program: "/bin/sleep".into(),
+            args: vec!["60".to_string()],
+            env: Vec::new(),
+            probe: Some(HealthProbe::loopback(port, "/health")),
+            ready: Some(HealthProbe::loopback(port, "/health")),
+        };
+        let options = SupervisorOptions {
+            health_interval: Duration::from_millis(50),
+            initial_startup_delay: Duration::from_secs(30),
+            ..SupervisorOptions::default()
+        };
+        let mut supervisor = Supervisor::start(std::sync::Arc::clone(&health), vec![spec], options);
+        let status = || {
+            let report = health.health_report();
+            report
+                .components
+                .iter()
+                .find(|c| c.name == Component::Opa.name())
+                .map(|c| c.status)
+        };
+        // Within the startup grace a failing probe must never cost the
+        // child its life: it comes up on its own, so its first spawn is
+        // also its last.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while status() != Some(ComponentStatus::Up) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let restarts = health
+            .detail_report()
+            .children
+            .iter()
+            .find(|c| c.name == Component::Opa.name())
+            .map(|c| c.restarts)
+            .unwrap_or_default();
+        assert_eq!(restarts, 1);
+        supervisor.terminate().await;
+        server.abort();
+    }
+
+    /// Answers every probe with 500 until `failing_for` has elapsed since
+    /// the server started, then with 200.
+    async fn serve_500_until(listener: tokio::net::TcpListener, failing_for: Duration) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let started = tokio::time::Instant::now();
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 512];
+            let _ = stream.read(&mut request).await;
+            let status = if started.elapsed() < failing_for {
+                "500 Error"
+            } else {
+                "200 OK"
+            };
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+            let _ = stream.write_all(reply.as_bytes()).await;
+        }
     }
 }
