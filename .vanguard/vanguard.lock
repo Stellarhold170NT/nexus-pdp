@@ -2,99 +2,99 @@
   "version": 1,
   "docs": {
     "adr-decisions": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:23Z",
-      "scope_tree_hash": "sha256v2:f78cfe977673442ff21d6cce6bf1272b07b63d0a3834591522195d405acbf010",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:52Z",
+      "scope_tree_hash": "sha256v2:3f10438da34cffeb4c5ea4e5455eb584573881bba9b2c8c4f765764309a1578b",
       "scope_file_count": 112,
       "content_hash": "sha256:0153137318be89454c5e3dbfb05ad8f338bd3e8f4bbc42551e0285965f0980c3"
     },
     "agents": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:23Z",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:52Z",
       "scope_tree_hash": "sha256v2:4c5f5cb538a889a13d5b9896f3f609ce2eb9cf166c5dcd4724434ea547cdf963",
       "scope_file_count": 1,
       "content_hash": "sha256:3480db6ceea71ff97ef347bd5f190ce0d707449f14c38636c438bbbd8b84053a"
     },
     "arch-blueprint": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:23Z",
-      "scope_tree_hash": "sha256v2:f78cfe977673442ff21d6cce6bf1272b07b63d0a3834591522195d405acbf010",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:52Z",
+      "scope_tree_hash": "sha256v2:3f10438da34cffeb4c5ea4e5455eb584573881bba9b2c8c4f765764309a1578b",
       "scope_file_count": 112,
       "content_hash": "sha256:ea88d2090d6ed89b18f3227c3bc99b8d5962109cbb21e0bc679fecf1e17edb42"
     },
     "compat-matrix": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:23Z",
-      "scope_tree_hash": "sha256v2:ae5f1fb7f884c4a844c7e8e657346c80db346a4589b2eb524e3859a67a46c91d",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:52Z",
+      "scope_tree_hash": "sha256v2:600581b8233e542fa20e0ff1814877981f59b02762f6b6d12ff01364f16350ec",
       "scope_file_count": 250,
       "content_hash": "sha256:2d9d7c6a5abff96c99cf545f37a86c84b668623b210214ed0a20e10fda0e20f0"
     },
     "contract": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:23Z",
-      "scope_tree_hash": "sha256v2:f78cfe977673442ff21d6cce6bf1272b07b63d0a3834591522195d405acbf010",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:52Z",
+      "scope_tree_hash": "sha256v2:3f10438da34cffeb4c5ea4e5455eb584573881bba9b2c8c4f765764309a1578b",
       "scope_file_count": 112,
       "content_hash": "sha256:def3027e87e9117f88b9d35916e4accf41e0fddabccb90a6dc7b1f50c513c8e9"
     },
     "copybara-plan": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:23Z",
-      "scope_tree_hash": "sha256v2:e1233a228a1de864858acd7a8d0ca6cb4e265abefaa1f9f7a7f7f9f2f2a3b2a2",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:52Z",
+      "scope_tree_hash": "sha256v2:acb950ec0cb6361319b42f715a922f63ea97b769400e0939e4d2bd6a20409492",
       "scope_file_count": 252,
       "content_hash": "sha256:c690ebae34d0ce34d94a5dbad288c80397db6fedf0f45fcbbc34c33bbd75cdce"
     },
     "execution-plan": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:23Z",
-      "scope_tree_hash": "sha256v2:79bae858da36a08746a276b882bdceb60a7f74cd56f25e2426d396ad3779c811",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:52Z",
+      "scope_tree_hash": "sha256v2:29cb307b9ae2f51c51a3c0ca67869d2e0d9dc815f457e94e1e930504cd36a48b",
       "scope_file_count": 251,
       "content_hash": "sha256:e019f08c722dce6865874521678c52931f58fd82bf76bbe29ddcfa4fe5d4b9dd"
     },
     "governance": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:23Z",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:52Z",
       "scope_tree_hash": "sha256v2:856a9271f18aa81af7fdf24f9ad90a322ee550fcd1ad817ca610cfc22b6f07dc",
       "scope_file_count": 3,
       "content_hash": "sha256:214a07a1c6471224c514c01571f0257b7c8a787ebbe888c97c18751d2862e9f1"
     },
     "harness-runbook": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:23Z",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:53Z",
       "scope_tree_hash": "sha256v2:fd8cb6c6e437136fe9bc3ad6e9582cf24e81876900f1c8daf4334f8a39a2e50e",
       "scope_file_count": 4,
       "content_hash": "sha256:a05a3a75bbc5fdb94871ca0a4081bf8248f2b0a7260151fbe28d9d371bc960fb"
     },
     "image-footprint": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:23Z",
-      "scope_tree_hash": "sha256v2:682e44a938ced8f9e3f8809b4fc5cac43c3860ee0813ed0bf50418c3c9bb6115",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:53Z",
+      "scope_tree_hash": "sha256v2:2ead05d780811af4ff1f71fa0fc5a07a25d4dc6f525bd9901574ed5868ff27f9",
       "scope_file_count": 111,
       "content_hash": "sha256:ffc81c6c93f42747eef6a8d72c844bd3088e4872d7b226e2d7635a6033f42634"
     },
     "loop-engineering": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:23Z",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:53Z",
       "scope_tree_hash": "sha256v2:b5a6a720a7cb1fbf9b4292ebe3d63e97c91757d5eec0c6238c98cbc133804939",
       "scope_file_count": 4,
       "content_hash": "sha256:b8b7a9a731b51ad9abb01b5e97afa1b2a38694e64cbae43049891be8bccadf36"
     },
     "old-pdp-map": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:24Z",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:53Z",
       "scope_tree_hash": "sha256v2:90a38d5fb45e5159f0151b1cab539b3de10c243f3b60690dd968a784e39cade4",
       "scope_file_count": 1,
       "content_hash": "sha256:ab769301f581b847c29f4110066834c1101db8a575616704fe8d2a8f26e8d209"
     },
     "process-readme": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:24Z",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:53Z",
       "scope_tree_hash": "sha256v2:ff65c7d3154dd6f98d6ecdd38c89b33038ba00f41ca7e48580ea5c56de2396f0",
       "scope_file_count": 1,
       "content_hash": "sha256:55ad63de2ab550c165aa12c39c440829856a0ff8a10dda6a99852e9a9abfb1ad"
     },
     "readme": {
-      "anchor": "5a69d5fd01dc8c9d5a6ea084007a5f20f862158c",
-      "observed_at": "2026-12-29T01:35:24Z",
+      "anchor": "62697d8621677e9859089b2db6efc58ffebd0cfa",
+      "observed_at": "2026-12-29T02:03:53Z",
       "scope_tree_hash": "sha256v2:2c6f6d06462ab98a323bb2757c2a21a23dd061609cc147a77152030e97b84a34",
       "scope_file_count": 1,
       "content_hash": "sha256:7798d58f9764f651c15eaca62ba9371fd559891771e88e0ad7757058b746301f"
