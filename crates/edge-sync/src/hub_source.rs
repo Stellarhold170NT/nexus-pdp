@@ -5068,6 +5068,7 @@ mod tests {
     /// redelivered and applied exactly once in effect (both `explicit` and
     /// `flow_control` ack policies).
     #[tokio::test]
+    #[ignore = "requires a nats-server binary on PATH"]
     async fn a_crash_between_receipt_and_apply_redelivers_on_a_real_nats_server() {
         for ack_policy in ["explicit", "flow_control"] {
             crash_between_receipt_and_apply_on_real_server(ack_policy).await;
@@ -5178,6 +5179,7 @@ mod tests {
     /// 3. A redelivery cut short before `pending == 0` never empties the
     ///    served plane.
     #[tokio::test]
+    #[ignore = "requires a nats-server binary on PATH"]
     async fn kv_reconnect_reconciles_purged_and_recreated_buckets_without_emptying_on_partial_pass() {
         let (_server, port) = local_nats_server("kv-reconcile", "").await;
         let data = format!("data-source-{ENV}-edge0001");

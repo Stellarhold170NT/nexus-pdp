@@ -28,4 +28,11 @@ cargo test --locked -p edge-pdp --test boot_persistence
 cargo test --locked -p edge-pdp --test storage_live
 cargo test --locked -p edge-pdp --test real_policy
 
+
+if [ -n "${NEXUS_TEST_NATS_BIN:-}" ]; then
+  echo "=== conformance: edge-sync real nats-server tests ==="
+  cargo test --locked -p edge-sync --lib a_crash_between_receipt_and_apply_redelivers_on_a_real_nats_server -- --ignored
+  cargo test --locked -p edge-sync --lib kv_reconnect_reconciles_purged_and_recreated_buckets_without_emptying_on_partial_pass -- --ignored
+fi
+
 echo "conformance suite passed"
