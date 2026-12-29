@@ -982,21 +982,56 @@ struct CloudWalSource {
 /// Extracts the exact raw `"id"` token (preserving full 128-bit integer digits
 /// without `serde_json::Value`'s `f64` rounding) or quoted string.
 fn extract_raw_cloud_id(payload: &[u8]) -> Option<String> {
+    // The id is scraped from the raw text because a 128-bit id loses
+    // precision through a JSON number. The scan reads only an `"id"` key
+    // at the top level of the envelope: an unanchored find would take the
+    // first `"id"` anywhere, and a nested one (say inside an operation's
+    // attributes) would name the transaction for two distinct streams.
     let text = std::str::from_utf8(payload).ok()?;
-    let key_idx = text.find(r#""id""#)?;
-    let after_key = text[key_idx + 4..].trim_start();
-    let after_colon = after_key.strip_prefix(':')?.trim_start();
-    if let Some(rest) = after_colon.strip_prefix('"') {
-        let end = rest.find('"')?;
-        return Some(rest[..end].to_string());
+    let bytes = text.as_bytes();
+    let (mut depth, mut index) = (0u32, 0usize);
+    while index < bytes.len() {
+        if bytes[index] == b'"' {
+            // A JSON string, a key or a value: read it whole, escapes
+            // included, and only then test whether it names `id` at the
+            // top level and is followed by a colon.
+            let content = index + 1;
+            let mut end = content;
+            while end < bytes.len() && bytes[end] != b'"' {
+                if bytes[end] == b'\\' {
+                    end += 1;
+                }
+                end += 1;
+            }
+            if end < bytes.len() && depth == 1 && &text[content..end] == "id" {
+                let after = text[end + 1..].trim_start();
+                let Some(after) = after.strip_prefix(':') else {
+                    return None;
+                };
+                let after = after.trim_start();
+                if let Some(rest) = after.strip_prefix('"') {
+                    let value_end = rest.find('"')?;
+                    return Some(rest[..value_end].to_string());
+                }
+                let value_end = after
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(after.len());
+                if value_end == 0 {
+                    return None;
+                }
+                return Some(after[..value_end].to_string());
+            }
+            index = if end < bytes.len() { end + 1 } else { bytes.len() };
+            continue;
+        }
+        match bytes[index] {
+            b'{' => depth += 1,
+            b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        index += 1;
     }
-    let end = after_colon
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(after_colon.len());
-    if end == 0 {
-        return None;
-    }
-    Some(after_colon[..end].to_string())
+    None
 }
 
 fn decode_wal_transaction(payload: &[u8], stream_seq: Option<u64>) -> Option<ChangeTransaction> {
@@ -5284,6 +5319,21 @@ mod tests {
         assert_eq!(kv_store.policy_data().len(), 1, "served policy never emptied");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cloud_wal_id_is_taken_from_the_top_level_not_a_nested_field() {
+        // A nested `id` field that precedes the top-level one in the raw
+        // text must not name the transaction: two distinct transactions
+        // that share only the nested value would collapse into a replay.
+        let first = br#"{"env_id":"env1","timestamp":1798503059681361000,"format":1,"operations":[{"type":"set-fact","payload":{"kind":"actor","type":"__user","key":"u9","attributes":{"id":7}}}],"id":1114256785504754940133308944219242497}"#;
+        let second = br#"{"env_id":"env1","timestamp":1798503069681361000,"format":1,"operations":[{"type":"set-fact","payload":{"kind":"actor","type":"__user","key":"u9","attributes":{"id":7}}}],"id":1114256785504754940133308944219350017}"#;
+        let a = decode_wal_transaction(first, Some(1)).expect("decode first");
+        let b = decode_wal_transaction(second, Some(2)).expect("decode second");
+        assert_ne!(
+            a.transaction_id, b.transaction_id,
+            "two distinct transactions must not collapse onto the nested id"
+        );
     }
 
     #[test]
