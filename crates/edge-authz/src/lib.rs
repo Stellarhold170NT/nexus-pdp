@@ -666,4 +666,90 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "/v1/data/permit/check");
     }
+
+    #[tokio::test]
+    async fn abac_condition_sets_deny_without_error_across_check_bulk_and_listings() {
+        let (state, opa) = test_support::fixture(Some("right")).await;
+        let router = public_router(state);
+
+        // 1. Single /allowed with ABAC attributes where OPA returns empty/NOT_SUPPORTED -> 200 deny.
+        opa.reply_with(serde_json::json!({}));
+        let single = call(
+            router.clone(),
+            "/allowed",
+            Some(auth_header("right").as_str()),
+            Some("application/json"),
+            r#"{"user":{"key":"alice","attributes":{"dept":"eng"}},"action":"read","resource":{"type":"doc","key":"1","tenant":"default","attributes":{"tier":"secret"}}}"#,
+        )
+        .await;
+        assert_eq!(single.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(single.into_body(), 1024 * 64).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["allow"], serde_json::json!(false));
+
+        // 2. /allowed/bulk mixed RBAC allow + ABAC deny -> preserves RBAC allow, denies ABAC item.
+        opa.reply_with(serde_json::json!({
+            "result": {
+                "allow": [
+                    {"allow": true},
+                    {"allow": false, "abac_outcome": "NOT_SUPPORTED"}
+                ]
+            }
+        }));
+        let bulk = call(
+            router.clone(),
+            "/allowed/bulk",
+            Some(auth_header("right").as_str()),
+            Some("application/json"),
+            r#"[{"user":{"key":"alice"},"action":"read","resource":{"type":"doc","key":"1","tenant":"default"}},{"user":{"key":"alice","attributes":{"dept":"eng"}},"action":"write","resource":{"type":"doc","key":"2","tenant":"default"}}]"#,
+        )
+        .await;
+        assert_eq!(bulk.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(bulk.into_body(), 1024 * 64).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["allow"][0]["allow"], serde_json::json!(true));
+        assert_eq!(parsed["allow"][1]["allow"], serde_json::json!(false));
+
+        // 3. /user-permissions with enable_abac_user_permissions -> 200 OK without error.
+        opa.reply_with(serde_json::json!({"result": {"permissions": {}, "abac_outcome": "NOT_SUPPORTED"}}));
+        let up = call(
+            router.clone(),
+            "/user-permissions",
+            Some(auth_header("right").as_str()),
+            Some("application/json"),
+            r#"{"user":{"key":"alice"},"context":{"enable_abac_user_permissions":true}}"#,
+        )
+        .await;
+        assert_eq!(up.status(), StatusCode::OK);
+
+        // 4. /authorized_users with enable_abac_authorized_users -> 200 OK without error.
+        opa.reply_with(serde_json::json!({"result": {"authorized_users": {"resource": "doc:1", "tenant": "default", "users": {}}, "outcome": {"abac": {"code": "NOT_SUPPORTED"}}}}));
+        let au = call(
+            router,
+            "/authorized_users",
+            Some(auth_header("right").as_str()),
+            Some("application/json"),
+            r#"{"action":"read","resource":{"type":"doc","key":"1","tenant":"default"},"context":{"enable_abac_authorized_users":true}}"#,
+        )
+        .await;
+        assert_eq!(au.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn updater_trigger_routes_are_absent_matching_reference_404() {
+        let (state, opa) = test_support::fixture(Some("right")).await;
+        let router = public_router(state);
+        for path in ["/policy-updater/trigger", "/data-updater/trigger"] {
+            let resp = call(
+                router.clone(),
+                path,
+                Some(auth_header("right").as_str()),
+                Some("application/json"),
+                "{}",
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path} must answer 404");
+        }
+        opa.expect_no_calls();
+    }
 }

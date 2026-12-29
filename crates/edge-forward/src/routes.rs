@@ -71,6 +71,13 @@ pub fn resolve_forward(
 }
 
 fn path_escapes_route(path: &str) -> bool {
+    if path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return true;
+    }
     let lower = path.to_ascii_lowercase();
     if lower.contains("%2f") || lower.contains("%5c") || lower.contains("%2e") {
         return true;
@@ -263,5 +270,22 @@ mod tests {
     fn not_forwarded_carries_no_self_answer() {
         assert_eq!(RouteError::NotForwarded.status(), None);
         assert_eq!(RouteError::NotForwarded.error_code(), None);
+    }
+
+    #[test]
+    fn raw_backslash_query_fragment_and_control_chars_are_rejected() {
+        for bad in [
+            "/cloud/a\\b",
+            "/facts/users?inject=1",
+            "/facts/users#frag",
+            "/cloud/a\r\nb",
+            "/facts/a\0b",
+        ] {
+            assert_eq!(
+                resolve_forward("GET", bad, Some(API), "acme", "prod"),
+                Err(RouteError::PathOutsideRoute),
+                "path must be rejected: {bad:?}"
+            );
+        }
     }
 }

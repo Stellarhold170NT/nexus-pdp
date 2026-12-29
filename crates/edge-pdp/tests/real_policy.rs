@@ -531,8 +531,19 @@ impl Edge {
             let list = std::fs::read_to_string(task.unwrap().path().join("children"));
             pids.extend(list.unwrap_or_default().split_whitespace().map(str::to_string));
         }
+        let primary_addr = format!("127.0.0.1:{}", self.opa_port);
         let child = pids.iter().find(|pid| {
-            std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == program)
+            let exe_match =
+                std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == program);
+            if !exe_match {
+                return false;
+            }
+            if program == self.opa.as_path() {
+                std::fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|cmd| String::from_utf8_lossy(&cmd).contains(&primary_addr))
+            } else {
+                true
+            }
         });
         child.expect("the child runs").parse().unwrap()
     }
