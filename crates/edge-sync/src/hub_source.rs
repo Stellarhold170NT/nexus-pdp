@@ -1047,9 +1047,13 @@ fn decode_wal_transaction(payload: &[u8], stream_seq: Option<u64>) -> Option<Cha
     let raw_ops = &env.operations;
     let mut operations = Vec::with_capacity(raw_ops.len());
     for op in raw_ops {
-        if let Some(converted) = convert_cloud_wal_op(op, ts_ms) {
-            operations.push(converted);
-        }
+        // An operation the decoder cannot convert refuses the whole
+        // transaction: applying the convertible rest would shrink the
+        // change silently while the stream moves on past it.
+        let Some(converted) = convert_cloud_wal_op(op, ts_ms) else {
+            return None;
+        };
+        operations.push(converted);
     }
     Some(ChangeTransaction {
         transaction_id: TransactionId(tx_id),
@@ -5333,6 +5337,19 @@ mod tests {
         assert_ne!(
             a.transaction_id, b.transaction_id,
             "two distinct transactions must not collapse onto the nested id"
+        );
+    }
+
+    #[test]
+    fn an_unconvertible_cloud_wal_operation_is_not_silently_dropped() {
+        // A payload that decodes as a cloud envelope but carries an
+        // operation the decoder cannot convert must never be applied as a
+        // smaller transaction: the dropped change would vanish silently
+        // while the stream moves on past it.
+        let mixed = br#"{"id":1114256785504754940133308944219242497,"env_id":"env1","timestamp":1798503059681361000,"format":1,"operations":[{"type":"set-fact","payload":{"kind":"actor","type":"__user","key":"good-u1"}},{"type":"set-fact","payload":{"kind":"resource","type":"__doc","key":"k1"}}]}"#;
+        assert!(
+            decode_wal_transaction(mixed, Some(1)).is_none(),
+            "a transaction that cannot be converted whole must not be applied as a smaller one"
         );
     }
 
