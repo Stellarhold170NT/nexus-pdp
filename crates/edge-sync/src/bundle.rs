@@ -138,6 +138,18 @@ impl BootstrapCredsBundle {
                 "PDP_API_KEY bundle's nats_url must be a single URL, not a comma list".into(),
             ));
         }
+        // The leaf config interpolates the URL between quotes, one entry
+        // per line. A quote, a backslash, or a whitespace byte would break
+        // out of that shape (a second field, an escaped terminator), so
+        // the bundle is refused before the config is written.
+        if self.nats_url.contains(['"', '\\'])
+            || self.nats_url.chars().any(char::is_whitespace)
+        {
+            return Err(SyncError::Hub(
+                "PDP_API_KEY bundle's nats_url carries a quote, a backslash, or whitespace, which the leaf node config cannot hold"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 
@@ -312,6 +324,32 @@ mod tests {
         let raw = bundle_json("bootstrap-deadbeef", &pem_seed, "nats://h:1");
         let error = BootstrapCredsBundle::decode(&encode(&raw)).unwrap_err();
         assert!(error.to_string().contains("58-character NATS NKEY seed"), "{error}");
+    }
+
+    #[test]
+    fn refuses_nats_urls_that_break_out_of_the_leaf_config() {
+        // The URL is interpolated into the NATS leaf config text; a quote,
+        // a backslash or a control character would inject configuration.
+        let offending = [
+            "nats://hub.example.com:4222\"; creds: \"/tmp/evil",
+            "nats://hub.example.com:4222\\\\",
+            "nats://hub.example.com:4222\\n  creds: \"/tmp/evil",
+        ];
+        for url in offending {
+            let raw = serde_json::json!({
+                "account_pub": "A".repeat(56),
+                "bootstrap_user_jwt": jwt_with_name("bootstrap-deadbeef"),
+                "bootstrap_user_seed": SEED,
+                "nats_url": url,
+                "jetstream_domain": "edge-local",
+            })
+            .to_string();
+            let error = BootstrapCredsBundle::decode(&encode(&raw)).unwrap_err();
+            assert!(
+                error.to_string().contains("nats_url"),
+                "{url:?} must be refused: {error}"
+            );
+        }
     }
 
     #[test]
