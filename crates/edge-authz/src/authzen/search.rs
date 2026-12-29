@@ -189,8 +189,10 @@ pub(crate) async fn resource_handler(
         Ok(permissions) => permissions,
         Err(err) => return AuthZenError::from(err).into_response(),
     };
-    // One entry per unique instance the permissions name.
-    let mut unique_resources: HashMap<Option<String>, AuthZenResource> = HashMap::new();
+    // One entry per unique instance the permissions name: the instance is
+    // the type together with the key, so two types that share a key stay
+    // two entries.
+    let mut unique_resources: HashMap<(String, String), AuthZenResource> = HashMap::new();
     for entry in permissions.values() {
         // A role without any permission lists its resource too.
         if entry.permissions.is_empty() {
@@ -203,7 +205,7 @@ pub(crate) async fn resource_handler(
                 Some(details.attributes.clone())
             };
             unique_resources.insert(
-                Some(details.key.clone()),
+                (details.r#type.clone(), details.key.clone()),
                 AuthZenResource {
                     r#type: details.r#type.clone(),
                     id: Some(details.key.clone()),
@@ -496,6 +498,38 @@ mod tests {
             json!(["document:1", "__tenant:acme"])
         );
         assert_eq!(calls[0].1["resource_types"], json!(["document", "__tenant"]));
+    }
+
+    #[tokio::test]
+    async fn the_resource_search_keeps_instances_that_share_a_key_across_types() {
+        let (state, opa) = fixture(Some("right")).await;
+        opa.reply_with(json!({"result": {"permissions": {
+            "one": {"resource": {"key": "1", "type": "document"}, "permissions": ["read"]},
+            "two": {"resource": {"key": "1", "type": "folder"}, "permissions": ["read"]}
+        }}}));
+
+        let body = r#"{
+            "subject": {"type": "user", "id": "alice"},
+            "resource": {"type": "document"},
+            "action": {"name": "read"}
+        }"#;
+        let response = post_json(router(state), "/access/v1/search/resource", body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap();
+        // document:1 and folder:1 are two instances; the search answers both.
+        let results = answer["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2, "both instances are listed: {results:?}");
+        assert!(
+            results
+                .iter()
+                .any(|r| r["type"] == "document" && r["id"] == "1")
+        );
+        assert!(
+            results
+                .iter()
+                .any(|r| r["type"] == "folder" && r["id"] == "1")
+        );
     }
 
     #[tokio::test]
