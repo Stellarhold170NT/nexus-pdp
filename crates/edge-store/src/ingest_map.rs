@@ -180,7 +180,7 @@ fn claim(record: &str) -> Option<Claim> {
             {
                 Claim::for_parts(&table, parts)
             }
-            _ => None,
+            RecordId::Composite(_) => None,
         },
         RecordKey::Verbatim(_) => None,
     }

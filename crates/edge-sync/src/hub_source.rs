@@ -1006,7 +1006,8 @@ fn extract_raw_cloud_id(payload: &[u8]) -> Option<String> {
             if end < bytes.len() && depth == 1 && &text[content..end] == "id" {
                 let after = text[end + 1..].trim_start();
                 let Some(after) = after.strip_prefix(':') else {
-                    return None;
+                    index = end + 1;
+                    continue;
                 };
                 let after = after.trim_start();
                 if let Some(rest) = after.strip_prefix('"') {
@@ -1050,9 +1051,7 @@ fn decode_wal_transaction(payload: &[u8], stream_seq: Option<u64>) -> Option<Cha
         // An operation the decoder cannot convert refuses the whole
         // transaction: applying the convertible rest would shrink the
         // change silently while the stream moves on past it.
-        let Some(converted) = convert_cloud_wal_op(op, ts_ms) else {
-            return None;
-        };
+        let converted = convert_cloud_wal_op(op, ts_ms)?;
         operations.push(converted);
     }
     Some(ChangeTransaction {
@@ -5338,6 +5337,13 @@ mod tests {
             a.transaction_id, b.transaction_id,
             "two distinct transactions must not collapse onto the nested id"
         );
+    }
+
+    #[test]
+    fn a_top_level_string_value_equal_to_id_does_not_hide_the_id_key() {
+        let payload = br#"{"description":"id","env_id":"env1","timestamp":1798503059681361000,"format":1,"operations":[],"id":1114256785504754940133308944219242497}"#;
+        let tx = decode_wal_transaction(payload, Some(9)).expect("decode past string value 'id'");
+        assert_eq!(tx.transaction_id.0, "1114256785504754940133308944219242497");
     }
 
     #[test]
